@@ -23,6 +23,8 @@ class DemoSimpleController extends Controller
         '01-clean-receipt',
         '10-acme-invoice-2-tilted',
         '11-warped-book-page',
+        '12-severely-warped-book',
+        '13-extreme-warped-receipt',
     ];
 
     public function index(Request $request, TemplateStore $templateStore): Response

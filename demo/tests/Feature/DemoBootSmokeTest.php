@@ -42,7 +42,7 @@ it('renders all 7 workspace routes with expected Inertia components and default 
         ->assertInertia(fn (AssertableInertia $page): AssertableInertia => $page
             ->component($component)
             ->where('auth.user.email', 'demo@anagnosis.test')
-            ->where('demoState.sampleCount', 11)
+            ->where('demoState.sampleCount', 13)
             ->where('demoState.aiProvider', null)
             ->where('demoState.sandboxMode', true)
             ->where('demoState.ocrDriver', 'fixture')
@@ -133,7 +133,7 @@ it('resets session overrides back to defaults via POST /demo/reset', function ()
         );
 });
 
-it('generates all 11 valid synthetic sample files via demo:generate-samples', function (): void {
+it('generates all 13 valid synthetic sample files via demo:generate-samples', function (): void {
     $originalStoragePath = app()->storagePath();
     $tempStoragePath = sys_get_temp_dir().DIRECTORY_SEPARATOR.'anagnosis-demo-samples-'.bin2hex(random_bytes(8));
 
@@ -141,13 +141,13 @@ it('generates all 11 valid synthetic sample files via demo:generate-samples', fu
 
     try {
         $this->artisan('demo:generate-samples')
-            ->expectsOutputToContain('generated: 11, skipped: 0')
+            ->expectsOutputToContain('generated: 13, skipped: 0')
             ->assertSuccessful();
 
         $samplesDir = $tempStoragePath.DIRECTORY_SEPARATOR.'samples';
         $configuredSamples = config('demo.samples');
 
-        expect($configuredSamples)->toBeArray()->toHaveCount(11);
+        expect($configuredSamples)->toBeArray()->toHaveCount(13);
 
         $expectedFilenames = array_map(
             static fn (array $sample): string => (string) $sample['filename'],
@@ -192,12 +192,12 @@ it('generates all 11 valid synthetic sample files via demo:generate-samples', fu
 
         // Running again without --force must skip all existing files.
         $this->artisan('demo:generate-samples')
-            ->expectsOutputToContain('generated: 0, skipped: 11')
+            ->expectsOutputToContain('generated: 0, skipped: 13')
             ->assertSuccessful();
 
-        // Running with --force must regenerate all 11 files.
+        // Running with --force must regenerate all 13 files.
         $this->artisan('demo:generate-samples', ['--force' => true])
-            ->expectsOutputToContain('generated: 11, skipped: 0')
+            ->expectsOutputToContain('generated: 13, skipped: 0')
             ->assertSuccessful();
     } finally {
         app()->useStoragePath($originalStoragePath);

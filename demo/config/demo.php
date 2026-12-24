@@ -100,5 +100,21 @@ return [
             'mimeType' => 'image/jpeg',
             'description' => 'Real-world severely curved book page photo (MIT sample from mzucker/page_dewarp) for testing perspective and book-curve dewarping.',
         ],
+        [
+            'id' => '12-severely-warped-book',
+            'filename' => '12-severely-warped-book.jpg',
+            'title' => 'Severely Warped Book Page',
+            'category' => 'book',
+            'mimeType' => 'image/jpeg',
+            'description' => 'Real-world severely curved book page photo (MIT sample from mzucker/page_dewarp, p. 249) with pronounced spine curvature and shadow.',
+        ],
+        [
+            'id' => '13-extreme-warped-receipt',
+            'filename' => '13-extreme-warped-receipt.jpg',
+            'title' => 'Extremely Warped Receipt (Perspective + Curve)',
+            'category' => 'receipt',
+            'mimeType' => 'image/jpeg',
+            'description' => 'Synthetic receipt photographed at a steep perspective angle with deep cylindrical/S-curve ripple and uneven shadow lighting.',
+        ],
     ],
 ];
