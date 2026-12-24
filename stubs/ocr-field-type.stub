@@ -1,0 +1,63 @@
+<?php
+
+declare(strict_types=1);
+
+namespace {{ namespace }};
+
+use Phoenixpev\Anagnosis\Contracts\OcrFieldType;
+use Phoenixpev\Anagnosis\Data\ParsedFieldValue;
+
+final class {{ class }} implements OcrFieldType
+{
+    public function name(): string
+    {
+        return '{{ field_type_key }}';
+    }
+
+    /**
+     * @param  array<string, mixed>  $options
+     * @param  array<string, mixed>  $documentContext
+     */
+    public function parse(mixed $raw, array $options, array $documentContext): ParsedFieldValue
+    {
+        if ($raw === null || $raw === '') {
+            return new ParsedFieldValue(raw: $raw, normalized: null, parsedOk: true);
+        }
+
+        if (! is_scalar($raw)) {
+            return new ParsedFieldValue(
+                raw: $raw,
+                normalized: null,
+                parsedOk: false,
+                error: 'Value must be a scalar string.',
+            );
+        }
+
+        return new ParsedFieldValue(
+            raw: $raw,
+            normalized: trim((string) $raw),
+            parsedOk: true,
+        );
+    }
+
+    /**
+     * @param  array<string, mixed>  $options
+     * @return list<mixed>
+     */
+    public function defaultRules(array $options): array
+    {
+        return ['string'];
+    }
+
+    /**
+     * @param  array<string, mixed>  $options
+     * @return array<string, mixed>
+     */
+    public function describeForFrontend(array $options): array
+    {
+        return [
+            'type' => $this->name(),
+            'input' => 'text',
+        ];
+    }
+}
