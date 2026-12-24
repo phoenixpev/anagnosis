@@ -1,0 +1,1082 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, shallowRef, useId, useTemplateRef, watch } from 'vue';
+import { useOcrCanvas } from '../composables/useOcrCanvas';
+import { useOcrRedaction } from '../composables/useOcrRedaction';
+import type { ServerRedactionResponse } from '../composables/useOcrRedaction';
+import type {
+  BoundingBox,
+  OcrProfile,
+  Point2D,
+  QuadPoints,
+  RedactionBox,
+} from '../types';
+import { clamp, clampBbox, defaultQuadForRect } from '../utils/geometry';
+import { DEFAULT_OCR_PREFIX, isAbortError, joinOcrUrl, ocrFetchJson } from '../utils/http';
+import { resolveTranslations } from '../utils/i18n';
+import type { PartialOcrTranslations } from '../utils/i18n';
+
+type CanvasTool = 'inspect' | 'dewarp' | 'crop' | 'redact';
+
+interface PreprocessPreviewApiResponse {
+  preview_url?: string;
+  before_url?: string;
+  after_url?: string;
+  confidence_before?: number | null;
+  confidence_after?: number | null;
+  confidence_delta?: number | null;
+}
+
+const {
+  imageUrl,
+  scanId = null,
+  pageNumber = 1,
+  initialProfile = 'balanced',
+  redactionEnabled = true,
+  baselineConfidence = null,
+  prefix = DEFAULT_OCR_PREFIX,
+  translations = null,
+} = defineProps<{
+  imageUrl: string;
+  scanId?: string | null;
+  pageNumber?: number;
+  initialProfile?: OcrProfile;
+  redactionEnabled?: boolean;
+  baselineConfidence?: number | null;
+  prefix?: string;
+  translations?: PartialOcrTranslations | null;
+}>();
+
+const emit = defineEmits<{
+  apply: [
+    result: {
+      profile: OcrProfile;
+      rotation: number;
+      crop: BoundingBox | null;
+      quad: QuadPoints;
+      previewUrl: string;
+      confidenceDelta: number | null;
+    },
+  ];
+  redacted: [
+    payload: {
+      blob: Blob | null;
+      serverResult: ServerRedactionResponse | null;
+      boxes: RedactionBox[];
+    },
+  ];
+}>();
+
+const rootRef = useTemplateRef<HTMLElement>('rootEl');
+const stageRef = useTemplateRef<HTMLElement>('stageEl');
+const canvasRef = useTemplateRef<HTMLCanvasElement>('canvasEl');
+
+const profileId = useId();
+const curtainInputId = useId();
+
+const t = computed(() => resolveTranslations(translations));
+
+const canvasState = useOcrCanvas({ initialPage: pageNumber });
+const redaction = useOcrRedaction({ prefix });
+
+const activeTool = shallowRef<CanvasTool>('inspect');
+const selectedProfile = shallowRef<OcrProfile>(initialProfile);
+const curtainPercent = shallowRef<number>(50);
+const previewUrl = shallowRef<string>(imageUrl);
+const confidenceDelta = shallowRef<number | null>(null);
+const isLoadingImage = shallowRef<boolean>(false);
+const isApplying = shallowRef<boolean>(false);
+const imageError = shallowRef<string | null>(null);
+const statusMessage = shallowRef<string | null>(null);
+
+const quadPoints = shallowRef<QuadPoints>(defaultQuadForRect(1, 1));
+const cropBox = shallowRef<BoundingBox | null>(null);
+const draftRect = shallowRef<BoundingBox | null>(null);
+const naturalWidth = shallowRef<number>(800);
+const naturalHeight = shallowRef<number>(1100);
+
+let loadedImage: HTMLImageElement | null = null;
+let imageLoadToken = 0;
+let previewController: AbortController | null = null;
+let createdObjectUrl: string | null = null;
+
+type DragMode =
+  | { kind: 'corner'; index: 0 | 1 | 2 | 3 }
+  | { kind: 'curtain' }
+  | { kind: 'crop'; start: Point2D }
+  | { kind: 'redact'; start: Point2D };
+
+let activeDrag: DragMode | null = null;
+
+const PROFILE_LABELS: Readonly<Record<OcrProfile, string>> = {
+  fast_draft: 'Fast Draft',
+  balanced: 'Balanced',
+  mobile_photo: 'Mobile Photo',
+  thermal_receipt: 'Thermal Paper',
+  book_page: 'Book Page',
+  screenshot: 'Screenshot',
+  archival_high_accuracy: 'Archival High Accuracy',
+};
+
+const CORNER_LABELS: readonly string[] = [
+  'Top-left dewarp handle',
+  'Top-right dewarp handle',
+  'Bottom-right dewarp handle',
+  'Bottom-left dewarp handle',
+];
+
+const pageRedactionBoxes = computed<readonly RedactionBox[]>(
+  () => redaction.boxesByPage.value[pageNumber] ?? [],
+);
+
+const deltaBadge = computed<{ text: string; className: string } | null>(() => {
+  const delta = confidenceDelta.value;
+  if (delta === null || !Number.isFinite(delta)) {
+    return null;
+  }
+
+  const pct = delta * (Math.abs(delta) <= 1 ? 100 : 1);
+  const rounded = pct.toFixed(1);
+
+  if (pct > 0.05) {
+    return { text: `+${rounded}% confidence`, className: 'ocr-confidence-high' };
+  }
+
+  if (pct < -0.05) {
+    return { text: `${rounded}% confidence`, className: 'ocr-confidence-low' };
+  }
+
+  return { text: '0.0% change', className: 'ocr-surface-subtle' };
+});
+
+const polygonPointsSvg = computed<string>(() =>
+  quadPoints.value.map((pt) => `${pt.x * 100},${pt.y * 100}`).join(' '),
+);
+
+const stageAspectStyle = computed<Record<string, string>>(() => {
+  const rot = canvasState.rotation.value % 180;
+  const w = rot === 90 ? naturalHeight.value : naturalWidth.value;
+  const h = rot === 90 ? naturalWidth.value : naturalHeight.value;
+  return {
+    aspectRatio: `${Math.max(1, w)} / ${Math.max(1, h)}`,
+  };
+});
+
+const afterClipStyle = computed<Record<string, string>>(() => ({
+  clipPath: `inset(0 ${100 - curtainPercent.value}% 0 0)`,
+}));
+
+const localFilterStyle = computed<string>(() => {
+  switch (selectedProfile.value) {
+    case 'thermal_receipt':
+      return 'grayscale(1) contrast(1.45)';
+    case 'mobile_photo':
+      return 'contrast(1.18) brightness(1.06)';
+    case 'book_page':
+      return 'grayscale(0.7) contrast(1.22)';
+    case 'archival_high_accuracy':
+      return 'grayscale(0.4) contrast(1.15)';
+    case 'fast_draft':
+      return 'grayscale(1) contrast(1.1)';
+    case 'screenshot':
+    case 'balanced':
+    default:
+      return 'none';
+  }
+});
+
+const showCurtain = computed<boolean>(
+  () => previewUrl.value !== imageUrl || localFilterStyle.value !== 'none',
+);
+
+function revokeCreatedUrl(): void {
+  if (createdObjectUrl !== null) {
+    URL.revokeObjectURL(createdObjectUrl);
+    createdObjectUrl = null;
+  }
+}
+
+function drawBaseCanvas(): void {
+  const canvas = canvasRef.value;
+  if (canvas === null || loadedImage === null) {
+    return;
+  }
+
+  const deg = canvasState.rotation.value % 360;
+  const swap = deg === 90 || deg === 270;
+  const targetW = swap ? loadedImage.naturalHeight : loadedImage.naturalWidth;
+  const targetH = swap ? loadedImage.naturalWidth : loadedImage.naturalHeight;
+
+  canvas.width = Math.max(1, targetW);
+  canvas.height = Math.max(1, targetH);
+
+  const ctx = canvas.getContext('2d');
+  if (ctx === null) {
+    return;
+  }
+
+  ctx.save();
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.translate(canvas.width / 2, canvas.height / 2);
+  ctx.rotate((deg * Math.PI) / 180);
+  ctx.drawImage(
+    loadedImage,
+    -loadedImage.naturalWidth / 2,
+    -loadedImage.naturalHeight / 2,
+  );
+  ctx.restore();
+}
+
+function loadSourceImage(url: string): void {
+  const token = ++imageLoadToken;
+  isLoadingImage.value = true;
+  imageError.value = null;
+
+  if (!url) {
+    isLoadingImage.value = false;
+    loadedImage = null;
+    return;
+  }
+
+  const img = new Image();
+  img.crossOrigin = 'anonymous';
+  img.onload = () => {
+    if (token !== imageLoadToken) {
+      return;
+    }
+
+    loadedImage = img;
+    naturalWidth.value = img.naturalWidth || 800;
+    naturalHeight.value = img.naturalHeight || 1100;
+    isLoadingImage.value = false;
+    drawBaseCanvas();
+  };
+  img.onerror = () => {
+    if (token !== imageLoadToken) {
+      return;
+    }
+
+    // Fallback without CORS if host rejects anonymous cross-origin image headers.
+    const fallbackImg = new Image();
+    fallbackImg.onload = () => {
+      if (token !== imageLoadToken) {
+        return;
+      }
+      loadedImage = fallbackImg;
+      naturalWidth.value = fallbackImg.naturalWidth || 800;
+      naturalHeight.value = fallbackImg.naturalHeight || 1100;
+      isLoadingImage.value = false;
+      drawBaseCanvas();
+    };
+    fallbackImg.onerror = () => {
+      if (token !== imageLoadToken) {
+        return;
+      }
+      isLoadingImage.value = false;
+      imageError.value = 'Could not load document image preview.';
+    };
+    fallbackImg.src = url;
+  };
+  img.src = url;
+}
+
+watch(
+  () => imageUrl,
+  (next) => {
+    revokeCreatedUrl();
+    previewUrl.value = next;
+    confidenceDelta.value = null;
+    loadSourceImage(next);
+  },
+);
+
+watch(
+  () => initialProfile,
+  (next) => {
+    selectedProfile.value = next;
+  },
+);
+
+watch(
+  () => canvasState.rotation.value,
+  () => {
+    drawBaseCanvas();
+  },
+);
+
+function pointerToNormalized(event: PointerEvent): Point2D {
+  const stage = stageRef.value;
+  if (stage === null) {
+    return { x: 0, y: 0 };
+  }
+
+  const rect = stage.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) {
+    return { x: 0, y: 0 };
+  }
+
+  return {
+    x: clamp((event.clientX - rect.left) / rect.width, 0, 1),
+    y: clamp((event.clientY - rect.top) / rect.height, 0, 1),
+  };
+}
+
+function buildRectFromPoints(a: Point2D, b: Point2D): BoundingBox {
+  const x1 = Math.min(a.x, b.x);
+  const y1 = Math.min(a.y, b.y);
+  const x2 = Math.max(a.x, b.x);
+  const y2 = Math.max(a.y, b.y);
+  return clampBbox({ x: x1, y: y1, w: x2 - x1, h: y2 - y1 });
+}
+
+function stopWindowPointerTracking(): void {
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('pointermove', onWindowPointerMove);
+    window.removeEventListener('pointerup', onWindowPointerUp);
+    window.removeEventListener('pointercancel', onWindowPointerUp);
+  }
+}
+
+function startWindowPointerTracking(): void {
+  if (typeof window !== 'undefined') {
+    window.addEventListener('pointermove', onWindowPointerMove);
+    window.addEventListener('pointerup', onWindowPointerUp);
+    window.addEventListener('pointercancel', onWindowPointerUp);
+  }
+}
+
+function onWindowPointerMove(event: PointerEvent): void {
+  if (activeDrag === null) {
+    return;
+  }
+
+  const pt = pointerToNormalized(event);
+
+  if (activeDrag.kind === 'corner') {
+    const updated: QuadPoints = [
+      { ...quadPoints.value[0] },
+      { ...quadPoints.value[1] },
+      { ...quadPoints.value[2] },
+      { ...quadPoints.value[3] },
+    ];
+    updated[activeDrag.index] = pt;
+    quadPoints.value = updated;
+    return;
+  }
+
+  if (activeDrag.kind === 'curtain') {
+    curtainPercent.value = Math.round(pt.x * 100);
+    return;
+  }
+
+  if (activeDrag.kind === 'crop' || activeDrag.kind === 'redact') {
+    draftRect.value = buildRectFromPoints(activeDrag.start, pt);
+  }
+}
+
+function onWindowPointerUp(): void {
+  if (activeDrag === null) {
+    stopWindowPointerTracking();
+    return;
+  }
+
+  const completed = activeDrag;
+  activeDrag = null;
+  stopWindowPointerTracking();
+
+  if (draftRect.value !== null && draftRect.value.w > 0.01 && draftRect.value.h > 0.01) {
+    if (completed.kind === 'crop') {
+      cropBox.value = { ...draftRect.value };
+      statusMessage.value = 'Crop area updated.';
+    } else if (completed.kind === 'redact') {
+      redaction.addBox(pageNumber, draftRect.value, { label: 'Redacted region' });
+      statusMessage.value = 'Redaction box added.';
+    }
+  }
+
+  draftRect.value = null;
+}
+
+function onStagePointerDown(event: PointerEvent): void {
+  if (activeTool.value === 'crop') {
+    const start = pointerToNormalized(event);
+    activeDrag = { kind: 'crop', start };
+    draftRect.value = { x: start.x, y: start.y, w: 0, h: 0 };
+    startWindowPointerTracking();
+    return;
+  }
+
+  if (activeTool.value === 'redact' && redactionEnabled) {
+    const start = pointerToNormalized(event);
+    activeDrag = { kind: 'redact', start };
+    draftRect.value = { x: start.x, y: start.y, w: 0, h: 0 };
+    startWindowPointerTracking();
+  }
+}
+
+function onCornerPointerDown(index: 0 | 1 | 2 | 3): void {
+  activeDrag = { kind: 'corner', index };
+  startWindowPointerTracking();
+}
+
+function onCornerKeydown(index: 0 | 1 | 2 | 3, event: KeyboardEvent): void {
+  const step = event.shiftKey ? 0.05 : 0.01;
+  const current = quadPoints.value[index];
+  let dx = 0;
+  let dy = 0;
+
+  if (event.key === 'ArrowLeft') dx = -step;
+  else if (event.key === 'ArrowRight') dx = step;
+  else if (event.key === 'ArrowUp') dy = -step;
+  else if (event.key === 'ArrowDown') dy = step;
+  else return;
+
+  event.preventDefault();
+  const updated: QuadPoints = [
+    { ...quadPoints.value[0] },
+    { ...quadPoints.value[1] },
+    { ...quadPoints.value[2] },
+    { ...quadPoints.value[3] },
+  ];
+  updated[index] = {
+    x: clamp(current.x + dx, 0, 1),
+    y: clamp(current.y + dy, 0, 1),
+  };
+  quadPoints.value = updated;
+}
+
+function onCurtainPointerDown(): void {
+  activeDrag = { kind: 'curtain' };
+  startWindowPointerTracking();
+}
+
+function handleRotate(): void {
+  canvasState.pushHistory();
+  canvasState.rotateBy(90);
+  statusMessage.value = `Rotated to ${canvasState.rotation.value} degrees.`;
+}
+
+function onRootKeydown(event: KeyboardEvent): void {
+  const target = event.target;
+  if (
+    target instanceof HTMLInputElement ||
+    target instanceof HTMLTextAreaElement ||
+    target instanceof HTMLSelectElement
+  ) {
+    return;
+  }
+
+  if (event.key.toLowerCase() === 'r' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+    event.preventDefault();
+    handleRotate();
+  }
+}
+
+function resetDewarp(): void {
+  quadPoints.value = defaultQuadForRect(1, 1);
+  statusMessage.value = 'Perspective corners reset.';
+}
+
+function resetCrop(): void {
+  cropBox.value = null;
+  statusMessage.value = 'Crop reset.';
+}
+
+function boxStyle(bbox: BoundingBox): Record<string, string> {
+  return {
+    left: `${bbox.x * 100}%`,
+    top: `${bbox.y * 100}%`,
+    width: `${bbox.w * 100}%`,
+    height: `${bbox.h * 100}%`,
+  };
+}
+
+async function handleApply(): Promise<void> {
+  isApplying.value = true;
+  imageError.value = null;
+  statusMessage.value = null;
+
+  previewController?.abort();
+  const controller = new AbortController();
+  previewController = controller;
+
+  let nextPreviewUrl = previewUrl.value;
+  let nextDelta: number | null = confidenceDelta.value;
+
+  if (scanId !== null && scanId !== '') {
+    try {
+      const { data } = await ocrFetchJson<PreprocessPreviewApiResponse>(
+        joinOcrUrl(prefix, `/scans/${encodeURIComponent(scanId)}/preprocess-preview`),
+        {
+          method: 'POST',
+          signal: controller.signal,
+          body: JSON.stringify({
+            page: pageNumber,
+            profile: selectedProfile.value,
+            rotation: canvasState.rotation.value,
+            crop: cropBox.value,
+            quad: quadPoints.value,
+          }),
+        },
+      );
+
+      if (typeof data.after_url === 'string' && data.after_url.length > 0) {
+        nextPreviewUrl = data.after_url;
+      } else if (typeof data.preview_url === 'string' && data.preview_url.length > 0) {
+        nextPreviewUrl = data.preview_url;
+      }
+
+      if (typeof data.confidence_delta === 'number') {
+        nextDelta = data.confidence_delta;
+      } else if (
+        typeof data.confidence_after === 'number' &&
+        (typeof data.confidence_before === 'number' || baselineConfidence !== null)
+      ) {
+        const before = data.confidence_before ?? baselineConfidence ?? 0;
+        nextDelta = data.confidence_after - before;
+      }
+
+      previewUrl.value = nextPreviewUrl;
+      confidenceDelta.value = nextDelta;
+      statusMessage.value = 'Pre-processing preview updated.';
+    } catch (cause) {
+      if (isAbortError(cause)) {
+        return;
+      }
+      imageError.value =
+        cause instanceof Error ? cause.message : 'Failed to generate pre-processing preview.';
+      isApplying.value = false;
+      return;
+    } finally {
+      if (previewController === controller) {
+        previewController = null;
+      }
+    }
+  } else {
+    statusMessage.value = 'Pre-processing settings applied locally.';
+  }
+
+  isApplying.value = false;
+  emit('apply', {
+    profile: selectedProfile.value,
+    rotation: canvasState.rotation.value,
+    crop: cropBox.value === null ? null : { ...cropBox.value },
+    quad: [
+      { ...quadPoints.value[0] },
+      { ...quadPoints.value[1] },
+      { ...quadPoints.value[2] },
+      { ...quadPoints.value[3] },
+    ],
+    previewUrl: nextPreviewUrl,
+    confidenceDelta: nextDelta,
+  });
+}
+
+async function handleApplyRedactions(): Promise<void> {
+  const boxes: RedactionBox[] = pageRedactionBoxes.value.map((box) => ({
+    ...box,
+    bbox: { ...box.bbox },
+  }));
+  if (boxes.length === 0) {
+    return;
+  }
+
+  imageError.value = null;
+  let flattenedBlob: Blob | null = null;
+  let serverResult: ServerRedactionResponse | null = null;
+
+  const canvas = canvasRef.value;
+  if (canvas !== null) {
+    try {
+      flattenedBlob = await redaction.flattenCanvasWithoutExif(canvas, boxes, {
+        mimeType: 'image/png',
+      });
+      revokeCreatedUrl();
+      createdObjectUrl = URL.createObjectURL(flattenedBlob);
+      previewUrl.value = createdObjectUrl;
+    } catch (cause) {
+      imageError.value =
+        cause instanceof Error
+          ? cause.message
+          : 'Could not flatten image locally due to canvas restrictions.';
+    }
+  }
+
+  if (scanId !== null && scanId !== '') {
+    serverResult = await redaction.commitServerRedaction(scanId);
+    if (serverResult?.redacted_preview_url) {
+      previewUrl.value = serverResult.redacted_preview_url;
+    }
+  }
+
+  statusMessage.value = `Applied ${boxes.length} redaction box${boxes.length === 1 ? '' : 'es'}.`;
+  emit('redacted', {
+    blob: flattenedBlob,
+    serverResult,
+    boxes,
+  });
+}
+
+onMounted(() => {
+  loadSourceImage(imageUrl);
+});
+
+onBeforeUnmount(() => {
+  imageLoadToken += 1;
+  previewController?.abort();
+  previewController = null;
+  stopWindowPointerTracking();
+  revokeCreatedUrl();
+});
+</script>
+
+<template>
+  <section
+    ref="rootEl"
+    class="ocr-root ocr-panel ocr-preprocess"
+    tabindex="-1"
+    aria-label="Image pre-processing and redaction canvas"
+    @keydown="onRootKeydown"
+  >
+    <!-- Toolbar -->
+    <div class="ocr-pp-toolbar">
+      <div class="ocr-pp-tools" role="group" aria-label="Canvas tools">
+        <button
+          type="button"
+          class="ocr-btn ocr-btn-sm ocr-focus-ring"
+          :class="{ 'ocr-btn-active': activeTool === 'inspect' }"
+          @click="activeTool = 'inspect'"
+        >
+          Inspect
+        </button>
+        <button
+          type="button"
+          class="ocr-btn ocr-btn-sm ocr-focus-ring"
+          :class="{ 'ocr-btn-active': activeTool === 'dewarp' }"
+          @click="activeTool = 'dewarp'"
+        >
+          Dewarp
+        </button>
+        <button
+          type="button"
+          class="ocr-btn ocr-btn-sm ocr-focus-ring"
+          :class="{ 'ocr-btn-active': activeTool === 'crop' }"
+          @click="activeTool = 'crop'"
+        >
+          Crop
+        </button>
+        <button
+          v-if="redactionEnabled"
+          type="button"
+          class="ocr-btn ocr-btn-sm ocr-focus-ring"
+          :class="{ 'ocr-btn-active': activeTool === 'redact' }"
+          @click="activeTool = 'redact'"
+        >
+          {{ t.actions.redact }}
+        </button>
+      </div>
+
+      <div class="ocr-pp-controls">
+        <label :for="profileId" class="ocr-sr-only">Profile preset</label>
+        <select
+          :id="profileId"
+          v-model="selectedProfile"
+          class="ocr-select ocr-pp-select ocr-focus-ring"
+        >
+          <option v-for="(label, key) in PROFILE_LABELS" :key="key" :value="key">
+            {{ label }}
+          </option>
+        </select>
+
+        <button
+          type="button"
+          class="ocr-btn ocr-btn-sm ocr-focus-ring"
+          title="Rotate 90 degrees (R)"
+          @click="handleRotate"
+        >
+          Rotate (R)
+        </button>
+
+        <button
+          v-if="activeTool === 'dewarp'"
+          type="button"
+          class="ocr-btn ocr-btn-sm ocr-focus-ring"
+          @click="resetDewarp"
+        >
+          Reset corners
+        </button>
+
+        <button
+          v-if="cropBox"
+          type="button"
+          class="ocr-btn ocr-btn-sm ocr-focus-ring"
+          @click="resetCrop"
+        >
+          Reset crop
+        </button>
+
+        <template v-if="redactionEnabled">
+          <button
+            type="button"
+            class="ocr-btn ocr-btn-sm ocr-focus-ring"
+            :disabled="!redaction.canUndo.value"
+            @click="redaction.undo()"
+          >
+            {{ t.actions.undo }}
+          </button>
+          <button
+            type="button"
+            class="ocr-btn ocr-btn-sm ocr-focus-ring"
+            :disabled="!redaction.canRedo.value"
+            @click="redaction.redo()"
+          >
+            Redo
+          </button>
+        </template>
+
+        <span
+          v-if="deltaBadge"
+          class="ocr-pill ocr-tabular"
+          :class="deltaBadge.className"
+        >
+          {{ deltaBadge.text }}
+        </span>
+
+        <button
+          type="button"
+          class="ocr-btn ocr-btn-primary ocr-btn-sm ocr-focus-ring"
+          :disabled="isApplying"
+          @click="handleApply"
+        >
+          {{ isApplying ? 'Applying…' : t.actions.apply }}
+        </button>
+
+        <button
+          v-if="redactionEnabled && pageRedactionBoxes.length > 0"
+          type="button"
+          class="ocr-btn ocr-btn-danger ocr-btn-sm ocr-focus-ring"
+          :disabled="redaction.isCommitting.value"
+          @click="handleApplyRedactions"
+        >
+          {{ redaction.isCommitting.value ? 'Redacting…' : `Flatten & Redact (${pageRedactionBoxes.length})` }}
+        </button>
+      </div>
+    </div>
+
+    <!-- Error / Status banners -->
+    <div v-if="imageError" class="ocr-banner ocr-severity-error ocr-pp-alert" role="alert">
+      {{ imageError }}
+    </div>
+    <p v-if="statusMessage" class="ocr-sr-only" aria-live="polite">
+      {{ statusMessage }}
+    </p>
+
+    <!-- Canvas stage -->
+    <div class="ocr-canvas-stage ocr-pp-viewport">
+      <div v-if="isLoadingImage" class="ocr-skeleton ocr-pp-skeleton" role="status">
+        <span class="ocr-sr-only">Loading document image…</span>
+      </div>
+
+      <div
+        v-show="!isLoadingImage"
+        ref="stageEl"
+        class="ocr-pp-stage"
+        :class="{
+          'ocr-pp-cursor-cross': activeTool === 'crop' || activeTool === 'redact',
+        }"
+        :style="stageAspectStyle"
+        @pointerdown="onStagePointerDown"
+      >
+        <!-- Original canvas layer -->
+        <canvas ref="canvasEl" class="ocr-pp-canvas" />
+
+        <!-- After preview clipped by curtain slider -->
+        <img
+          v-if="showCurtain"
+          :src="previewUrl"
+          alt="Pre-processed document preview"
+          class="ocr-pp-after-img"
+          :style="{
+            ...afterClipStyle,
+            filter: previewUrl === imageUrl ? localFilterStyle : 'none',
+            transform: previewUrl === imageUrl && canvasState.rotation.value % 360 !== 0
+              ? `rotate(${canvasState.rotation.value}deg)`
+              : undefined,
+          }"
+        />
+
+        <!-- Curtain divider handle -->
+        <div
+          v-if="showCurtain"
+          class="ocr-curtain-divider"
+          :style="{ left: `${curtainPercent}%` }"
+        >
+          <div
+            class="ocr-curtain-knob ocr-pp-curtain-knob"
+            aria-hidden="true"
+            @pointerdown.stop="onCurtainPointerDown"
+          >
+            ↔
+          </div>
+        </div>
+
+        <!-- Crop overlay -->
+        <div
+          v-if="cropBox"
+          class="ocr-pp-crop-box"
+          :style="boxStyle(cropBox)"
+          aria-label="Selected crop region"
+        />
+
+        <!-- Redaction boxes -->
+        <div
+          v-for="box in pageRedactionBoxes"
+          :key="box.id"
+          class="ocr-pattern-redacted ocr-pp-redaction-box"
+          :style="boxStyle(box.bbox)"
+        >
+          <button
+            type="button"
+            class="ocr-pp-redaction-remove ocr-focus-ring"
+            :aria-label="`Remove redaction ${box.label ?? box.id}`"
+            @pointerdown.stop
+            @click.stop="redaction.removeBox(pageNumber, box.id)"
+          >
+            ×
+          </button>
+        </div>
+
+        <!-- Active drag draft -->
+        <div
+          v-if="draftRect"
+          class="ocr-pp-draft-box"
+          :class="activeTool === 'redact' ? 'ocr-pattern-redacted' : 'ocr-pp-crop-box'"
+          :style="boxStyle(draftRect)"
+        />
+
+        <!-- 4-point dewarp polygon & handles -->
+        <template v-if="activeTool === 'dewarp'">
+          <svg
+            class="ocr-pp-svg"
+            viewBox="0 0 100 100"
+            preserveAspectRatio="none"
+            aria-hidden="true"
+          >
+            <polygon
+              :points="polygonPointsSvg"
+              fill="rgba(29, 78, 216, 0.12)"
+              stroke="var(--ocr-accent)"
+              stroke-width="0.6"
+              vector-effect="non-scaling-stroke"
+            />
+          </svg>
+
+          <button
+            v-for="(pt, idx) in quadPoints"
+            :key="`corner-${idx}`"
+            type="button"
+            class="ocr-pp-corner-handle ocr-focus-ring"
+            :style="{ left: `${pt.x * 100}%`, top: `${pt.y * 100}%` }"
+            :aria-label="`${CORNER_LABELS[idx] ?? `Corner ${idx + 1}`}: x ${Math.round(pt.x * 100)}%, y ${Math.round(pt.y * 100)}%`"
+            @pointerdown.stop="onCornerPointerDown(idx as 0 | 1 | 2 | 3)"
+            @keydown="onCornerKeydown(idx as 0 | 1 | 2 | 3, $event)"
+          >
+            {{ idx + 1 }}
+          </button>
+        </template>
+      </div>
+    </div>
+
+    <!-- Accessible Before/After curtain slider control -->
+    <div v-if="showCurtain" class="ocr-pp-curtain-bar">
+      <label :for="curtainInputId" class="ocr-label ocr-pp-curtain-label">
+        Before / After split
+      </label>
+      <input
+        :id="curtainInputId"
+        v-model.number="curtainPercent"
+        type="range"
+        min="0"
+        max="100"
+        step="1"
+        class="ocr-pp-range ocr-focus-ring"
+      />
+      <span class="ocr-tabular ocr-subtle ocr-pp-curtain-value">{{ curtainPercent }}%</span>
+    </div>
+  </section>
+</template>
+
+<style scoped>
+.ocr-preprocess {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.ocr-pp-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.625rem 0.75rem;
+  border-bottom: 1px solid var(--ocr-border-subtle);
+  background-color: var(--ocr-surface-muted);
+}
+
+.ocr-pp-tools,
+.ocr-pp-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.375rem;
+}
+
+.ocr-pp-select {
+  width: auto;
+  min-height: 1.75rem;
+  padding: 0.1875rem 0.5rem;
+  font-size: 0.75rem;
+}
+
+.ocr-pp-alert {
+  margin: 0.625rem 0.75rem 0;
+}
+
+.ocr-pp-viewport {
+  border: 0;
+  border-radius: 0;
+  padding: 1rem;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 18rem;
+  overflow: auto;
+}
+
+.ocr-pp-skeleton {
+  width: 100%;
+  max-width: 28rem;
+  height: 22rem;
+}
+
+.ocr-pp-stage {
+  position: relative;
+  width: 100%;
+  max-width: 44rem;
+  background-color: var(--ocr-surface);
+  box-shadow: var(--ocr-shadow-sm);
+  user-select: none;
+  touch-action: none;
+  overflow: hidden;
+}
+
+.ocr-pp-cursor-cross {
+  cursor: crosshair;
+}
+
+.ocr-pp-canvas,
+.ocr-pp-after-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.ocr-pp-after-img {
+  pointer-events: none;
+}
+
+.ocr-pp-curtain-knob {
+  pointer-events: auto;
+  cursor: ew-resize;
+  font-size: 0.875rem;
+  font-weight: 700;
+}
+
+.ocr-pp-crop-box {
+  position: absolute;
+  border: 2px dashed var(--ocr-accent);
+  background-color: rgba(29, 78, 216, 0.12);
+  pointer-events: none;
+}
+
+.ocr-pp-draft-box {
+  position: absolute;
+  pointer-events: none;
+}
+
+.ocr-pp-redaction-box {
+  position: absolute;
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-end;
+}
+
+.ocr-pp-redaction-remove {
+  width: 1.5rem;
+  height: 1.5rem;
+  margin: 2px;
+  border: 1px solid var(--ocr-redaction-border);
+  border-radius: 9999px;
+  background-color: var(--ocr-surface);
+  color: var(--ocr-text);
+  font-size: 0.875rem;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.ocr-pp-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.ocr-pp-corner-handle {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  width: 1.75rem;
+  height: 1.75rem;
+  border-radius: 9999px;
+  border: 2px solid var(--ocr-accent);
+  background-color: var(--ocr-surface);
+  color: var(--ocr-accent);
+  font-size: 0.75rem;
+  font-weight: 700;
+  cursor: grab;
+  box-shadow: var(--ocr-shadow-sm);
+}
+
+.ocr-pp-corner-handle:active {
+  cursor: grabbing;
+}
+
+.ocr-pp-curtain-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.5rem 0.875rem;
+  border-top: 1px solid var(--ocr-border-subtle);
+  background-color: var(--ocr-surface-muted);
+}
+
+.ocr-pp-curtain-label {
+  margin: 0;
+  white-space: nowrap;
+}
+
+.ocr-pp-range {
+  flex: 1;
+  accent-color: var(--ocr-accent);
+}
+
+.ocr-pp-curtain-value {
+  min-width: 2.5rem;
+  text-align: right;
+  font-size: 0.75rem;
+}
+</style>
