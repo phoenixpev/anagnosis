@@ -341,7 +341,7 @@ it('runs ocr:install --components with import rewriting, ocr:doctor, ocr:prune, 
         ])->assertSuccessful();
 
         $vueFiles = glob($componentsDir.'/*.vue') ?: [];
-        expect($vueFiles)->toHaveCount(11);
+        expect($vueFiles)->toHaveCount(14);
 
         $panelSource = (string) file_get_contents($componentsDir.'/OcrAiAssistPanel.vue');
         expect($panelSource)->toContain("from '@phoenixpev/anagnosis'");
