@@ -1241,12 +1241,18 @@ final class PdfRedactor
 
         if ($annotsObjId !== null) {
             if ($keptRefs === []) {
-                $objects[$annotsObjId]['dictionary'] = '[]';
+                $objects[$annotsObjId] = [
+                    'dictionary' => '[]',
+                    'stream' => $objects[$annotsObjId]['stream'],
+                ];
 
                 return (string) preg_replace('/\/Annots\s+\d+\s+\d+\s+R(?![A-Za-z0-9])/', '', $pageDict);
             }
 
-            $objects[$annotsObjId]['dictionary'] = '['.implode(' ', $keptRefs).']';
+            $objects[$annotsObjId] = [
+                'dictionary' => '['.implode(' ', $keptRefs).']',
+                'stream' => $objects[$annotsObjId]['stream'],
+            ];
 
             return $pageDict;
         }
