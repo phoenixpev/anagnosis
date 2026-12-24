@@ -215,6 +215,15 @@ export {
 export type { FlattenRedactionOptions, RedactionImageSource } from './utils/canvasRedactor';
 
 export {
+  renderPdfToPreviewUrls,
+  revokePreviewUrls,
+} from './utils/pdfPreview';
+export type {
+  RenderPdfPreviewOptions,
+  RenderPdfPreviewResult,
+} from './utils/pdfPreview';
+
+export {
   DEFAULT_DRAFT_DB_NAME,
   DEFAULT_DRAFT_DB_VERSION,
   DEFAULT_DRAFT_MAX_ENTRIES,
