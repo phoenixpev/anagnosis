@@ -95,6 +95,7 @@ const mobileNavOpen = shallowRef(false)
 const tourOpen = shallowRef(false)
 const paletteOpen = shallowRef(false)
 const pendingTourOpen = shallowRef(false)
+const pendingPaletteOpen = shallowRef(false)
 const isUpdatingSettings = shallowRef(false)
 const confirmingReset = shallowRef(false)
 const isResetting = shallowRef(false)
@@ -256,11 +257,57 @@ const commandItems = computed<OcrCommandItem[]>(() => [
   },
 ])
 
+function isBlockedByAnotherModal(): boolean {
+  if (tourOpen.value) {
+    return true
+  }
+  if (typeof document === 'undefined') {
+    return false
+  }
+  const dialogs = document.querySelectorAll('[aria-modal="true"]')
+  for (const dialog of dialogs) {
+    if (mobileDrawerRef.value !== null && dialog.contains(mobileDrawerRef.value)) {
+      continue
+    }
+    if (dialog.closest('.ocr-cmd-backdrop') !== null) {
+      continue
+    }
+    return true
+  }
+  return false
+}
+
 function openCommandPalette(): void {
+  if (isBlockedByAnotherModal()) {
+    return
+  }
   if (mobileNavOpen.value) {
-    mobileNavOpen.value = false
+    pendingPaletteOpen.value = true
+    closeMobileNav(false)
+    return
   }
   paletteOpen.value = true
+}
+
+function handlePaletteOpenChange(nextOpen: boolean): void {
+  if (!nextOpen) {
+    paletteOpen.value = false
+    return
+  }
+  openCommandPalette()
+}
+
+function handlePaletteShortcutGuard(event: KeyboardEvent): void {
+  if (
+    (event.metaKey || event.ctrlKey) &&
+    !event.altKey &&
+    event.key.toLowerCase() === 'k' &&
+    !paletteOpen.value &&
+    isBlockedByAnotherModal()
+  ) {
+    event.preventDefault()
+    event.stopPropagation()
+  }
 }
 
 function handlePaletteClose(): void {
@@ -551,6 +598,15 @@ watch(mobileNavOpen, (opened) => {
     })
   } else {
     restoreMobileBodyScroll()
+    if (pendingPaletteOpen.value) {
+      pendingPaletteOpen.value = false
+      void nextTick(() => {
+        if (!mobileNavOpen.value && !isBlockedByAnotherModal()) {
+          mobileMenuTriggerRef.value?.focus()
+          paletteOpen.value = true
+        }
+      })
+    }
   }
 })
 
@@ -566,12 +622,14 @@ function handleDesktopMediaChange(event: MediaQueryListEvent): void {
 
 onMounted(() => {
   isDark.value = document.documentElement.classList.contains('dark')
+  document.addEventListener('keydown', handlePaletteShortcutGuard, true)
   window.addEventListener('keydown', handleKeydown)
   if (typeof window.matchMedia === 'function') {
     desktopMediaQuery = window.matchMedia('(min-width: 1024px)')
     desktopMediaQuery.addEventListener('change', handleDesktopMediaChange)
   }
   removeNavigateListener = router.on('navigate', () => {
+    pendingPaletteOpen.value = false
     mobileNavOpen.value = false
     paletteOpen.value = false
     pendingTourOpen.value = false
@@ -583,6 +641,8 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  pendingPaletteOpen.value = false
+  document.removeEventListener('keydown', handlePaletteShortcutGuard, true)
   window.removeEventListener('keydown', handleKeydown)
   desktopMediaQuery?.removeEventListener('change', handleDesktopMediaChange)
   desktopMediaQuery = null
@@ -1085,8 +1145,9 @@ onUnmounted(() => {
 
     <!-- Global Command Palette (Cmd+K / Ctrl+K) -->
     <OcrCommandPalette
-      v-model:open="paletteOpen"
+      :open="paletteOpen"
       :commands="commandItems"
+      @update:open="handlePaletteOpenChange"
       @close="handlePaletteClose"
       @execute="handleCommandExecute"
     />
