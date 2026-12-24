@@ -1428,6 +1428,11 @@ export interface OcrTranslations {
     reocr_region: string;
     reocr_active_word: string;
     reocr_hint: string;
+    reocr_draw_banner?: string;
+    reocr_drawn_badge?: string;
+    reocr_drawn_status?: string;
+    reocr_cancel_drawing?: string;
+    reocr_clear_box?: string;
   };
   mapper?: {
     open_sheet: string;
@@ -1513,7 +1518,7 @@ export interface ResolvedOcrTranslations extends OcrTranslations {
   palette: NonNullable<OcrTranslations['palette']>;
   templates: NonNullable<OcrTranslations['templates']>;
   ai: Required<NonNullable<OcrTranslations['ai']>>;
-  viewer: NonNullable<OcrTranslations['viewer']>;
+  viewer: Required<NonNullable<OcrTranslations['viewer']>>;
   mapper: NonNullable<OcrTranslations['mapper']>;
   camera: Required<NonNullable<OcrTranslations['camera']>>;
   inspector: Required<NonNullable<OcrTranslations['inspector']>>;

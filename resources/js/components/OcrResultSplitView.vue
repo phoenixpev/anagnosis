@@ -12,7 +12,7 @@ import type {
   ScanResponse,
 } from '../types';
 import { clamp, clampBbox } from '../utils/geometry';
-import { resolveTranslations } from '../utils/i18n';
+import { formatTranslation, resolveTranslations } from '../utils/i18n';
 import type { PartialOcrTranslations } from '../utils/i18n';
 
 const {
@@ -68,6 +68,8 @@ const exportTriggerRef = useTemplateRef<HTMLButtonElement>('exportTriggerEl');
 const editorTabRef = useTemplateRef<HTMLButtonElement>('editorTabEl');
 const syncTabRef = useTemplateRef<HTMLButtonElement>('syncTabEl');
 const pageCanvasRef = useTemplateRef<HTMLElement>('pageCanvasEl');
+const reocrToggleRef = useTemplateRef<HTMLButtonElement>('reocrToggleEl');
+const cancelDrawingBtnRef = useTemplateRef<HTMLButtonElement>('cancelDrawingBtnEl');
 const wordButtonRefs = new Map<number, HTMLButtonElement>();
 const syncChipRefs = new Map<number, HTMLButtonElement>();
 const exportItemRefs = new Map<number, HTMLButtonElement>();
@@ -87,8 +89,11 @@ const localFontFamily = shallowRef<OcrFontFamily>(fontFamily);
 const localShowMinimap = shallowRef<boolean>(showMinimap);
 const reocrMode = shallowRef<boolean>(false);
 const reocrDraftRect = shallowRef<BoundingBox | null>(null);
+const lastReocrRect = shallowRef<BoundingBox | null>(null);
+const naturalImageDims = shallowRef<{ w: number; h: number } | null>(null);
 const liveAnnouncement = shallowRef<string>('');
 let reocrStart: Point2D | null = null;
+let activeReocrPointerId: number | null = null;
 
 const ALL_EXPORT_FORMATS: ReadonlyArray<{ format: ExportFormat; label: string }> = [
   { format: 'txt', label: 'Plain Text (.txt)' },
@@ -133,9 +138,22 @@ const visibleExportFormats = computed<ReadonlyArray<{ format: ExportFormat; labe
 watch(
   () => activePage,
   (next) => {
-    currentPageNumber.value = Math.max(1, next);
+    const nextPage = Math.max(1, next);
+    if (nextPage !== currentPageNumber.value) {
+      selectedWordIndex.value = null;
+      cancelReocrSelection();
+      lastReocrRect.value = null;
+    }
+    currentPageNumber.value = nextPage;
+  },
+);
+
+watch(
+  () => scan?.scan_id,
+  () => {
     selectedWordIndex.value = null;
     cancelReocrSelection();
+    lastReocrRect.value = null;
   },
 );
 
@@ -230,6 +248,48 @@ const currentPreviewUrl = computed<string | null>(() => {
   return scan.preview_urls[key] ?? null;
 });
 
+watch(currentPreviewUrl, () => {
+  naturalImageDims.value = null;
+});
+
+function onPreviewImageLoad(event: Event): void {
+  const target = event.target;
+  if (!(target instanceof HTMLImageElement)) {
+    return;
+  }
+  if (target.naturalWidth > 0 && target.naturalHeight > 0) {
+    naturalImageDims.value = {
+      w: target.naturalWidth,
+      h: target.naturalHeight,
+    };
+  }
+}
+
+function onPreviewImageError(): void {
+  naturalImageDims.value = null;
+}
+
+const drawnBadgeClasses = computed<string[]>(() => {
+  const rect = lastReocrRect.value;
+  const classes: string[] = ['ocr-sv-reocr-badge'];
+  if (rect === null) {
+    return classes;
+  }
+  if (rect.y < 0.05) {
+    classes.push(rect.y + rect.h <= 0.92 ? 'ocr-sv-reocr-badge-below' : 'ocr-sv-reocr-badge-inside');
+  }
+  if (rect.x > 0.75) {
+    classes.push('ocr-sv-reocr-badge-end');
+  }
+  return classes;
+});
+
+const drawnStatusMessage = computed<string>(() =>
+  formatTranslation(t.value.viewer.reocr_drawn_status, {
+    page: currentPage.value?.page_number ?? currentPageNumber.value,
+  }),
+);
+
 const oversizedWarnings = computed<OcrWarning[]>(() => {
   const warnings = scan?.result?.warnings ?? [];
   return warnings.filter((w) => w.code === 'oversized_page_downscaled');
@@ -254,8 +314,9 @@ const qualityScore = computed<number | null>(() => {
 });
 
 const pageAspectStyle = computed<Record<string, string>>(() => {
-  const w = currentPage.value?.width_px ?? 1240;
-  const h = currentPage.value?.height_px ?? 1754;
+  const dims = currentPreviewUrl.value !== null ? naturalImageDims.value : null;
+  const w = dims?.w ?? currentPage.value?.width_px ?? 1240;
+  const h = dims?.h ?? currentPage.value?.height_px ?? 1754;
   return {
     aspectRatio: `${Math.max(1, w)} / ${Math.max(1, h)}`,
     width: `${zoomPercent.value}%`,
@@ -345,6 +406,9 @@ function bboxStyle(bbox: BoundingBox): Record<string, string> {
 }
 
 function handlePageSelect(pageNum: number): void {
+  if (pageNum !== currentPageNumber.value) {
+    lastReocrRect.value = null;
+  }
   currentPageNumber.value = pageNum;
   selectedWordIndex.value = null;
   cancelReocrSelection();
@@ -544,9 +608,16 @@ function onDocumentKeydown(event: KeyboardEvent): void {
 
   if (reocrMode.value) {
     event.preventDefault();
+    const shouldRestoreFocus =
+      typeof document !== 'undefined' && document.activeElement === cancelDrawingBtnRef.value;
     reocrMode.value = false;
     cancelReocrSelection();
     liveAnnouncement.value = 'Region re-OCR selection mode disabled.';
+    if (shouldRestoreFocus) {
+      void nextTick(() => {
+        reocrToggleRef.value?.focus();
+      });
+    }
   }
 }
 
@@ -575,16 +646,41 @@ watch([exportMenuOpen, reocrMode, reocrDraftRect], ([menuOpen, reocrActive, draf
   }
 });
 
+function isMismatchedPointer(event: PointerEvent): boolean {
+  return (
+    activeReocrPointerId !== null &&
+    typeof event.pointerId === 'number' &&
+    event.pointerId !== activeReocrPointerId
+  );
+}
+
+function releaseReocrPointerCapture(): void {
+  const pointerId = activeReocrPointerId;
+  activeReocrPointerId = null;
+  const canvas = pageCanvasRef.value;
+  if (canvas === null || pointerId === null || typeof canvas.releasePointerCapture !== 'function') {
+    return;
+  }
+  try {
+    if (typeof canvas.hasPointerCapture !== 'function' || canvas.hasPointerCapture(pointerId)) {
+      canvas.releasePointerCapture(pointerId);
+    }
+  } catch {
+    // Ignore synthetic pointer events without an active capture.
+  }
+}
+
 function stopReocrPointerTracking(): void {
+  releaseReocrPointerCapture();
   if (typeof window !== 'undefined') {
     window.removeEventListener('pointermove', onReocrPointerMove);
     window.removeEventListener('pointerup', onReocrPointerUp);
-    window.removeEventListener('pointercancel', onReocrPointerUp);
+    window.removeEventListener('pointercancel', onReocrPointerCancel);
   }
 }
 
 function cancelReocrSelection(): void {
-  if (reocrStart !== null || reocrDraftRect.value !== null) {
+  if (reocrStart !== null || reocrDraftRect.value !== null || activeReocrPointerId !== null) {
     reocrStart = null;
     reocrDraftRect.value = null;
     stopReocrPointerTracking();
@@ -607,21 +703,31 @@ function pointerToCanvasNormalized(event: PointerEvent): Point2D {
 }
 
 function onCanvasPointerDown(event: PointerEvent): void {
-  if (!reocrMode.value || event.button !== 0) {
+  if (!reocrMode.value || event.button !== 0 || activeReocrPointerId !== null) {
     return;
   }
   event.preventDefault();
+  lastReocrRect.value = null;
   reocrStart = pointerToCanvasNormalized(event);
   reocrDraftRect.value = { x: reocrStart.x, y: reocrStart.y, w: 0, h: 0 };
+  activeReocrPointerId = typeof event.pointerId === 'number' ? event.pointerId : null;
+  const canvas = pageCanvasRef.value;
+  if (canvas !== null && activeReocrPointerId !== null && typeof canvas.setPointerCapture === 'function') {
+    try {
+      canvas.setPointerCapture(activeReocrPointerId);
+    } catch {
+      // Ignore synthetic pointer events without an active browser pointer ID.
+    }
+  }
   if (typeof window !== 'undefined') {
     window.addEventListener('pointermove', onReocrPointerMove);
     window.addEventListener('pointerup', onReocrPointerUp);
-    window.addEventListener('pointercancel', onReocrPointerUp);
+    window.addEventListener('pointercancel', onReocrPointerCancel);
   }
 }
 
 function onReocrPointerMove(event: PointerEvent): void {
-  if (reocrStart === null) {
+  if (reocrStart === null || isMismatchedPointer(event)) {
     return;
   }
   const pt = pointerToCanvasNormalized(event);
@@ -632,18 +738,32 @@ function onReocrPointerMove(event: PointerEvent): void {
   reocrDraftRect.value = clampBbox({ x: x1, y: y1, w: x2 - x1, h: y2 - y1 });
 }
 
-function onReocrPointerUp(): void {
+function onReocrPointerUp(event: PointerEvent): void {
+  if (isMismatchedPointer(event)) {
+    return;
+  }
   const rect = reocrDraftRect.value;
   reocrStart = null;
   reocrDraftRect.value = null;
   stopReocrPointerTracking();
-  if (rect !== null && rect.w >= 0.015 && rect.h >= 0.012) {
+  if (rect !== null && rect.w >= 0.008 && rect.h >= 0.008) {
+    const normalized = clampBbox(rect);
+    const page = currentPage.value?.page_number ?? currentPageNumber.value;
+    lastReocrRect.value = normalized;
     emit('reocr-region', {
-      page: currentPage.value?.page_number ?? currentPageNumber.value,
-      bbox: clampBbox(rect),
+      page,
+      bbox: normalized,
     });
-    liveAnnouncement.value = `Requested region re-OCR on page ${currentPage.value?.page_number ?? currentPageNumber.value}.`;
+    liveAnnouncement.value = `Requested region re-OCR on page ${page}. ${t.value.viewer.reocr_drawn_badge}.`;
   }
+}
+
+function onReocrPointerCancel(event: PointerEvent): void {
+  if (isMismatchedPointer(event)) {
+    return;
+  }
+  cancelReocrSelection();
+  liveAnnouncement.value = 'Region re-OCR selection cancelled.';
 }
 
 function toggleLineStripMode(): void {
@@ -677,8 +797,29 @@ function toggleReocrMode(): void {
     cancelReocrSelection();
   }
   liveAnnouncement.value = reocrMode.value
-    ? t.value.viewer.reocr_hint
+    ? t.value.viewer.reocr_draw_banner
     : 'Region re-OCR selection mode disabled.';
+}
+
+function cancelDrawingMode(): void {
+  reocrMode.value = false;
+  cancelReocrSelection();
+  liveAnnouncement.value = 'Region re-OCR selection mode disabled.';
+  void nextTick(() => {
+    reocrToggleRef.value?.focus();
+  });
+}
+
+function clearReocrBox(): void {
+  lastReocrRect.value = null;
+  liveAnnouncement.value = 'Drawn region cleared.';
+  void nextTick(() => {
+    if (reocrMode.value) {
+      cancelDrawingBtnRef.value?.focus();
+      return;
+    }
+    reocrToggleRef.value?.focus();
+  });
 }
 
 function triggerSelectedWordReocr(): void {
@@ -836,6 +977,7 @@ function zoomFit(): void {
           </button>
 
           <button
+            ref="reocrToggleEl"
             type="button"
             class="ocr-btn ocr-btn-sm ocr-focus-ring"
             :class="{ 'ocr-btn-active': reocrMode }"
@@ -979,67 +1121,117 @@ function zoomFit(): void {
 
       <!-- Side-by-side split layout -->
       <div class="ocr-sv-grid">
-        <!-- Left: image canvas with normalized bbox overlays -->
-        <div class="ocr-canvas-stage ocr-sv-canvas-pane">
+        <!-- Left: draw bar + image canvas with normalized bbox overlays -->
+        <div class="ocr-sv-canvas-column">
           <div
-            ref="pageCanvasEl"
-            class="ocr-sv-page-canvas"
-            :class="{ 'ocr-sv-reocr-cursor': reocrMode }"
-            :style="pageAspectStyle"
-            @pointerdown="onCanvasPointerDown"
+            v-if="reocrMode || lastReocrRect"
+            class="ocr-sv-draw-bar"
+            role="region"
+            :aria-label="t.viewer.reocr_region"
           >
-            <img
-              v-if="currentPreviewUrl"
-              :src="currentPreviewUrl"
-              :alt="`Scanned document page ${currentPage?.page_number ?? currentPageNumber}`"
-              class="ocr-sv-page-img"
-            />
-            <div v-else class="ocr-sv-no-preview ocr-subtle">
-              Page {{ currentPage?.page_number ?? currentPageNumber }} (no server preview image)
+            <p class="ocr-sv-draw-bar-text">
+              {{ reocrMode ? t.viewer.reocr_draw_banner : drawnStatusMessage }}
+            </p>
+            <div class="ocr-sv-draw-bar-actions">
+              <button
+                v-if="lastReocrRect"
+                type="button"
+                class="ocr-btn ocr-btn-sm ocr-focus-ring"
+                @click="clearReocrBox"
+              >
+                {{ t.viewer.reocr_clear_box }}
+              </button>
+              <button
+                v-if="reocrMode"
+                ref="cancelDrawingBtnEl"
+                type="button"
+                class="ocr-btn ocr-btn-sm ocr-focus-ring"
+                @click="cancelDrawingMode"
+              >
+                {{ t.viewer.reocr_cancel_drawing }}
+              </button>
             </div>
+          </div>
 
-            <!-- Word bounding boxes -->
-            <button
-              v-for="(word, idx) in currentWords"
-              :key="`w-${currentPageNumber}-${idx}`"
-              :ref="(el) => setWordRef(idx, el)"
-              type="button"
-              :tabindex="idx === rovingWordIndex ? 0 : -1"
-              :class="wordClass(word, idx)"
-              :style="bboxStyle(word.bbox)"
-              :aria-label="`${word.text} (${Math.round(word.confidence * 100)}% confidence)`"
-              :aria-pressed="selectedWordIndex === idx"
-              :title="`${word.text} — ${Math.round(word.confidence * 100)}%`"
-              @click="selectWord(word, idx, $event, true)"
-              @keydown="onOverlayKeydown(idx, $event)"
+          <div class="ocr-canvas-stage ocr-sv-canvas-pane">
+            <div
+              ref="pageCanvasEl"
+              class="ocr-sv-page-canvas"
+              :class="{
+                'ocr-sv-reocr-cursor': reocrMode,
+                'ocr-sv-drawing-active': reocrMode,
+              }"
+              :style="pageAspectStyle"
+              @pointerdown="onCanvasPointerDown"
             >
-              <span class="ocr-sr-only">{{ word.text }}</span>
-            </button>
+              <img
+                v-if="currentPreviewUrl"
+                :src="currentPreviewUrl"
+                :alt="`Scanned document page ${currentPage?.page_number ?? currentPageNumber}`"
+                class="ocr-sv-page-img"
+                draggable="false"
+                @load="onPreviewImageLoad"
+                @error="onPreviewImageError"
+              />
+              <div v-else class="ocr-sv-no-preview ocr-subtle">
+                Page {{ currentPage?.page_number ?? currentPageNumber }} (no server preview image)
+              </div>
 
-            <!-- Active field provenance highlight -->
-            <div
-              v-if="activeFieldBbox"
-              class="ocr-bbox-active ocr-sv-field-highlight"
-              :style="bboxStyle(activeFieldBbox)"
-              aria-hidden="true"
-            />
+              <!-- Word bounding boxes -->
+              <button
+                v-for="(word, idx) in currentWords"
+                :key="`w-${currentPageNumber}-${idx}`"
+                :ref="(el) => setWordRef(idx, el)"
+                type="button"
+                :tabindex="idx === rovingWordIndex ? 0 : -1"
+                :class="wordClass(word, idx)"
+                :style="bboxStyle(word.bbox)"
+                :aria-label="`${word.text} (${Math.round(word.confidence * 100)}% confidence)`"
+                :aria-pressed="selectedWordIndex === idx"
+                :title="`${word.text} — ${Math.round(word.confidence * 100)}%`"
+                @click="selectWord(word, idx, $event, true)"
+                @keydown="onOverlayKeydown(idx, $event)"
+              >
+                <span class="ocr-sr-only">{{ word.text }}</span>
+              </button>
 
-            <!-- Validation hard-error bounding boxes -->
-            <div
-              v-for="(errBox, idx) in errorBboxes"
-              :key="`err-${idx}`"
-              class="ocr-bbox-error ocr-sv-field-highlight"
-              :style="bboxStyle(errBox)"
-              aria-hidden="true"
-            />
+              <!-- Active field provenance highlight -->
+              <div
+                v-if="activeFieldBbox"
+                class="ocr-bbox-active ocr-sv-field-highlight"
+                :style="bboxStyle(activeFieldBbox)"
+                aria-hidden="true"
+              />
 
-            <!-- Region re-OCR draft selection rectangle -->
-            <div
-              v-if="reocrDraftRect"
-              class="ocr-sv-reocr-draft"
-              :style="bboxStyle(reocrDraftRect)"
-              aria-hidden="true"
-            />
+              <!-- Validation hard-error bounding boxes -->
+              <div
+                v-for="(errBox, idx) in errorBboxes"
+                :key="`err-${idx}`"
+                class="ocr-bbox-error ocr-sv-field-highlight"
+                :style="bboxStyle(errBox)"
+                aria-hidden="true"
+              />
+
+              <!-- Persistent last drawn region re-OCR selection -->
+              <div
+                v-if="lastReocrRect"
+                class="ocr-sv-reocr-selection"
+                :style="bboxStyle(lastReocrRect)"
+                aria-hidden="true"
+              >
+                <span :class="drawnBadgeClasses">
+                  {{ t.viewer.reocr_drawn_badge }}
+                </span>
+              </div>
+
+              <!-- Region re-OCR draft selection rectangle -->
+              <div
+                v-if="reocrDraftRect"
+                class="ocr-sv-reocr-draft"
+                :style="bboxStyle(reocrDraftRect)"
+                aria-hidden="true"
+              />
+            </div>
           </div>
         </div>
 
@@ -1322,20 +1514,54 @@ function zoomFit(): void {
   }
 }
 
-.ocr-sv-canvas-pane {
-  border: 0;
-  border-radius: 0;
+.ocr-sv-canvas-column {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
   border-bottom: 1px solid var(--ocr-border-subtle);
-  padding: 0.75rem;
-  overflow: auto;
-  max-height: 36rem;
 }
 
 @media (min-width: 768px) {
-  .ocr-sv-canvas-pane {
+  .ocr-sv-canvas-column {
     border-bottom: 0;
     border-right: 1px solid var(--ocr-border-subtle);
   }
+}
+
+.ocr-sv-draw-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-shrink: 0;
+  padding: 0.5rem 0.75rem;
+  background-color: var(--ocr-accent-soft);
+  color: var(--ocr-text);
+  border-bottom: 1px solid var(--ocr-accent-border);
+  font-size: 0.8125rem;
+  line-height: 1.25rem;
+}
+
+.ocr-sv-draw-bar-text {
+  margin: 0;
+  font-weight: 500;
+}
+
+.ocr-sv-draw-bar-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.375rem;
+}
+
+.ocr-sv-canvas-pane {
+  flex: 1;
+  border: 0;
+  border-radius: 0;
+  padding: 0.75rem;
+  overflow: auto;
+  max-height: 36rem;
 }
 
 .ocr-sv-page-canvas {
@@ -1350,7 +1576,7 @@ function zoomFit(): void {
   display: block;
   width: 100%;
   height: 100%;
-  object-fit: contain;
+  object-fit: fill;
 }
 
 .ocr-sv-no-preview {
@@ -1532,20 +1758,67 @@ function zoomFit(): void {
   color: var(--ocr-error-fg);
 }
 
-.ocr-sv-reocr-cursor {
+.ocr-sv-reocr-cursor,
+.ocr-sv-drawing-active {
   cursor: crosshair;
   touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
-.ocr-sv-reocr-cursor .ocr-sv-word-box {
+.ocr-sv-drawing-active .ocr-sv-word-box,
+.ocr-sv-drawing-active .ocr-sv-page-img {
   pointer-events: none;
+}
+
+.ocr-sv-reocr-selection {
+  position: absolute;
+  border: 2px dashed var(--ocr-accent);
+  background-color: rgba(29, 78, 216, 0.12);
+  background-color: color-mix(in srgb, var(--ocr-accent) 12%, transparent);
+  box-shadow: 0 0 0 2px var(--ocr-accent-soft);
+  pointer-events: none;
+  z-index: 14;
+}
+
+.ocr-sv-reocr-badge {
+  position: absolute;
+  top: -1.375rem;
+  left: -2px;
+  display: inline-flex;
+  align-items: center;
+  padding: 0.0625rem 0.375rem;
+  border-radius: 3px;
+  background-color: var(--ocr-accent);
+  color: var(--ocr-accent-contrast);
+  font-size: 0.6875rem;
+  font-weight: 600;
+  line-height: 1.125rem;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.ocr-sv-reocr-badge-below {
+  top: calc(100% + 2px);
+}
+
+.ocr-sv-reocr-badge-inside {
+  top: 2px;
+  left: 2px;
+}
+
+.ocr-sv-reocr-badge-end {
+  left: auto;
+  right: -2px;
 }
 
 .ocr-sv-reocr-draft {
   position: absolute;
   border: 2px dashed var(--ocr-accent);
   background-color: rgba(29, 78, 216, 0.18);
+  background-color: color-mix(in srgb, var(--ocr-accent) 18%, transparent);
   pointer-events: none;
+  z-index: 15;
 }
 
 .ocr-sv-strip-empty {

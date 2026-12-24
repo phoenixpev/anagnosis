@@ -109,6 +109,7 @@ const t = computed(() => resolveTranslations(translations));
 const activePage = shallowRef<number>(1);
 const drawTool = shallowRef<ActiveZoneType>('field');
 const draftRect = shallowRef<BoundingBox | null>(null);
+const naturalImageDims = shallowRef<{ w: number; h: number } | null>(null);
 const packImportOpen = shallowRef<boolean>(false);
 const packImportJson = shallowRef<string>('');
 const packImportErrors = shallowRef<string[]>([]);
@@ -218,9 +219,31 @@ const previewUrl = computed<string | null>(() => {
   return scan.preview_urls[String(activePageData.value?.page_number ?? activePage.value)] ?? null;
 });
 
+watch([previewUrl, activePage], () => {
+  naturalImageDims.value = null;
+});
+
+function onPreviewImageLoad(event: Event): void {
+  const target = event.target;
+  if (!(target instanceof HTMLImageElement)) {
+    return;
+  }
+  if (target.naturalWidth > 0 && target.naturalHeight > 0) {
+    naturalImageDims.value = {
+      w: target.naturalWidth,
+      h: target.naturalHeight,
+    };
+  }
+}
+
+function onPreviewImageError(): void {
+  naturalImageDims.value = null;
+}
+
 const stageAspectStyle = computed<Record<string, string>>(() => {
-  const w = activePageData.value?.width_px ?? 1240;
-  const h = activePageData.value?.height_px ?? 1754;
+  const dims = previewUrl.value !== null ? naturalImageDims.value : null;
+  const w = dims?.w ?? activePageData.value?.width_px ?? 1240;
+  const h = dims?.h ?? activePageData.value?.height_px ?? 1754;
   return {
     aspectRatio: `${Math.max(1, w)} / ${Math.max(1, h)}`,
   };
@@ -1303,6 +1326,8 @@ onBeforeUnmount(() => {
             :alt="`Template canvas page ${activePage}`"
             class="ocr-tb-page-img"
             draggable="false"
+            @load="onPreviewImageLoad"
+            @error="onPreviewImageError"
           />
           <div v-else class="ocr-tb-no-preview ocr-subtle">
             Drag to draw normalized [0..1] template zones
@@ -2067,7 +2092,7 @@ onBeforeUnmount(() => {
   display: block;
   width: 100%;
   height: 100%;
-  object-fit: contain;
+  object-fit: fill;
   pointer-events: none;
 }
 
