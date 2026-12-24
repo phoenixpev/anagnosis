@@ -90,7 +90,30 @@ const builderSectionRef = useTemplateRef<HTMLElement>('builderSectionEl')
 const packFileInputRef = useTemplateRef<HTMLInputElement>('packFileInputEl')
 
 let sampleAbortController: AbortController | null = null
+let redactAbortController: AbortController | null = null
 let revokeDownloadTimer: ReturnType<typeof setTimeout> | null = null
+let pendingDownloadUrl: string | null = null
+
+function preferredScrollBehavior(): ScrollBehavior {
+  if (
+    typeof window !== 'undefined' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  ) {
+    return 'auto'
+  }
+  return 'smooth'
+}
+
+function revokeDownloadUrl(): void {
+  if (revokeDownloadTimer !== null) {
+    clearTimeout(revokeDownloadTimer)
+    revokeDownloadTimer = null
+  }
+  if (pendingDownloadUrl !== null) {
+    URL.revokeObjectURL(pendingDownloadUrl)
+    pendingDownloadUrl = null
+  }
+}
 
 const driverLocality = computed(() => getDriverLocality(demoState.value.ocrDriver))
 const driverLabel = computed(() => getDriverLabel(demoState.value.ocrDriver))
@@ -187,6 +210,11 @@ async function loadSample(sample: DemoSampleItem, templateId?: string): Promise<
   if (sampleAbortController !== null) {
     sampleAbortController.abort()
   }
+  redactAbortController?.abort()
+  redactAbortController = null
+  isRedacting.value = false
+  ocr.cancel()
+
   const controller = new AbortController()
   sampleAbortController = controller
 
@@ -196,6 +224,7 @@ async function loadSample(sample: DemoSampleItem, templateId?: string): Promise<
   matchCleared.value = false
   redactedPreviewUrl.value = null
   redactedVerified.value = false
+  redactedBoxCount.value = 0
   statusMessage.value = `Loading "${sample.title}"...`
 
   try {
@@ -263,9 +292,14 @@ async function loadSample(sample: DemoSampleItem, templateId?: string): Promise<
 }
 
 function handleScanned(scan: ScanResponse): void {
+  redactAbortController?.abort()
+  redactAbortController = null
+  isRedacting.value = false
   activeScan.value = scan
   matchCleared.value = false
   localError.value = null
+  redactedVerified.value = false
+  redactedBoxCount.value = 0
   const existingRedacted =
     scan.redacted_preview_urls['document'] ??
     Object.values(scan.redacted_preview_urls)[0] ??
@@ -319,7 +353,10 @@ function handleClearTemplate(): void {
 
 function handleScrollToBuilder(): void {
   void nextTick(() => {
-    builderSectionRef.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    builderSectionRef.value?.scrollIntoView({
+      behavior: preferredScrollBehavior(),
+      block: 'start',
+    })
   })
 }
 
@@ -355,7 +392,9 @@ async function handleExportTemplatePack(tpl: DemoTemplateItem): Promise<void> {
     const url = joinOcrUrl(DEFAULT_OCR_PREFIX, `/templates/${encodeURIComponent(key)}/export`)
     const response = await ocrFetch(url, { method: 'GET' })
     const blob = await response.blob()
+    revokeDownloadUrl()
     const downloadUrl = URL.createObjectURL(blob)
+    pendingDownloadUrl = downloadUrl
 
     const anchor = document.createElement('a')
     anchor.href = downloadUrl
@@ -365,12 +404,8 @@ async function handleExportTemplatePack(tpl: DemoTemplateItem): Promise<void> {
     anchor.click()
     document.body.removeChild(anchor)
 
-    if (revokeDownloadTimer !== null) {
-      clearTimeout(revokeDownloadTimer)
-    }
     revokeDownloadTimer = setTimeout(() => {
-      URL.revokeObjectURL(downloadUrl)
-      revokeDownloadTimer = null
+      revokeDownloadUrl()
     }, 1500)
 
     statusMessage.value = `Exported Template Pack for "${tpl.name}".`
@@ -481,6 +516,11 @@ async function handleGenerateRedactedPreview(): Promise<void> {
     return
   }
 
+  redactAbortController?.abort()
+  const controller = new AbortController()
+  redactAbortController = controller
+  const requestScanId = scan.scan_id
+
   isRedacting.value = true
   localError.value = null
   statusMessage.value = 'Burning redaction masks into private preview...'
@@ -492,10 +532,15 @@ async function handleGenerateRedactedPreview(): Promise<void> {
       redacted_preview_urls: Record<string, string>
       verified: boolean
       box_count: number
-    }>(joinOcrUrl(DEFAULT_OCR_PREFIX, `/scans/${encodeURIComponent(scan.scan_id)}/redact`), {
+    }>(joinOcrUrl(DEFAULT_OCR_PREFIX, `/scans/${encodeURIComponent(requestScanId)}/redact`), {
       method: 'POST',
+      signal: controller.signal,
       body: JSON.stringify({ boxes }),
     })
+
+    if (controller.signal.aborted || activeScan.value?.scan_id !== requestScanId) {
+      return
+    }
 
     redactedPreviewUrl.value =
       data.redacted_preview_url ??
@@ -505,21 +550,26 @@ async function handleGenerateRedactedPreview(): Promise<void> {
     redactedBoxCount.value = data.box_count
     statusMessage.value = `Generated redacted preview with ${data.box_count} masked zone${data.box_count === 1 ? '' : 's'}.`
   } catch (cause) {
+    if (isAbortError(cause) || activeScan.value?.scan_id !== requestScanId) {
+      return
+    }
     localError.value =
       cause instanceof Error ? cause.message : 'Failed to generate redacted preview.'
     statusMessage.value = null
   } finally {
-    isRedacting.value = false
+    if (redactAbortController === controller) {
+      redactAbortController = null
+      isRedacting.value = false
+    }
   }
 }
 
 onBeforeUnmount(() => {
   sampleAbortController?.abort()
   sampleAbortController = null
-  if (revokeDownloadTimer !== null) {
-    clearTimeout(revokeDownloadTimer)
-    revokeDownloadTimer = null
-  }
+  redactAbortController?.abort()
+  redactAbortController = null
+  revokeDownloadUrl()
   ocr.cancel()
 })
 </script>
@@ -626,9 +676,9 @@ onBeforeUnmount(() => {
         <li v-for="sample in visibleSamples" :key="sample.id" class="flex">
           <button
             type="button"
-            :disabled="loadingSampleId !== null && loadingSampleId !== sample.id"
+            :disabled="loadingSampleId !== null"
             :aria-busy="loadingSampleId === sample.id"
-            class="ocr-focus-ring flex w-full flex-col justify-between gap-2 rounded-lg border p-3 text-left transition-colors disabled:opacity-60"
+            class="ocr-focus-ring flex w-full flex-col justify-between gap-2 rounded-lg border p-3 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60"
             :class="
               activeSampleId === sample.id
                 ? 'border-teal-700 bg-teal-50/70 dark:border-teal-400 dark:bg-teal-950/50'
@@ -730,6 +780,9 @@ onBeforeUnmount(() => {
             ref="packFileInputEl"
             type="file"
             accept="application/json,.json"
+            tabindex="-1"
+            aria-hidden="true"
+            aria-label="Import Template Pack JSON file"
             class="sr-only"
             @change="handlePackFileSelected"
           />
@@ -860,7 +913,8 @@ onBeforeUnmount(() => {
           <div class="flex flex-wrap items-center gap-2 border-t border-(--demo-border) pt-3">
             <button
               type="button"
-              class="ocr-focus-ring rounded-md border border-(--demo-border) bg-(--demo-surface) px-2.5 py-1 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800"
+              :aria-label="`Edit in builder: ${tpl.name}`"
+              class="ocr-focus-ring rounded-md border border-(--demo-control-border) bg-(--demo-surface) px-2.5 py-1 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800"
               @click="loadTemplateIntoBuilder(tpl)"
             >
               Edit in builder
@@ -868,7 +922,8 @@ onBeforeUnmount(() => {
             <button
               type="button"
               :disabled="busyTemplateKey === templateKey(tpl)"
-              class="ocr-focus-ring rounded-md border border-(--demo-border) bg-(--demo-surface) px-2.5 py-1 text-xs font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-60 dark:text-slate-100 dark:hover:bg-slate-800"
+              :aria-label="`Export JSON: ${tpl.name}`"
+              class="ocr-focus-ring rounded-md border border-(--demo-control-border) bg-(--demo-surface) px-2.5 py-1 text-xs font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-60 dark:text-slate-100 dark:hover:bg-slate-800"
               @click="handleExportTemplatePack(tpl)"
             >
               Export JSON
@@ -878,6 +933,7 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 :disabled="busyTemplateKey === templateKey(tpl)"
+                :aria-label="`Confirm delete: ${tpl.name}`"
                 class="ocr-focus-ring rounded-md bg-red-700 px-2.5 py-1 text-xs font-semibold text-white hover:bg-red-800 disabled:opacity-60"
                 @click="handleDeleteTemplate(tpl)"
               >
@@ -885,6 +941,7 @@ onBeforeUnmount(() => {
               </button>
               <button
                 type="button"
+                :aria-label="`Cancel delete: ${tpl.name}`"
                 class="ocr-focus-ring rounded-md px-2 py-1 text-xs font-medium text-slate-600 hover:underline dark:text-slate-300"
                 @click="deletingTemplateKey = null"
               >
@@ -894,6 +951,7 @@ onBeforeUnmount(() => {
             <button
               v-else
               type="button"
+              :aria-label="`Delete: ${tpl.name}`"
               class="ocr-focus-ring ml-auto rounded-md px-2 py-1 text-xs font-medium text-red-700 hover:bg-red-50 dark:text-red-300 dark:hover:bg-red-950/50"
               @click="deletingTemplateKey = templateKey(tpl)"
             >
@@ -995,9 +1053,9 @@ onBeforeUnmount(() => {
                 :href="redactedPreviewUrl"
                 target="_blank"
                 rel="noopener noreferrer"
-                class="ocr-focus-ring rounded border border-(--demo-border) bg-(--demo-surface) px-2.5 py-1 text-xs font-medium text-teal-800 hover:bg-teal-50 dark:text-teal-200 dark:hover:bg-teal-950/60"
+                class="ocr-focus-ring rounded border border-(--demo-control-border) bg-(--demo-surface) px-2.5 py-1 text-xs font-medium text-teal-800 hover:bg-teal-50 dark:text-teal-200 dark:hover:bg-teal-950/60"
               >
-                Open signed preview
+                Open signed preview (opens in a new tab)
               </a>
             </div>
             <div class="overflow-hidden rounded-md border border-(--demo-border) bg-white dark:bg-slate-900">
