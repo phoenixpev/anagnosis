@@ -54,6 +54,17 @@ return [
         'warnings_unacknowledged' => 'Please acknowledge the warnings before committing.',
         'scan_failed' => 'OCR processing failed. Please try again or choose another driver.',
         'provider_error' => 'The AI provider failed to complete the request.',
+        'scan_not_found' => 'The requested scan could not be found.',
+        'forbidden' => 'You do not have permission to access this resource.',
+        'target_not_found' => 'The requested OCR target is not registered.',
+        'template_not_found' => 'The requested OCR template could not be found.',
+        'relation_not_found' => 'The requested relation is not defined on this target.',
+        'invalid_template_pack' => 'The supplied template pack is invalid.',
+        'undo_token_expired' => 'The undo token is invalid or has expired.',
+        'ai_freeform_disabled' => 'Freeform AI prompts are disabled by configuration.',
+        'preview_not_found' => 'No preview image is available for this page.',
+        'redaction_not_found' => 'No redacted output is available for this scan.',
+        'no_page_images' => 'No raster page images are available to build a searchable PDF.',
     ],
 
     'quality' => [

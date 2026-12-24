@@ -1,0 +1,80 @@
+<?php
+
+declare(strict_types=1);
+
+namespace {{ namespace }};
+
+use Phoenixpev\Anagnosis\Contracts\AiProvider;
+use Phoenixpev\Anagnosis\Data\AiProviderLimits;
+use Phoenixpev\Anagnosis\Data\AiRequest;
+use Phoenixpev\Anagnosis\Data\AiResponse;
+use Phoenixpev\Anagnosis\Data\AiStreamChunk;
+use Phoenixpev\Anagnosis\Data\PrivacyProfile;
+use Phoenixpev\Anagnosis\Enums\DataLocality;
+
+final class {{ class }} implements AiProvider
+{
+    public function name(): string
+    {
+        return '{{ provider_key }}';
+    }
+
+    public function privacyProfile(): PrivacyProfile
+    {
+        return new PrivacyProfile(
+            providerName: '{{ class }}',
+            locality: DataLocality::SelfHosted,
+            requiresConsent: false,
+            endpointRegion: 'Private VPC',
+        );
+    }
+
+    public function supportsVision(): bool
+    {
+        return false;
+    }
+
+    public function supportsStructuredOutput(): bool
+    {
+        return false;
+    }
+
+    public function limits(): AiProviderLimits
+    {
+        return new AiProviderLimits(
+            maxContextTokens: 32000,
+            maxOutputTokens: 4096,
+        );
+    }
+
+    public function complete(AiRequest $request): AiResponse
+    {
+        return new AiResponse(
+            content: '',
+            provider: $this->name(),
+            model: 'default',
+        );
+    }
+
+    public function stream(AiRequest $request): \Generator
+    {
+        $response = $this->complete($request);
+
+        yield new AiStreamChunk(
+            event: 'delta',
+            text: $response->content,
+            data: ['text' => $response->content],
+        );
+
+        yield new AiStreamChunk(
+            event: 'done',
+            data: [
+                'content' => $response->content,
+                'structured_data' => $response->structuredData,
+                'input_tokens' => $response->inputTokens,
+                'output_tokens' => $response->outputTokens,
+            ],
+            isFinal: true,
+        );
+    }
+}

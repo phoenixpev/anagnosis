@@ -1,0 +1,58 @@
+<?php
+
+declare(strict_types=1);
+
+namespace {{ namespace }};
+
+use Phoenixpev\Anagnosis\Contracts\OcrDriver;
+use Phoenixpev\Anagnosis\Data\DriverCapabilities;
+use Phoenixpev\Anagnosis\Data\OcrDocumentInput;
+use Phoenixpev\Anagnosis\Data\OcrOptions;
+use Phoenixpev\Anagnosis\Data\OcrResult;
+use Phoenixpev\Anagnosis\Data\PrivacyProfile;
+use Phoenixpev\Anagnosis\Enums\DataLocality;
+
+final class {{ class }} implements OcrDriver
+{
+    public function name(): string
+    {
+        return '{{ driver_key }}';
+    }
+
+    public function privacyProfile(): PrivacyProfile
+    {
+        return PrivacyProfile::localServer('{{ class }}');
+    }
+
+    public function capabilities(): DriverCapabilities
+    {
+        return new DriverCapabilities(
+            available: true,
+            locality: DataLocality::LocalServer,
+            requiresConsent: false,
+            unavailableReason: null,
+            supportedMimeTypes: ['image/png', 'image/jpeg', 'application/pdf'],
+            installedLanguages: ['eng'],
+        );
+    }
+
+    public function scanPages(OcrDocumentInput $input, OcrOptions $options): \Generator
+    {
+        $result = $this->scan($input, $options);
+
+        foreach ($result->pages as $index => $page) {
+            yield $index => $page;
+        }
+    }
+
+    public function scan(OcrDocumentInput $input, OcrOptions $options): OcrResult
+    {
+        return OcrResult::mock(
+            text: '',
+            confidence: 0.0,
+            driver: $this->name(),
+            locality: $this->privacyProfile()->locality,
+            fileHash: $input->fileHash,
+        );
+    }
+}
