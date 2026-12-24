@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Phoenixpev\Anagnosis\Targets;
 
+use Closure;
 use Illuminate\Container\Container;
 use Illuminate\Contracts\Auth\Authenticatable;
 use InvalidArgumentException;
@@ -12,15 +13,21 @@ use Phoenixpev\Anagnosis\Exceptions\OcrException;
 /**
  * Registry of configured and runtime-registered OcrTarget definitions.
  *
+ * Keeps class-string and factory definitions separate from explicit runtime instances
+ * so container-resolved targets remain safe under Octane.
+ *
  * @api
  */
 final class OcrTargetRegistry
 {
-    /** @var array<string, OcrTarget|class-string<OcrTarget>> */
-    private array $targets = [];
+    /** @var array<string, class-string<OcrTarget>|(Closure(): OcrTarget)> */
+    private array $definitions = [];
+
+    /** @var array<string, OcrTarget> */
+    private array $instances = [];
 
     /**
-     * @param  array<string, OcrTarget|class-string<OcrTarget>>  $targets
+     * @param  array<string, OcrTarget|class-string<OcrTarget>|(Closure(): OcrTarget)>  $targets
      */
     public function __construct(array $targets = [])
     {
@@ -32,47 +39,61 @@ final class OcrTargetRegistry
     }
 
     /**
-     * @param  OcrTarget|class-string<OcrTarget>  $target
+     * @param  OcrTarget|class-string<OcrTarget>|(Closure(): OcrTarget)  $target
      */
-    public function register(string $key, OcrTarget|string $target): void
+    public function register(string $key, OcrTarget|string|Closure $target): void
     {
-        if (is_string($target) && ! is_subclass_of($target, OcrTarget::class)) {
-            throw new InvalidArgumentException("Target class '{$target}' must extend ".OcrTarget::class.'.');
+        if (is_string($target)) {
+            if (! is_subclass_of($target, OcrTarget::class)) {
+                throw new InvalidArgumentException("Target class '{$target}' must extend ".OcrTarget::class.'.');
+            }
+
+            $this->definitions[$key] = $target;
+            unset($this->instances[$key]);
+
+            return;
         }
 
-        $this->targets[$key] = $target;
+        if ($target instanceof Closure) {
+            $this->definitions[$key] = $target;
+            unset($this->instances[$key]);
+
+            return;
+        }
+
+        unset($this->definitions[$key]);
+        $this->instances[$key] = $target;
     }
 
     public function registerTarget(OcrTarget $target): void
     {
-        $this->targets[$target->key()] = $target;
+        unset($this->definitions[$target->key()]);
+        $this->instances[$target->key()] = $target;
     }
 
     public function has(string $key): bool
     {
-        return array_key_exists($key, $this->targets);
+        return array_key_exists($key, $this->instances) || array_key_exists($key, $this->definitions);
     }
 
     public function get(string $key): ?OcrTarget
     {
-        if (! array_key_exists($key, $this->targets)) {
+        if (array_key_exists($key, $this->instances)) {
+            return $this->instances[$key];
+        }
+
+        if (! array_key_exists($key, $this->definitions)) {
             return null;
         }
 
-        $entry = $this->targets[$key];
-
-        if ($entry instanceof OcrTarget) {
-            return $entry;
-        }
-
-        $container = Container::getInstance();
-        $resolved = $container->make($entry);
+        $definition = $this->definitions[$key];
+        $resolved = $definition instanceof Closure
+            ? $definition()
+            : Container::getInstance()->make($definition);
 
         if (! $resolved instanceof OcrTarget) {
             throw new InvalidArgumentException("Resolved target '{$key}' must be an instance of ".OcrTarget::class.'.');
         }
-
-        $this->targets[$key] = $resolved;
 
         return $resolved;
     }
@@ -98,7 +119,10 @@ final class OcrTargetRegistry
      */
     public function keys(): array
     {
-        return array_keys($this->targets);
+        return array_values(array_unique([
+            ...array_keys($this->definitions),
+            ...array_keys($this->instances),
+        ]));
     }
 
     /**
@@ -108,7 +132,7 @@ final class OcrTargetRegistry
     {
         $resolved = [];
 
-        foreach (array_keys($this->targets) as $key) {
+        foreach ($this->keys() as $key) {
             $target = $this->get($key);
             if ($target !== null) {
                 $resolved[$key] = $target;

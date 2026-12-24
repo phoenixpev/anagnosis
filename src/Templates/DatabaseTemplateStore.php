@@ -78,20 +78,23 @@ final class DatabaseTemplateStore implements TemplateStore
         $existing = null;
 
         if ($template->id !== null && $template->id !== '' && Str::isUuid($template->id)) {
-            $existing = OcrTemplate::query()
+            $existing = OcrTemplate::withTrashed()
                 ->where('owner_scope_key', $ownerScopeKey)
                 ->where('id', $template->id)
                 ->first();
         }
 
         if ($existing === null && $template->slug !== '') {
-            $existing = OcrTemplate::query()
+            $existing = OcrTemplate::withTrashed()
                 ->where('owner_scope_key', $ownerScopeKey)
                 ->where('slug', $template->slug)
                 ->first();
         }
 
         $model = $existing ?? new OcrTemplate;
+        if ($existing instanceof OcrTemplate && $existing->trashed()) {
+            $model->setAttribute($model->getDeletedAtColumn(), null);
+        }
         $nextVersion = $existing instanceof OcrTemplate
             ? max($existing->version + 1, $template->version)
             : max(1, $template->version);

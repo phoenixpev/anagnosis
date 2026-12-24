@@ -145,15 +145,20 @@ final class BelongsToResolver
         $builder = $this->scopedQuery($modelClass, $relation, $user);
 
         if ($needle !== '') {
-            $escaped = self::escapeLike($needle);
+            $escaped = self::escapeLike(mb_strtolower($needle, 'UTF-8'), '!');
             $pattern = '%'.$escaped.'%';
 
             $builder->where(static function (Builder $sub) use ($searchColumns, $pattern): void {
+                $grammar = $sub->getQuery()->getGrammar();
+
                 foreach ($searchColumns as $index => $column) {
+                    $wrapped = $grammar->wrap($column);
+                    $sql = "LOWER({$wrapped}) LIKE ? ESCAPE '!'";
+
                     if ($index === 0) {
-                        $sub->where($column, 'like', $pattern);
+                        $sub->whereRaw($sql, [$pattern]);
                     } else {
-                        $sub->orWhere($column, 'like', $pattern);
+                        $sub->orWhereRaw($sql, [$pattern]);
                     }
                 }
             });
@@ -239,7 +244,7 @@ final class BelongsToResolver
 
         $rule = Rule::exists($table, $keyName);
         $modelQuery = $this->scopedQuery($modelClass, $relation, $user);
-        $baseQuery = $modelQuery->getQuery();
+        $baseQuery = $modelQuery->toBase();
 
         if ($baseQuery->wheres !== []) {
             $rule->where(static function (QueryBuilder $query) use ($baseQuery): void {
@@ -313,9 +318,9 @@ final class BelongsToResolver
     /**
      * Escape LIKE metacharacters for safe parameterized wildcard queries.
      */
-    public static function escapeLike(string $value): string
+    public static function escapeLike(string $value, string $escape = '\\'): string
     {
-        return str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], $value);
+        return str_replace([$escape, '%', '_'], [$escape.$escape, $escape.'%', $escape.'_'], $value);
     }
 
     /**
@@ -346,7 +351,9 @@ final class BelongsToResolver
                 'allow_create' => $relation->allowsCreate(),
                 'create_payload' => null,
                 'exists_rule' => $existsRule,
-                'error' => null,
+                'error' => ($selectedId === null && $relation->isRequired())
+                ? "The {$relation->getLabel()} relation is required."
+                : null,
             ];
         }
 
@@ -387,7 +394,9 @@ final class BelongsToResolver
             'allow_create' => $relation->allowsCreate(),
             'create_payload' => null,
             'exists_rule' => $existsRule,
-            'error' => null,
+            'error' => ($selectedId === null && $relation->isRequired())
+                ? "The {$relation->getLabel()} relation is required."
+                : null,
         ];
     }
 
@@ -421,7 +430,9 @@ final class BelongsToResolver
             'allow_create' => $relation->allowsCreate(),
             'create_payload' => null,
             'exists_rule' => $existsRule,
-            'error' => null,
+            'error' => ($selectedId === null && $relation->isRequired())
+                ? "The {$relation->getLabel()} relation is required."
+                : null,
         ];
     }
 
@@ -497,7 +508,9 @@ final class BelongsToResolver
             'allow_create' => true,
             'create_payload' => $payload,
             'exists_rule' => $existsRule,
-            'error' => null,
+            'error' => ($selectedId === null && $relation->isRequired())
+                ? "The {$relation->getLabel()} relation is required."
+                : null,
         ];
     }
 

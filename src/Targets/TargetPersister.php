@@ -4,12 +4,19 @@ declare(strict_types=1);
 
 namespace Phoenixpev\Anagnosis\Targets;
 
+use Closure;
+use Illuminate\Container\Container;
+use Illuminate\Contracts\Auth\Access\Gate as GateContract;
 use Illuminate\Contracts\Auth\Authenticatable;
+use Illuminate\Contracts\Cache\LockProvider;
+use Illuminate\Contracts\Cache\LockTimeoutException;
+use Illuminate\Contracts\Cache\Repository as CacheRepository;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\HasOne;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Phoenixpev\Anagnosis\Data\TargetCommitResult;
 use Phoenixpev\Anagnosis\Data\TargetValidationResult;
@@ -18,6 +25,7 @@ use Phoenixpev\Anagnosis\Events\OcrCommitUndone;
 use Phoenixpev\Anagnosis\Events\OcrRecordCommitted;
 use Phoenixpev\Anagnosis\Events\OcrRecordPendingApproval;
 use Phoenixpev\Anagnosis\Exceptions\OcrException;
+use SensitiveParameter;
 
 /**
  * Transactional persistence engine for OcrTarget commits, updates, duplicate conflicts, and undo rollbacks.
@@ -26,6 +34,8 @@ use Phoenixpev\Anagnosis\Exceptions\OcrException;
  */
 final class TargetPersister
 {
+    private const int IDEMPOTENCY_TTL_SECONDS = 86400;
+
     public function __construct(
         private readonly TargetValidator $validator = new TargetValidator,
         private readonly UndoTokenStore $undoTokenStore = new UndoTokenStore,
@@ -44,6 +54,64 @@ final class TargetPersister
     ): TargetCommitResult {
         $user = ($options['user'] ?? null) instanceof Authenticatable ? $options['user'] : null;
         $existingModel = ($options['existing_model'] ?? null) instanceof Model ? $options['existing_model'] : null;
+        $idempotencyKey = is_string($options['idempotency_key'] ?? null) && trim($options['idempotency_key']) !== ''
+            ? trim($options['idempotency_key'])
+            : null;
+        $actorId = $user !== null ? (string) $user->getAuthIdentifier() : null;
+
+        if ($idempotencyKey === null) {
+            return $this->executeCommit($target, $inputValues, $options, $user, $existingModel, $actorId, null);
+        }
+
+        $ability = $existingModel !== null ? 'update' : 'create';
+        if (! $target->isAuthorized($user, $existingModel, $ability)) {
+            throw new OcrException(
+                message: "You are not authorized to {$ability} records for target '{$target->key()}'.",
+                errorCode: 'forbidden',
+                httpStatus: 403,
+                context: ['target_key' => $target->key(), 'ability' => $ability],
+            );
+        }
+
+        $cacheKey = $this->resolveIdempotencyCacheKey($target, $actorId, $existingModel, $idempotencyKey);
+
+        /** @var TargetCommitResult $result */
+        $result = $this->runIdempotencyLocked($cacheKey, function () use (
+            $target,
+            $inputValues,
+            $options,
+            $user,
+            $existingModel,
+            $actorId,
+            $cacheKey,
+        ): TargetCommitResult {
+            $cached = $this->cache()->get($cacheKey);
+            if (is_array($cached)) {
+                $hydrated = $this->hydrateIdempotencyResult($this->stringKeyed($cached));
+                if ($hydrated !== null) {
+                    return $hydrated;
+                }
+            }
+
+            return $this->executeCommit($target, $inputValues, $options, $user, $existingModel, $actorId, $cacheKey);
+        });
+
+        return $result;
+    }
+
+    /**
+     * @param  array<string, mixed>  $inputValues
+     * @param  array<string, mixed>  $options
+     */
+    private function executeCommit(
+        OcrTarget $target,
+        array $inputValues,
+        array $options,
+        ?Authenticatable $user,
+        ?Model $existingModel,
+        ?string $actorId,
+        ?string $idempotencyCacheKey,
+    ): TargetCommitResult {
         $scanId = is_string($options['scan_id'] ?? null) ? $options['scan_id'] : null;
         $extractionId = is_string($options['extraction_id'] ?? null) ? $options['extraction_id'] : null;
         $acknowledgeWarnings = (bool) ($options['acknowledge_warnings'] ?? false);
@@ -120,101 +188,44 @@ final class TargetPersister
             );
         }
 
+        $explicitInputKeys = array_keys($this->validator->stripUnannouncedKeys($target, $inputValues));
         $normalizedFields = $this->extractNormalizedFields($target, $validation);
         $mode = $existingModel !== null ? 'update' : 'create';
-
-        $duplicateCheckData = [
-            ...$normalizedFields,
-            ...$this->extractBelongsToForeignKeys($target, $validation->resolvedRelations, $existingModel),
-        ];
-
-        // Duplicate detection (returns 409-ready conflict descriptor unless explicitly resolved).
-        $duplicate = $target->checkDuplicate($duplicateCheckData, $existingModel);
-
-        if ($duplicate !== null) {
-            if ($duplicateResolution === 'skip') {
-                return new TargetCommitResult(
-                    status: ExtractionStatus::Rejected,
-                    modelType: $duplicate['model_type'],
-                    modelId: $duplicate['model_id'],
-                    modelSummary: $duplicate['summary'],
-                    extractionId: $extractionId,
-                );
-            }
-
-            if ($duplicateResolution === 'update_existing') {
-                $duplicateClass = $duplicate['model_type'];
-                if (is_subclass_of($duplicateClass, Model::class)) {
-                    $found = $duplicateClass::query()->find($duplicate['model_id']);
-                    if (! $found instanceof Model) {
-                        throw new OcrException(
-                            message: 'The duplicate record could not be loaded for update.',
-                            errorCode: 'duplicate_not_found',
-                            httpStatus: 404,
-                            context: ['target_key' => $target->key(), 'model_id' => $duplicate['model_id']],
-                        );
-                    }
-
-                    if (! $target->isAuthorized($user, $found, 'update')) {
-                        throw new OcrException(
-                            message: "You are not authorized to update records for target '{$target->key()}'.",
-                            errorCode: 'forbidden',
-                            httpStatus: 403,
-                            context: ['target_key' => $target->key()],
-                        );
-                    }
-
-                    $existingModel = $found;
-                    $mode = 'update';
-                }
-            } else {
-                throw $this->makeStructuredException(
-                    message: 'A matching record already exists.',
-                    errorCode: 'duplicate_conflict',
-                    httpStatus: 409,
-                    extraPayload: [
-                        'duplicate' => $duplicate,
-                    ],
-                    context: [
-                        'target_key' => $target->key(),
-                        'matched_on' => $duplicate['matched_on'],
-                        'model_id' => $duplicate['model_id'],
-                    ],
-                );
-            }
-        }
-
-        $actorId = $user !== null ? (string) $user->getAuthIdentifier() : null;
         $custodyHash = $this->computeChainOfCustodyHash($target->key(), $normalizedFields, $sourceScanIds, $actorId);
 
-        if ($target->shouldRequireApproval($normalizedFields, $user)) {
-            $summary = $this->extractSummary($target, $normalizedFields, $existingModel);
-
-            event(new OcrRecordPendingApproval(
-                targetKey: $target->key(),
-                extractionId: $extractionId ?? '',
-                scanId: $scanId,
-                userId: $actorId,
-            ));
-
-            return new TargetCommitResult(
-                status: ExtractionStatus::PendingApproval,
-                modelType: $target->getModelClass() ?? $target->key(),
-                modelId: $existingModel !== null && is_scalar($existingModel->getKey())
-                    ? (string) $existingModel->getKey()
-                    : '',
-                modelSummary: $summary,
-                extractionId: $extractionId,
-                chainOfCustodyHash: $custodyHash,
-            );
+        $duplicateCheckData = $normalizedFields;
+        if ($existingModel !== null) {
+            foreach ($target->allowedFieldKeys() as $fieldKey) {
+                if (! in_array($fieldKey, $explicitInputKeys, true)) {
+                    $duplicateCheckData[$fieldKey] = $existingModel->getAttribute($fieldKey);
+                }
+            }
         }
+        $duplicateCheckData = [
+            ...$duplicateCheckData,
+            ...$this->extractBelongsToForeignKeys($target, $validation->resolvedRelations, $existingModel, $explicitInputKeys),
+        ];
 
-        $explicitInputKeys = array_keys($this->validator->stripUnannouncedKeys($target, $inputValues));
+        $connectionName = $this->resolveConnectionName($target, $existingModel);
+        $dbConnection = ($connectionName !== null && $connectionName !== '')
+            ? DB::connection($connectionName)
+            : DB::connection();
 
-        return DB::transaction(function () use (
+        $commitState = new class
+        {
+            /** @var array{token: string, expires_at: string}|null */
+            public ?array $issuedUndo = null;
+
+            public bool $shouldDispatchPendingApproval = false;
+        };
+
+        $result = $dbConnection->transaction(function () use (
+            $dbConnection,
             $target,
             $validation,
             $normalizedFields,
+            $duplicateCheckData,
+            $duplicateResolution,
             $existingModel,
             $mode,
             $provenance,
@@ -225,10 +236,98 @@ final class TargetPersister
             $user,
             $custodyHash,
             $explicitInputKeys,
+            $idempotencyCacheKey,
+            $commitState,
         ): TargetCommitResult {
-            $undoToken = null;
-            $undoExpiresAt = null;
+            // Duplicate detection runs inside the transaction on the target model's connection.
+            $duplicate = $target->checkDuplicate($duplicateCheckData, $existingModel, $user);
+
+            if ($duplicate !== null) {
+                if ($duplicateResolution === 'skip') {
+                    $canViewDuplicate = $this->canViewDuplicate($target, $duplicate, $user);
+
+                    return new TargetCommitResult(
+                        status: ExtractionStatus::Rejected,
+                        modelType: $duplicate['model_type'],
+                        modelId: $canViewDuplicate ? $duplicate['model_id'] : '',
+                        modelSummary: $canViewDuplicate ? $duplicate['summary'] : null,
+                        extractionId: $extractionId,
+                    );
+                }
+
+                if ($duplicateResolution === 'update_existing') {
+                    $duplicateClass = $duplicate['model_type'];
+                    if (is_subclass_of($duplicateClass, Model::class)) {
+                        $found = $duplicateClass::query()->find($duplicate['model_id']);
+                        if (! $found instanceof Model) {
+                            throw new OcrException(
+                                message: 'The duplicate record could not be loaded for update.',
+                                errorCode: 'duplicate_not_found',
+                                httpStatus: 404,
+                                context: ['target_key' => $target->key(), 'model_id' => $duplicate['model_id']],
+                            );
+                        }
+
+                        if (! $target->isAuthorized($user, $found, 'update')) {
+                            throw new OcrException(
+                                message: "You are not authorized to update records for target '{$target->key()}'.",
+                                errorCode: 'forbidden',
+                                httpStatus: 403,
+                                context: ['target_key' => $target->key()],
+                            );
+                        }
+
+                        $existingModel = $found;
+                        $mode = 'update';
+                    }
+                } else {
+                    $canViewDuplicate = $this->canViewDuplicate($target, $duplicate, $user);
+                    $safeDuplicate = $canViewDuplicate
+                        ? $duplicate
+                        : [
+                            'model_type' => $duplicate['model_type'],
+                            'model_id' => null,
+                            'summary' => null,
+                            'matched_on' => $duplicate['matched_on'],
+                        ];
+                    $exceptionContext = [
+                        'target_key' => $target->key(),
+                        'matched_on' => $duplicate['matched_on'],
+                    ];
+                    if ($canViewDuplicate) {
+                        $exceptionContext['model_id'] = $duplicate['model_id'];
+                    }
+
+                    throw $this->makeStructuredException(
+                        message: 'A matching record already exists.',
+                        errorCode: 'duplicate_conflict',
+                        httpStatus: 409,
+                        extraPayload: [
+                            'duplicate' => $safeDuplicate,
+                        ],
+                        context: $exceptionContext,
+                    );
+                }
+            }
+
+            if ($target->shouldRequireApproval($normalizedFields, $user)) {
+                $summary = $this->extractSummary($target, $normalizedFields, $existingModel);
+                $commitState->shouldDispatchPendingApproval = true;
+
+                return new TargetCommitResult(
+                    status: ExtractionStatus::PendingApproval,
+                    modelType: $target->getModelClass() ?? $target->key(),
+                    modelId: $existingModel !== null && is_scalar($existingModel->getKey())
+                        ? (string) $existingModel->getKey()
+                        : '',
+                    modelSummary: $summary,
+                    extractionId: $extractionId,
+                    chainOfCustodyHash: $custodyHash,
+                );
+            }
+
             $diff = null;
+            $pendingUndoData = null;
 
             if ($target->hasCustomPersister()) {
                 $persisted = $target->runPersistUsing($normalizedFields, [
@@ -273,9 +372,25 @@ final class TargetPersister
                 }
 
                 $model = $existingModel ?? new $modelClass;
-                $belongsToForeignKeys = $this->resolveBelongsToForeignKeys($target, $model, $validation->resolvedRelations);
+                $belongsToForeignKeys = $this->resolveBelongsToForeignKeys(
+                    $target,
+                    $model,
+                    $validation->resolvedRelations,
+                    $mode,
+                    $explicitInputKeys,
+                    $user,
+                );
 
-                $attributesToWrite = $normalizedFields;
+                // In update mode, write ONLY scalar fields & BelongsTo FKs present in $explicitInputKeys.
+                $attributesToWrite = [];
+                foreach ($normalizedFields as $fieldKey => $fieldValue) {
+                    if ($mode === 'update' && ! in_array($fieldKey, $explicitInputKeys, true)) {
+                        continue;
+                    }
+
+                    $attributesToWrite[$fieldKey] = $fieldValue;
+                }
+
                 foreach ($belongsToForeignKeys as $fkColumn => $fkValue) {
                     $attributesToWrite[$fkColumn] = $fkValue;
                 }
@@ -315,25 +430,36 @@ final class TargetPersister
                     $validation->resolvedRelations,
                     $mode,
                     $explicitInputKeys,
+                    $user,
                 );
 
                 $modelType = $model::class;
                 $modelId = is_scalar($model->getKey()) ? (string) $model->getKey() : '';
                 $summary = $this->extractSummary($target, $normalizedFields, $model);
 
-                $issued = $this->undoTokenStore->issue(
-                    targetKey: $target->key(),
-                    modelClass: $modelType,
-                    modelId: $modelId,
-                    mode: $mode,
-                    previousAttributes: $previousAttributes,
-                    actorId: $actorId,
-                );
-                $undoToken = $issued['token'];
-                $undoExpiresAt = $issued['expires_at'];
+                $pendingUndoData = [
+                    'targetKey' => $target->key(),
+                    'modelClass' => $modelType,
+                    'modelId' => $modelId,
+                    'mode' => $mode,
+                    'previousAttributes' => $previousAttributes,
+                    'actorId' => $actorId,
+                ];
             }
 
-            event(new OcrRecordCommitted(
+            $commitResult = new TargetCommitResult(
+                status: ExtractionStatus::Committed,
+                modelType: $modelType,
+                modelId: $modelId,
+                modelSummary: $summary,
+                diff: $diff,
+                undoToken: null,
+                undoExpiresAt: null,
+                extractionId: $extractionId,
+                chainOfCustodyHash: $custodyHash,
+            );
+
+            $committedEvent = new OcrRecordCommitted(
                 targetKey: $target->key(),
                 modelType: $modelType,
                 modelId: $modelId,
@@ -341,66 +467,122 @@ final class TargetPersister
                 scanId: $scanId,
                 extractionId: $extractionId,
                 userId: $actorId,
-            ));
-
-            return new TargetCommitResult(
-                status: ExtractionStatus::Committed,
-                modelType: $modelType,
-                modelId: $modelId,
-                modelSummary: $summary,
-                diff: $diff,
-                undoToken: $undoToken,
-                undoExpiresAt: $undoExpiresAt,
-                extractionId: $extractionId,
-                chainOfCustodyHash: $custodyHash,
             );
+
+            $dbConnection->afterCommit(function () use (
+                $pendingUndoData,
+                $committedEvent,
+                $idempotencyCacheKey,
+                $commitResult,
+                $commitState,
+            ): void {
+                if ($pendingUndoData !== null) {
+                    $commitState->issuedUndo = $this->undoTokenStore->issue(
+                        targetKey: $pendingUndoData['targetKey'],
+                        modelClass: $pendingUndoData['modelClass'],
+                        modelId: $pendingUndoData['modelId'],
+                        mode: $pendingUndoData['mode'],
+                        previousAttributes: $pendingUndoData['previousAttributes'],
+                        actorId: $pendingUndoData['actorId'],
+                    );
+                }
+
+                event($committedEvent);
+
+                if ($idempotencyCacheKey !== null) {
+                    $this->storeIdempotencyResult($idempotencyCacheKey, $commitResult);
+                }
+            });
+
+            return $commitResult;
         });
+
+        if ($commitState->shouldDispatchPendingApproval) {
+            event(new OcrRecordPendingApproval(
+                targetKey: $target->key(),
+                extractionId: $extractionId ?? '',
+                scanId: $scanId,
+                userId: $actorId,
+            ));
+        }
+
+        if ($result->status !== ExtractionStatus::Committed && $idempotencyCacheKey !== null) {
+            $this->storeIdempotencyResult($idempotencyCacheKey, $result);
+        }
+
+        $issuedUndo = $commitState->issuedUndo;
+        if ($result->status === ExtractionStatus::Committed && $issuedUndo !== null) {
+            return new TargetCommitResult(
+                status: $result->status,
+                modelType: $result->modelType,
+                modelId: $result->modelId,
+                modelSummary: $result->modelSummary,
+                diff: $result->diff,
+                undoToken: $issuedUndo['token'],
+                undoExpiresAt: $issuedUndo['expires_at'],
+                extractionId: $result->extractionId,
+                chainOfCustodyHash: $result->chainOfCustodyHash,
+            );
+        }
+
+        return $result;
     }
 
     /**
      * Roll back a default-persister commit using its single-use opaque undo token.
      */
-    public function rollbackUndoToken(string $undoToken, ?Authenticatable $user = null): bool
+    public function rollbackUndoToken(#[SensitiveParameter] string $undoToken, ?Authenticatable $user = null): bool
     {
         $actorId = $user !== null ? (string) $user->getAuthIdentifier() : null;
-        $entry = $this->undoTokenStore->consume($undoToken, $actorId);
 
-        $modelClass = $entry['modelClass'];
-        if (! is_subclass_of($modelClass, Model::class)) {
-            throw new OcrException(
-                message: 'The undo target model class is no longer valid.',
-                errorCode: 'undo_failed',
-                httpStatus: 422,
-            );
-        }
+        $outcome = $this->undoTokenStore->consumeIf(
+            $undoToken,
+            $actorId,
+            static function (array $entry): bool {
+                $modelClass = $entry['modelClass'];
+                if (! is_subclass_of($modelClass, Model::class)) {
+                    throw new OcrException(
+                        message: 'The undo target model class is no longer valid.',
+                        errorCode: 'undo_failed',
+                        httpStatus: 422,
+                    );
+                }
 
-        $rolledBack = DB::transaction(function () use ($entry, $modelClass): bool {
-            $model = $modelClass::query()->find($entry['modelKey']);
+                $connectionName = (new $modelClass)->getConnectionName();
+                $dbConnection = ($connectionName !== null && $connectionName !== '')
+                    ? DB::connection($connectionName)
+                    : DB::connection();
 
-            if (! $model instanceof Model) {
-                return false;
-            }
+                return (bool) $dbConnection->transaction(static function () use ($entry, $modelClass): bool {
+                    $model = $modelClass::query()->find($entry['modelKey']);
 
-            if ($entry['mode'] === 'create') {
-                return (bool) $model->delete();
-            }
+                    if (! $model instanceof Model) {
+                        return false;
+                    }
 
-            $model->forceFill($entry['previousAttributes']);
+                    if ($entry['mode'] === 'create') {
+                        return (bool) $model->delete();
+                    }
 
-            return $model->save();
-        });
+                    $model->forceFill($entry['previousAttributes']);
 
-        if ($rolledBack) {
+                    return $model->save();
+                });
+            },
+        );
+
+        if ($outcome['committed']) {
+            $entry = $outcome['entry'];
             event(new OcrCommitUndone(
                 targetKey: $entry['targetKey'],
-                modelType: $modelClass,
+                modelType: $entry['modelClass'],
                 modelId: $entry['modelKey'],
                 mode: $entry['mode'],
                 userId: $actorId,
             ));
         }
 
-        return $rolledBack;
+        return $outcome['committed'];
     }
 
     /**
@@ -424,12 +606,14 @@ final class TargetPersister
      * for read-only checks such as duplicate detection.
      *
      * @param  array<string, mixed>  $resolvedRelations
+     * @param  list<string>  $explicitInputKeys
      * @return array<string, int|string|null>
      */
     private function extractBelongsToForeignKeys(
         OcrTarget $target,
         array $resolvedRelations,
         ?Model $existingModel,
+        array $explicitInputKeys = [],
     ): array {
         $foreignKeys = [];
         $modelForIntrospection = $existingModel;
@@ -437,6 +621,19 @@ final class TargetPersister
 
         foreach ($target->getRelations() as $relationKey => $relation) {
             if ($relation->kind() !== OcrRelation::KIND_BELONGS_TO) {
+                continue;
+            }
+
+            if ($modelForIntrospection === null && $modelClass !== null && is_subclass_of($modelClass, Model::class)) {
+                $modelForIntrospection = new $modelClass;
+            }
+
+            $fkName = $this->resolveBelongsToForeignKeyName($relationKey, $modelForIntrospection);
+
+            if ($existingModel !== null && ! in_array($relationKey, $explicitInputKeys, true)) {
+                $existingFk = $existingModel->getAttribute($fkName);
+                $foreignKeys[$fkName] = is_int($existingFk) || is_string($existingFk) ? $existingFk : null;
+
                 continue;
             }
 
@@ -449,12 +646,6 @@ final class TargetPersister
             if ($mode === 'create') {
                 continue;
             }
-
-            if ($modelForIntrospection === null && $modelClass !== null && is_subclass_of($modelClass, Model::class)) {
-                $modelForIntrospection = new $modelClass;
-            }
-
-            $fkName = $this->resolveBelongsToForeignKeyName($relationKey, $modelForIntrospection);
 
             if ($mode === 'clear') {
                 $foreignKeys[$fkName] = null;
@@ -483,17 +674,25 @@ final class TargetPersister
      * Resolve belongsTo foreign keys, creating new related records when allowCreate is enabled.
      *
      * @param  array<string, mixed>  $resolvedRelations
+     * @param  list<string>  $explicitInputKeys
      * @return array<string, int|string|null>
      */
     private function resolveBelongsToForeignKeys(
         OcrTarget $target,
         Model $model,
         array $resolvedRelations,
+        string $mode,
+        array $explicitInputKeys,
+        ?Authenticatable $user,
     ): array {
         $foreignKeys = [];
 
         foreach ($target->getRelations() as $relationKey => $relation) {
             if ($relation->kind() !== OcrRelation::KIND_BELONGS_TO) {
+                continue;
+            }
+
+            if ($mode === 'update' && ! in_array($relationKey, $explicitInputKeys, true)) {
                 continue;
             }
 
@@ -504,18 +703,19 @@ final class TargetPersister
 
             $fkName = $this->resolveBelongsToForeignKeyName($relationKey, $model);
 
-            $mode = is_string($resolved['mode'] ?? null) ? $resolved['mode'] : 'match';
+            $relationMode = is_string($resolved['mode'] ?? null) ? $resolved['mode'] : 'match';
 
-            if ($mode === 'create' && $relation->allowsCreate() && is_array($resolved['create_payload'] ?? null)) {
+            if ($relationMode === 'create' && $relation->allowsCreate() && is_array($resolved['create_payload'] ?? null)) {
                 $relatedClass = $relation->getModelClass();
                 if ($relatedClass !== null && is_subclass_of($relatedClass, Model::class)) {
+                    $this->assertCanCreateRelated($relatedClass, $user, $relationKey);
                     $related = new $relatedClass;
                     $related->forceFill($this->stringKeyed($resolved['create_payload']));
                     $related->save();
                     $relatedKey = $related->getKey();
                     $foreignKeys[$fkName] = is_int($relatedKey) || is_string($relatedKey) ? $relatedKey : null;
                 }
-            } elseif ($mode === 'clear') {
+            } elseif ($relationMode === 'clear') {
                 $foreignKeys[$fkName] = null;
             } else {
                 $selectedId = $resolved['selected_id'] ?? null;
@@ -536,6 +736,7 @@ final class TargetPersister
         array $resolvedRelations,
         string $mode,
         array $explicitInputKeys,
+        ?Authenticatable $user,
     ): void {
         foreach ($target->getRelations() as $relationKey => $relation) {
             if ($relation->kind() === OcrRelation::KIND_BELONGS_TO) {
@@ -596,9 +797,10 @@ final class TargetPersister
                     }
                 }
 
-                if ($relation->allowsCreate() && is_array($resolved['create_payloads'] ?? null)) {
+                if ($relation->allowsCreate() && is_array($resolved['create_payloads'] ?? null) && $resolved['create_payloads'] !== []) {
                     $relatedClass = $relation->getModelClass();
                     if ($relatedClass !== null && is_subclass_of($relatedClass, Model::class)) {
+                        $this->assertCanCreateRelated($relatedClass, $user, $relationKey);
                         foreach ($resolved['create_payloads'] as $payload) {
                             if (is_array($payload)) {
                                 $created = new $relatedClass;
@@ -718,6 +920,162 @@ final class TargetPersister
                 ];
             }
         };
+    }
+
+    /**
+     * @param  array{model_type: string, model_id: string, summary: ?string, matched_on: string}  $duplicate
+     */
+    private function canViewDuplicate(OcrTarget $target, array $duplicate, ?Authenticatable $user): bool
+    {
+        $duplicateClass = $duplicate['model_type'];
+        if (! is_subclass_of($duplicateClass, Model::class)) {
+            return false;
+        }
+
+        $duplicateModel = $duplicateClass::query()->find($duplicate['model_id']);
+        if (! $duplicateModel instanceof Model) {
+            return false;
+        }
+
+        return $target->isAuthorized($user, $duplicateModel, 'view');
+    }
+
+    /**
+     * Enforce Gate/Policy 'create' check when allowCreate inserts a related model.
+     *
+     * @param  class-string<Model>  $relatedClass
+     */
+    private function assertCanCreateRelated(string $relatedClass, ?Authenticatable $user, string $relationKey): void
+    {
+        $container = Container::getInstance();
+        if (! $container->bound(GateContract::class)) {
+            return;
+        }
+
+        /** @var GateContract $gate */
+        $gate = $container->make(GateContract::class);
+
+        if ($gate->getPolicyFor($relatedClass) === null) {
+            return;
+        }
+
+        if (! $gate->forUser($user)->allows('create', $relatedClass)) {
+            throw new OcrException(
+                message: "You are not authorized to create related records for '{$relationKey}'.",
+                errorCode: 'forbidden',
+                httpStatus: 403,
+                context: ['relation' => $relationKey],
+            );
+        }
+    }
+
+    private function resolveConnectionName(OcrTarget $target, ?Model $existingModel): ?string
+    {
+        if ($existingModel !== null) {
+            return $existingModel->getConnectionName();
+        }
+
+        $modelClass = $target->getModelClass();
+        if ($modelClass !== null && is_subclass_of($modelClass, Model::class)) {
+            return (new $modelClass)->getConnectionName();
+        }
+
+        return null;
+    }
+
+    private function resolveIdempotencyCacheKey(
+        OcrTarget $target,
+        ?string $actorId,
+        ?Model $existingModel,
+        string $idempotencyKey,
+    ): string {
+        $configured = config('ocr.workspace.cache_prefix', 'anagnosis');
+        $prefix = is_string($configured) && $configured !== '' ? $configured : 'anagnosis';
+        $actorScope = $actorId !== null ? hash('sha256', $actorId) : 'anonymous';
+        $existingScope = $existingModel !== null && is_scalar($existingModel->getKey())
+            ? hash('sha256', $existingModel::class.':'.$existingModel->getKey())
+            : 'create';
+
+        return $prefix.':idempotency:'.hash('sha256', $target->key().'|'.$actorScope.'|'.$existingScope.'|'.$idempotencyKey);
+    }
+
+    private function storeIdempotencyResult(string $cacheKey, TargetCommitResult $result): void
+    {
+        $payload = $result->toArray();
+        // Never persist raw single-use undo tokens inside idempotency cache entries.
+        $payload['undo_token'] = null;
+        $payload['undo_expires_at'] = null;
+
+        $this->cache()->put($cacheKey, $payload, self::IDEMPOTENCY_TTL_SECONDS);
+    }
+
+    /**
+     * @param  array<string, mixed>  $cached
+     */
+    private function hydrateIdempotencyResult(array $cached): ?TargetCommitResult
+    {
+        $statusRaw = $cached['status'] ?? null;
+        $status = is_string($statusRaw) ? ExtractionStatus::tryFrom($statusRaw) : null;
+        if ($status === null) {
+            return null;
+        }
+
+        /** @var array<string, array{before: mixed, after: mixed}>|null $diff */
+        $diff = is_array($cached['diff'] ?? null) ? $cached['diff'] : null;
+
+        return new TargetCommitResult(
+            status: $status,
+            modelType: is_string($cached['model_type'] ?? null) ? $cached['model_type'] : '',
+            modelId: is_string($cached['model_id'] ?? null) ? $cached['model_id'] : '',
+            modelSummary: is_string($cached['model_summary'] ?? null) ? $cached['model_summary'] : null,
+            diff: $diff,
+            undoToken: null,
+            undoExpiresAt: null,
+            extractionId: is_string($cached['extraction_id'] ?? null) ? $cached['extraction_id'] : null,
+            chainOfCustodyHash: is_string($cached['chain_of_custody_hash'] ?? null) ? $cached['chain_of_custody_hash'] : null,
+        );
+    }
+
+    /**
+     * @param  Closure(): mixed  $callback
+     */
+    private function runIdempotencyLocked(string $cacheKey, Closure $callback): mixed
+    {
+        $cache = $this->cache();
+        $lockProvider = null;
+
+        if ($cache instanceof LockProvider) {
+            $lockProvider = $cache;
+        } elseif (method_exists($cache, 'getStore')) {
+            $store = $cache->getStore();
+            if ($store instanceof LockProvider) {
+                $lockProvider = $store;
+            }
+        }
+
+        if ($lockProvider === null) {
+            return $callback();
+        }
+
+        try {
+            return $lockProvider->lock($cacheKey.':lock', 10)->block(5, $callback);
+        } catch (LockTimeoutException $e) {
+            throw new OcrException(
+                message: 'A commit with this idempotency key is already in progress.',
+                errorCode: 'idempotency_conflict',
+                httpStatus: 409,
+                previous: $e,
+            );
+        }
+    }
+
+    private function cache(): CacheRepository
+    {
+        $store = config('ocr.workspace.cache_store');
+
+        return is_string($store) && $store !== ''
+            ? Cache::store($store)
+            : Cache::store();
     }
 
     /**

@@ -628,6 +628,10 @@ final class TemplatePackValidator
             $this->validateTransforms($zone['transforms'], "{$prefix}.transforms", $errors);
         }
 
+        if (array_key_exists('fallbacks', $zone) && $zone['fallbacks'] !== null) {
+            $this->validateFallbacks($zone['fallbacks'], "{$prefix}.fallbacks", $errors);
+        }
+
         if (array_key_exists('columns', $zone) && $zone['columns'] !== null) {
             $this->validateColumns($zone['columns'], "{$prefix}.columns", $errors);
         }
@@ -704,6 +708,57 @@ final class TemplatePackValidator
                         $errors[] = "{$path}[{$i}].pattern: {$regexError}";
                     }
                 }
+            }
+        }
+    }
+
+    /**
+     * @param  list<string>  $errors
+     */
+    private function validateFallbacks(mixed $fallbacks, string $path, array &$errors): void
+    {
+        if (! is_array($fallbacks) || ! array_is_list($fallbacks)) {
+            $errors[] = "{$path} must be a list of fallback objects.";
+
+            return;
+        }
+
+        foreach ($fallbacks as $i => $fallback) {
+            if (! is_array($fallback)) {
+                $errors[] = "{$path}[{$i}] must be an object.";
+
+                continue;
+            }
+
+            if (array_key_exists('strategy', $fallback) && $fallback['strategy'] !== null) {
+                if (! is_string($fallback['strategy']) || ExtractionStrategy::tryFrom($fallback['strategy']) === null) {
+                    $errors[] = "{$path}[{$i}].strategy must be a valid allowlisted ExtractionStrategy value.";
+                }
+            }
+
+            if (array_key_exists('direction', $fallback) && $fallback['direction'] !== null) {
+                if (! is_string($fallback['direction']) || ! in_array($fallback['direction'], self::ALLOWED_DIRECTIONS, true)) {
+                    $errors[] = "{$path}[{$i}].direction must be one of: ".implode(', ', self::ALLOWED_DIRECTIONS).'.';
+                }
+            }
+
+            if (array_key_exists('bbox', $fallback) && $fallback['bbox'] !== null) {
+                $this->validateBbox($fallback['bbox'], "{$path}[{$i}].bbox", $errors);
+            }
+
+            if (array_key_exists('pattern', $fallback) && $fallback['pattern'] !== null) {
+                if (! is_string($fallback['pattern'])) {
+                    $errors[] = "{$path}[{$i}].pattern must be a string.";
+                } else {
+                    $regexError = self::validateRegex($fallback['pattern']);
+                    if ($regexError !== null) {
+                        $errors[] = "{$path}[{$i}].pattern: {$regexError}";
+                    }
+                }
+            }
+
+            if (array_key_exists('transforms', $fallback) && $fallback['transforms'] !== null) {
+                $this->validateTransforms($fallback['transforms'], "{$path}[{$i}].transforms", $errors);
             }
         }
     }
