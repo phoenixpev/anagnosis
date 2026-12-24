@@ -1144,21 +1144,30 @@ export interface FourEyesActionPayload {
 }
 
 export interface HandoffLinkResponse {
-  handoff_id: string;
-  url: string;
+  id: string;
+  token?: string;
+  url: string | null;
+  qr_url?: string | null;
+  upload_url: string | null;
+  target_key: string | null;
+  max_uploads: number;
+  upload_count: number;
+  remaining_uploads: number;
   expires_at: string;
-  qr_svg?: string | null;
-  max_uses?: number;
+  active?: boolean;
 }
 
 export interface DropLinkResponse {
-  drop_link_id: string;
-  url: string;
-  label?: string | null;
-  expires_at: string | null;
-  max_uploads?: number | null;
-  target_key?: string | null;
-  active: boolean;
+  id: string;
+  token?: string;
+  url: string | null;
+  upload_url: string | null;
+  target_key: string | null;
+  max_uploads: number;
+  upload_count: number;
+  remaining_uploads: number;
+  expires_at: string;
+  active?: boolean;
 }
 
 export interface PipelineStageSnapshot {
