@@ -14,11 +14,12 @@ final class AiCompareController extends Controller
 {
     public function compare(
         CompareAiProvidersRequest $request,
+        string $scan,
         CompareAiProvidersAction $action,
     ): JsonResponse {
         try {
             $payload = $action->execute(
-                params: $request->validated(),
+                params: array_merge($request->validated(), ['scan_id' => $scan]),
                 user: $request->user(),
             );
         } catch (OcrException $e) {
