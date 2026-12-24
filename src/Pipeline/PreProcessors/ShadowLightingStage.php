@@ -117,10 +117,10 @@ final class ShadowLightingStage implements PreProcessStage
     {
         $maxSide = max(16, min(160, $this->gridMaxSide));
         if ($width >= $height) {
-            $gw = min($maxSide, $width);
+            $gw = max(1, min($maxSide, $width));
             $gh = max(4, (int) round($height * ($gw / $width)));
         } else {
-            $gh = min($maxSide, $height);
+            $gh = max(1, min($maxSide, $height));
             $gw = max(4, (int) round($width * ($gh / $height)));
         }
 

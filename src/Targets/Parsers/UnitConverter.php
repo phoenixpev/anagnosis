@@ -247,12 +247,11 @@ final class UnitConverter
             ? '0.5'
             : '0.'.str_repeat('0', $precision).'5';
 
-        /** @var numeric-string $bcUnsigned */
-        $bcUnsigned = $unsigned;
-        /** @var numeric-string $bcHalf */
-        $bcHalf = $halfStep;
+        if (! is_numeric($unsigned) || ! is_numeric($halfStep)) {
+            return '0';
+        }
 
-        $rounded = bcadd($bcUnsigned, $bcHalf, $precision);
+        $rounded = bcadd($unsigned, $halfStep, $precision);
 
         if ($isNegative && preg_match('/^0(?:\.0+)?$/', $rounded) !== 1) {
             return '-'.$rounded;

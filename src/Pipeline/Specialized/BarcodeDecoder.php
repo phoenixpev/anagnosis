@@ -105,9 +105,8 @@ final class BarcodeDecoder
 
             $format = trim($symbol->getAttribute('type')) ?: 'unknown';
             $dataNodes = $xpath->query('./z:data | ./data', $symbol);
-            $value = ($dataNodes !== false && $dataNodes->length > 0 && $dataNodes->item(0) !== null)
-                ? trim($dataNodes->item(0)->textContent)
-                : '';
+            $dataNode = $dataNodes !== false ? $dataNodes->item(0) : null;
+            $value = $dataNode instanceof \DOMNode ? trim($dataNode->textContent) : '';
 
             if ($value === '') {
                 continue;
@@ -143,6 +142,10 @@ final class BarcodeDecoder
         foreach ($matches as $m) {
             $xs[] = (float) $m[1];
             $ys[] = (float) $m[2];
+        }
+
+        if ($xs === [] || $ys === []) {
+            return null;
         }
 
         $minX = min($xs);

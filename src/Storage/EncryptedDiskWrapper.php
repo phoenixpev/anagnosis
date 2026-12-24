@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Phoenixpev\Anagnosis\Storage;
 
 use Illuminate\Contracts\Encryption\Encrypter;
+use Illuminate\Contracts\Encryption\StringEncrypter;
 use Illuminate\Contracts\Filesystem\Filesystem;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\Facade;
@@ -235,7 +236,12 @@ final class EncryptedDiskWrapper
 
         $encrypter = $this->resolveEncrypter();
         if ($encrypter !== null) {
-            return ['laravel_crypt', $encrypter->encryptString(base64_encode($dek))];
+            $encodedDek = base64_encode($dek);
+            $wrapped = $encrypter instanceof StringEncrypter
+                ? $encrypter->encryptString($encodedDek)
+                : $encrypter->encrypt($encodedDek, false);
+
+            return ['laravel_crypt', $wrapped];
         }
 
         $appKey = $this->resolveAppKeySecret();
@@ -264,7 +270,10 @@ final class EncryptedDiskWrapper
             }
 
             try {
-                $decoded = base64_decode($encrypter->decryptString($wrappedDek), true);
+                $plaintextDek = $encrypter instanceof StringEncrypter
+                    ? $encrypter->decryptString($wrappedDek)
+                    : $encrypter->decrypt($wrappedDek, false);
+                $decoded = is_string($plaintextDek) ? base64_decode($plaintextDek, true) : false;
             } catch (\Throwable) {
                 throw new SecurityViolationException('Failed to unwrap data encryption key.', 'decryption_failed');
             }

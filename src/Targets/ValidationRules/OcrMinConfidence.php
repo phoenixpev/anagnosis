@@ -6,6 +6,7 @@ namespace Phoenixpev\Anagnosis\Targets\ValidationRules;
 
 use Closure;
 use Illuminate\Contracts\Validation\ValidationRule;
+use Illuminate\Translation\PotentiallyTranslatedString;
 use InvalidArgumentException;
 
 /**
@@ -37,7 +38,7 @@ final class OcrMinConfidence implements ValidationRule
     }
 
     /**
-     * @param  Closure(string, ?string=): \Illuminate\Translation\PotentiallyTranslatedString  $fail
+     * @param  Closure(string, ?string=): PotentiallyTranslatedString  $fail
      */
     public function validate(string $attribute, mixed $value, Closure $fail): void
     {

@@ -363,7 +363,7 @@ final class ChunkedUploadManager
 
         sort($matches, SORT_STRING);
 
-        return array_values($matches);
+        return $matches;
     }
 
     private function sumPartsBytes(string $chunksDir): int

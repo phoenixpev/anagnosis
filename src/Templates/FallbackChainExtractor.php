@@ -422,28 +422,11 @@ final class FallbackChainExtractor
         if (is_string($callbackResult)) {
             $rawText = $callbackResult;
         } elseif (is_array($callbackResult)) {
-            $rawText = is_string($callbackResult['text'] ?? null) ? $callbackResult['text'] : '';
+            $rawText = $callbackResult['text'];
             $rawConf = $callbackResult['confidence'] ?? null;
-            if (is_int($rawConf) || is_float($rawConf)) {
-                $confidence = is_finite((float) $rawConf) ? max(0.0, min(1.0, (float) $rawConf)) : null;
+            if (is_float($rawConf)) {
+                $confidence = is_finite($rawConf) ? max(0.0, min(1.0, $rawConf)) : null;
             }
-        } elseif ($callbackResult !== null) {
-            $warnings[] = new OcrWarning(
-                code: 'invalid_zonal_reocr_result',
-                message: "Zonal re-OCR callback returned an unsupported value for zone '{$zoneId}'.",
-                severity: 'warning',
-                page: $page,
-                context: ['zone_id' => $zoneId],
-            );
-
-            return [
-                'value' => '',
-                'raw_text' => '',
-                'confidence' => null,
-                'page' => $page,
-                'bbox' => $shifted->toArray(),
-                'reason' => 'invalid_callback_result',
-            ];
         }
 
         $value = $rawText;

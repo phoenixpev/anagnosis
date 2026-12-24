@@ -250,7 +250,7 @@ final class PdfNativeDriver implements OcrDriver
                 yield 0 => $this->buildStructuredSourcePage(
                     pageNumber: 1,
                     sourceType: PageSourceType::EmbeddedXml,
-                    lines: $this->flattenStructuredPayloadLines($embedded['payload']),
+                    textLines: $this->flattenStructuredPayloadLines($embedded['payload']),
                 );
 
                 return;
@@ -274,7 +274,7 @@ final class PdfNativeDriver implements OcrDriver
                 yield 0 => $this->buildStructuredSourcePage(
                     pageNumber: 1,
                     sourceType: PageSourceType::Acroform,
-                    lines: $fieldLines,
+                    textLines: $fieldLines,
                 );
 
                 return;
@@ -380,9 +380,6 @@ final class PdfNativeDriver implements OcrDriver
         }
 
         $totalChars = mb_strlen($text, 'UTF-8');
-        if ($totalChars === 0) {
-            return true;
-        }
 
         $controlCount = preg_match_all('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/', $text);
         if (is_int($controlCount) && ($controlCount / $totalChars) > 0.02) {
@@ -1209,9 +1206,7 @@ final class PdfNativeDriver implements OcrDriver
         /** @var array<string, mixed> $attributes */
         $attributes = [];
         foreach ($element->attributes as $attr) {
-            if ($attr instanceof \DOMAttr) {
-                $attributes[$attr->localName] = $attr->value;
-            }
+            $attributes[$attr->localName] = $attr->value;
         }
 
         /** @var array<string, mixed> $children */
@@ -1222,8 +1217,11 @@ final class PdfNativeDriver implements OcrDriver
             if (! $child instanceof \DOMElement) {
                 continue;
             }
-            $hasElementChild = true;
             $key = $child->localName;
+            if ($key === null) {
+                continue;
+            }
+            $hasElementChild = true;
             $value = $this->domElementToArray($child, $depth + 1, $nodeCount);
 
             if (! array_key_exists($key, $children)) {
@@ -1475,7 +1473,7 @@ final class PdfNativeDriver implements OcrDriver
             $i = $pos + 1;
             $depth = 1;
             $raw = '';
-            while ($i < $length && $depth > 0) {
+            while ($i < $length) {
                 $ch = $dict[$i];
                 if ($ch === '\\' && $i + 1 < $length) {
                     $raw .= $ch.$dict[$i + 1];

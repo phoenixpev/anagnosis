@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace Phoenixpev\Anagnosis\Pipeline\Layout;
 
 use Phoenixpev\Anagnosis\Data\BoundingBox;
-use Phoenixpev\Anagnosis\Data\OcrBlock;
 use Phoenixpev\Anagnosis\Data\OcrLine;
 use Phoenixpev\Anagnosis\Data\OcrPageResult;
 use Phoenixpev\Anagnosis\Data\OcrResult;
@@ -260,11 +259,9 @@ final class MarkdownFormatter
 
         if ($heights === []) {
             foreach ($page->blocks as $block) {
-                if ($block instanceof OcrBlock) {
-                    foreach ($block->lines as $line) {
-                        if ($line->bbox->h > 0.0) {
-                            $heights[] = $line->bbox->h;
-                        }
+                foreach ($block->lines as $line) {
+                    if ($line->bbox->h > 0.0) {
+                        $heights[] = $line->bbox->h;
                     }
                 }
             }

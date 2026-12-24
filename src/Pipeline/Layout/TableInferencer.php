@@ -306,12 +306,14 @@ final class TableInferencer
             $wH = max(0.005, $word->bbox->h);
 
             for ($i = count($rows) - 1; $i >= 0; $i--) {
-                $tolerance = max(0.006, 0.6 * min($wH, $rows[$i]['height']));
-                if (abs($wCy - $rows[$i]['center_y']) <= $tolerance) {
-                    $rows[$i]['words'][] = $word;
-                    $cnt = count($rows[$i]['words']);
-                    $rows[$i]['center_y'] = (($rows[$i]['center_y'] * ($cnt - 1)) + $wCy) / $cnt;
-                    $rows[$i]['height'] = max($rows[$i]['height'], $wH);
+                $row = $rows[$i];
+                $tolerance = max(0.006, 0.6 * min($wH, $row['height']));
+                if (abs($wCy - $row['center_y']) <= $tolerance) {
+                    $row['words'][] = $word;
+                    $cnt = count($row['words']);
+                    $row['center_y'] = (($row['center_y'] * ($cnt - 1)) + $wCy) / $cnt;
+                    $row['height'] = max($row['height'], $wH);
+                    $rows[$i] = $row;
                     $placed = true;
                     break;
                 }

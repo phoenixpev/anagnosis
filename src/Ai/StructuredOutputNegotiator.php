@@ -126,7 +126,7 @@ final class StructuredOutputNegotiator
         }
 
         if ($requireAllProperties) {
-            $normalized['required'] = array_values(array_keys($properties));
+            $normalized['required'] = array_keys($properties);
         } elseif (isset($normalized['required']) && is_array($normalized['required'])) {
             $required = [];
             foreach ($normalized['required'] as $key) {

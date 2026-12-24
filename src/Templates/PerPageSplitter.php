@@ -300,7 +300,7 @@ final class PerPageSplitter
         }
 
         $startAnchors = $this->collectStartAnchors($template);
-        if ($startAnchors !== [] && $this->matchesStartAnchors($page, $startAnchors)) {
+        if ($startAnchors['specs'] !== [] && $this->matchesStartAnchors($page, $startAnchors)) {
             return 'start_anchor';
         }
 

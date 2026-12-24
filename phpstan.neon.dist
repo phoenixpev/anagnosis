@@ -12,3 +12,5 @@ parameters:
     ignoreErrors:
         - identifier: larastan.noEnvCallsOutsideOfConfig
           path: config/*
+        - identifier: trait.unused
+          path: src/Models/Concerns/HasOcrDocuments.php
