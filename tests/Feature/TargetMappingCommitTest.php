@@ -348,3 +348,241 @@ it('keeps OcrManager, OcrAiManager, and BinaryLocator stateless across Octane fl
     expect($ocrManager->isFaked())->toBeFalse();
     expect($ocrManager->resolveDriver('fixture')->name())->toBe('fixture');
 });
+
+it('accepts empty values object under present rule while rejecting omitted values key', function (): void {
+    $user = TargetTestUser::query()->create(['tenant_id' => 1, 'name' => 'Empty Values User', 'email' => 'empty@example.test']);
+
+    $optionalTarget = OcrTarget::make('optional_record')
+        ->label('Optional Record')
+        ->model(TargetTestRecord::class)
+        ->fields([
+            OcrField::make('reference_code')->type('string')->default('REF-AUTO-EMPTY'),
+            OcrField::make('issued_at')->type('date')->nullable(),
+        ]);
+    app(OcrTargetRegistry::class)->registerTarget($optionalTarget);
+
+    // Omitting 'values' completely must fail the 'present' rule with 422.
+    $this->actingAs($user)
+        ->postJson('/ocr/targets/optional_record/validate', [])
+        ->assertStatus(422)
+        ->assertJsonStructure(['errors' => ['values']]);
+
+    $this->actingAs($user)
+        ->postJson('/ocr/targets/optional_record/commit', [])
+        ->assertStatus(422)
+        ->assertJsonStructure(['errors' => ['values']]);
+
+    // Raw JSON {"values":{}} must pass 'present' validation on optional target.
+    $this->actingAs($user)
+        ->call(
+            'POST',
+            '/ocr/targets/optional_record/validate',
+            [],
+            [],
+            [],
+            ['CONTENT_TYPE' => 'application/json', 'HTTP_ACCEPT' => 'application/json'],
+            '{"values":{}}',
+        )
+        ->assertOk()
+        ->assertJsonPath('valid', true)
+        ->assertJsonPath('errors', []);
+
+    $this->actingAs($user)
+        ->call(
+            'POST',
+            '/ocr/targets/optional_record/commit',
+            [],
+            [],
+            [],
+            ['CONTENT_TYPE' => 'application/json', 'HTTP_ACCEPT' => 'application/json'],
+            '{"values":{}}',
+        )
+        ->assertCreated()
+        ->assertJsonPath('status', 'committed');
+
+    // On a target with a required field, {"values":{}} reaches Phase 2 field rules rather than failing 'values'.
+    $this->actingAs($user)
+        ->call(
+            'POST',
+            '/ocr/targets/test_record/validate',
+            [],
+            [],
+            [],
+            ['CONTENT_TYPE' => 'application/json', 'HTTP_ACCEPT' => 'application/json'],
+            '{"values":{}}',
+        )
+        ->assertOk()
+        ->assertJsonPath('valid', false)
+        ->assertJsonStructure(['errors' => ['reference_code']]);
+});
+
+it('preserves omitted fields and foreign keys during update-mode partial commits and cross-field validation', function (): void {
+    $user = TargetTestUser::query()->create(['tenant_id' => 1, 'name' => 'Partial Update User', 'email' => 'partial@example.test']);
+    $partner = TargetTestPartner::query()->create(['tenant_id' => 1, 'name' => 'Preserved Partner']);
+
+    $existing = TargetTestRecord::query()->create([
+        'tenant_id' => 1,
+        'partner_id' => $partner->id,
+        'reference_code' => 'REF-PARTIAL-1',
+        'issued_at' => '2026-12-01',
+        'subtotal' => '100.00',
+        'total_amount' => '100.00',
+    ]);
+
+    $partialTarget = OcrTarget::make('partial_record')
+        ->label('Partial Record')
+        ->model(TargetTestRecord::class)
+        ->summaryColumn('reference_code')
+        ->fields([
+            OcrField::make('reference_code')->type('string')->nullable(),
+            OcrField::make('issued_at')->type('date')->nullable(),
+            OcrField::make('subtotal')->type('money')->nullable(),
+            OcrField::make('total_amount')->type('money')->nullable(),
+        ])
+        ->relations([
+            OcrRelation::belongsTo('partner')
+                ->model(TargetTestPartner::class)
+                ->displayColumn('name')
+                ->nullable(),
+        ])
+        ->validateAfter(static function (array $data): array {
+            $warnings = [];
+            $subtotal = is_numeric($data['subtotal'] ?? null) ? (float) $data['subtotal'] : 0.0;
+            $total = is_numeric($data['total_amount'] ?? null) ? (float) $data['total_amount'] : 0.0;
+
+            if (abs($subtotal - $total) > 0.01) {
+                $warnings['total_amount'][] = [
+                    'code' => 'math_mismatch',
+                    'message' => "Subtotal ({$subtotal}) does not match total ({$total}).",
+                ];
+            }
+
+            return ['errors' => [], 'warnings' => $warnings];
+        });
+    app(OcrTargetRegistry::class)->registerTarget($partialTarget);
+
+    // Updating total_amount to match existing omitted subtotal (100.00) must produce zero warnings.
+    $this->actingAs($user)
+        ->postJson("/ocr/targets/partial_record/{$existing->id}/commit", [
+            'values' => ['total_amount' => '100.00'],
+        ])
+        ->assertOk()
+        ->assertJsonPath('status', 'committed');
+
+    // Updating total_amount to mismatch existing omitted subtotal (100.00) must surface math_mismatch warning.
+    $this->actingAs($user)
+        ->postJson("/ocr/targets/partial_record/{$existing->id}/commit", [
+            'values' => ['total_amount' => '125.00'],
+        ])
+        ->assertStatus(422)
+        ->assertJsonPath('code', 'warnings_unacknowledged')
+        ->assertJsonPath('warnings.total_amount.0.code', 'math_mismatch');
+
+    // Committing partial update with acknowledgement updates ONLY total_amount and preserves all omitted keys.
+    $commit = $this->actingAs($user)
+        ->postJson("/ocr/targets/partial_record/{$existing->id}/commit", [
+            'values' => ['total_amount' => '125.00'],
+            'acknowledge_warnings' => true,
+        ])
+        ->assertOk()
+        ->assertJsonPath('diff.total_amount.before', '100.00')
+        ->assertJsonPath('diff.total_amount.after', '125.00');
+
+    expect(array_keys($commit->json('diff')))->toBe(['total_amount']);
+
+    $reloaded = TargetTestRecord::query()->find($existing->id);
+    expect($reloaded?->reference_code)->toBe('REF-PARTIAL-1');
+    expect($reloaded?->issued_at)->toBe('2026-12-01');
+    expect((string) $reloaded?->subtotal)->toBe('100.00');
+    expect((string) $reloaded?->total_amount)->toBe('125.00');
+    expect((int) $reloaded?->partner_id)->toBe($partner->id);
+});
+
+it('runs Phase 2 Laravel validation rules on BelongsTo and BelongsToMany allowCreate payloads', function (): void {
+    $user = TargetTestUser::query()->create(['tenant_id' => 1, 'name' => 'AllowCreate User', 'email' => 'create@example.test']);
+
+    $allowCreateTarget = OcrTarget::make('allow_create_record')
+        ->label('AllowCreate Record')
+        ->model(TargetTestRecord::class)
+        ->fields([
+            OcrField::make('reference_code')->type('string')->required(),
+        ])
+        ->relations([
+            OcrRelation::belongsTo('category')
+                ->model(TargetTestPartner::class)
+                ->displayColumn('name')
+                ->allowCreate()
+                ->fields([
+                    OcrField::make('name')->type('string')->required(),
+                    OcrField::make('code')->type('string')->rules(['alpha_dash', 'min:3']),
+                ]),
+            OcrRelation::belongsToMany('labels')
+                ->model(TargetTestPartner::class)
+                ->displayColumn('name')
+                ->allowCreate()
+                ->fields([
+                    OcrField::make('name')->type('string')->required(),
+                    OcrField::make('code')->type('string')->rules(['min:3']),
+                ]),
+        ]);
+    app(OcrTargetRegistry::class)->registerTarget($allowCreateTarget);
+
+    // Invalid nested create payloads must fail Phase 2 validation rules.
+    $this->actingAs($user)
+        ->postJson('/ocr/targets/allow_create_record/validate', [
+            'values' => [
+                'reference_code' => 'REF-CREATE-1',
+                'category' => [
+                    'mode' => 'create',
+                    'attributes' => [
+                        'name' => 'New Category',
+                        'code' => 'x!',
+                    ],
+                ],
+                'labels' => [
+                    [
+                        'mode' => 'create',
+                        'attributes' => [
+                            'name' => 'New Label',
+                            'code' => 'ab',
+                        ],
+                    ],
+                ],
+            ],
+        ])
+        ->assertOk()
+        ->assertJsonPath('valid', false)
+        ->assertJsonStructure([
+            'errors' => [
+                'category.create.code',
+                'labels.create.0.code',
+            ],
+        ]);
+
+    // Valid nested create payloads must pass Phase 2 validation rules cleanly.
+    $this->actingAs($user)
+        ->postJson('/ocr/targets/allow_create_record/validate', [
+            'values' => [
+                'reference_code' => 'REF-CREATE-2',
+                'category' => [
+                    'mode' => 'create',
+                    'attributes' => [
+                        'name' => 'Valid Category',
+                        'code' => 'cat_01',
+                    ],
+                ],
+                'labels' => [
+                    [
+                        'mode' => 'create',
+                        'attributes' => [
+                            'name' => 'Valid Label',
+                            'code' => 'lbl_01',
+                        ],
+                    ],
+                ],
+            ],
+        ])
+        ->assertOk()
+        ->assertJsonPath('valid', true)
+        ->assertJsonPath('errors', []);
+});

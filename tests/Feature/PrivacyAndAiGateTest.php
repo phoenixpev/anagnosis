@@ -7,8 +7,10 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Route;
+use Phoenixpev\Anagnosis\Actions\RunAiAssistAction;
 use Phoenixpev\Anagnosis\Ai\OcrAiManager;
 use Phoenixpev\Anagnosis\Ai\Privacy\AuditLogger;
+use Phoenixpev\Anagnosis\Ai\Privacy\SensitivePayloadStripper;
 use Phoenixpev\Anagnosis\Contracts\WorkspaceStore;
 use Phoenixpev\Anagnosis\Data\AiRequest;
 use Phoenixpev\Anagnosis\Data\BoundingBox;
@@ -374,4 +376,149 @@ it('no-ops gracefully in Tier 1 without ocr_audit_logs and records append-only e
 
     // Direct AiConsentRequiredException contract check.
     expect((new AiConsentRequiredException('fake', (string) $hash))->httpStatus)->toBe(428);
+});
+
+it('enforces ocr.ai.allowed_providers allowlist and rejects disallowed or non-string provider overrides with 403', function (): void {
+    mountAiRouteForRuntimeTest();
+    config()->set('ocr.ai.default', 'fake');
+    config()->set('ocr.ai.allowed_providers', null);
+
+    $user = makeAuthUser();
+    $scanId = seedWorkspaceScan($user, OcrResult::mock(text: 'Allowlist gate body', id: 'scan-allowlist-1'));
+    $hash = ConsentPolicyHasher::forProvider('fake', new PrivacyProfile('Mock External AI (Sandbox)', DataLocality::External, true, 'Local Mock Sandbox'));
+
+    // With allowed_providers = null, overriding to another provider must be denied with 403.
+    $this->actingAs($user)
+        ->postJson("/ocr/scans/{$scanId}/ai/assist", [
+            'provider' => 'ollama',
+            'action_key' => 'summarize',
+            'stream' => false,
+        ])
+        ->assertStatus(403)
+        ->assertJsonPath('code', 'ai_provider_not_allowed');
+
+    // Non-string provider value must also be denied with 403.
+    $this->actingAs($user)
+        ->postJson("/ocr/scans/{$scanId}/ai/assist", [
+            'provider' => ['ollama'],
+            'action_key' => 'summarize',
+            'stream' => false,
+        ])
+        ->assertStatus(403)
+        ->assertJsonPath('code', 'ai_provider_not_allowed');
+
+    // Explicit allowlist excluding 'ollama' still denies 'ollama' via HTTP and RunAiAssistAction directly.
+    config()->set('ocr.ai.allowed_providers', ['fake']);
+    $this->actingAs($user)
+        ->postJson("/ocr/scans/{$scanId}/ai/assist", [
+            'provider' => 'ollama',
+            'action_key' => 'summarize',
+            'stream' => false,
+        ])
+        ->assertStatus(403)
+        ->assertJsonPath('code', 'ai_provider_not_allowed');
+
+    try {
+        app(RunAiAssistAction::class)->execute($scanId, [
+            'provider' => 'ollama',
+            'action_key' => 'summarize',
+            'stream' => false,
+        ], $user);
+        test()->fail('Expected RunAiAssistAction to reject disallowed provider override.');
+    } catch (OcrException $e) {
+        expect($e->httpStatus)->toBe(403);
+        expect($e->errorCode)->toBe('ai_provider_not_allowed');
+    }
+
+    // Active default provider continues to succeed when allowlisted.
+    $this->actingAs($user)
+        ->postJson("/ocr/scans/{$scanId}/ai/assist", [
+            'provider' => 'fake',
+            'action_key' => 'summarize',
+            'stream' => false,
+            'ai_consent_confirmed' => true,
+            'ai_consent_provider' => 'fake',
+            'ai_consent_policy_hash' => $hash,
+        ])
+        ->assertOk()
+        ->assertJsonPath('provider', 'fake');
+
+    // When 'ollama' is explicitly allowlisted, middleware permits the override through to execution.
+    Http::fake([
+        'http://127.0.0.1:11434/api/chat' => Http::response(['message' => ['content' => 'Self-hosted reply']], 200),
+    ]);
+    config()->set('ocr.ai.allowed_providers', ['fake', 'ollama']);
+    $this->actingAs($user)
+        ->postJson("/ocr/scans/{$scanId}/ai/assist", [
+            'provider' => 'ollama',
+            'action_key' => 'summarize',
+            'stream' => false,
+        ])
+        ->assertOk()
+        ->assertJsonPath('provider', 'ollama');
+});
+
+it('pseudonymizes PII consistently in SensitivePayloadStripper for external and self-hosted profiles', function (): void {
+    $stripper = new SensitivePayloadStripper;
+    $externalProfile = new PrivacyProfile('External AI', DataLocality::External, true);
+    $selfHostedProfile = new PrivacyProfile('Local Ollama', DataLocality::SelfHosted, false);
+
+    $request = new AiRequest(
+        prompt: 'Follow up with Alice@Example.Test and check DE89 3704 0044 0532 0130 00 plus SecretRef99',
+        documentText: 'Contact alice@example.test or bob@example.test; IBAN DE89 3704 0044 0532 0130 00; ref SecretRef99.',
+        metadata: ['pseudonymize_pii' => true],
+    );
+
+    $externalOutcome = $stripper->strip(
+        request: $request,
+        sensitiveValues: ['tax_ref' => 'SecretRef99'],
+        profile: $externalProfile,
+    );
+
+    $sanitizedDoc = (string) $externalOutcome['request']->documentText;
+    $sanitizedPrompt = $externalOutcome['request']->prompt;
+
+    expect($externalOutcome['stripped_keys'])->toContain('tax_ref');
+    expect($externalOutcome['pseudonymized_count'])->toBe(5);
+    expect($sanitizedDoc)
+        ->toContain('[EMAIL_1]')
+        ->toContain('[EMAIL_2]')
+        ->toContain('[IBAN_1]')
+        ->toContain('[REDACTED]')
+        ->not->toContain('alice@example.test')
+        ->not->toContain('bob@example.test')
+        ->not->toContain('DE89 3704 0044 0532 0130 00')
+        ->not->toContain('SecretRef99');
+    expect($sanitizedPrompt)
+        ->toContain('[EMAIL_1]')
+        ->toContain('[IBAN_1]')
+        ->toContain('[REDACTED]')
+        ->not->toContain('Alice@Example.Test')
+        ->not->toContain('SecretRef99');
+
+    // Self-hosted profile without pseudonymization skips both stripping and pseudonymization.
+    $plainRequest = new AiRequest(
+        prompt: 'Check alice@example.test',
+        documentText: 'Doc alice@example.test',
+    );
+    $untouched = $stripper->strip(
+        request: $plainRequest,
+        sensitiveValues: ['tax_ref' => 'alice@example.test'],
+        profile: $selfHostedProfile,
+        pseudonymizePii: false,
+    );
+    expect($untouched['stripped_keys'])->toBe([]);
+    expect($untouched['pseudonymized_count'])->toBe(0);
+    expect($untouched['request']->documentText)->toBe('Doc alice@example.test');
+
+    // Self-hosted profile with explicit pseudonymizePii=true still replaces PII deterministically.
+    $selfHostedPseudo = $stripper->strip(
+        request: $plainRequest,
+        profile: $selfHostedProfile,
+        pseudonymizePii: true,
+    );
+    expect($selfHostedPseudo['stripped_keys'])->toBe([]);
+    expect($selfHostedPseudo['pseudonymized_count'])->toBe(2);
+    expect($selfHostedPseudo['request']->documentText)->toBe('Doc [EMAIL_1]');
+    expect($selfHostedPseudo['request']->prompt)->toBe('Check [EMAIL_1]');
 });

@@ -6,11 +6,16 @@ use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
+use Phoenixpev\Anagnosis\Data\OcrResult;
+use Phoenixpev\Anagnosis\Data\OcrTemplateData;
 use Phoenixpev\Anagnosis\Enums\AuditAction;
 use Phoenixpev\Anagnosis\Enums\DataLocality;
 use Phoenixpev\Anagnosis\Models\OcrAuditLog;
 use Phoenixpev\Anagnosis\Models\OcrTemplate;
+use Phoenixpev\Anagnosis\Storage\CacheWorkspaceStore;
+use Phoenixpev\Anagnosis\Storage\DatabaseWorkspaceStore;
 use Phoenixpev\Anagnosis\Support\OcrSchema;
+use Phoenixpev\Anagnosis\Templates\DatabaseTemplateStore;
 
 /**
  * @return list<object>
@@ -216,4 +221,126 @@ it('enforces append-only immutability on OcrAuditLog and permits explicit GDPR h
     // Explicit GDPR deletion succeeds and removes the row.
     expect($anonymized?->forceDeleteForGdpr())->toBeTrue();
     expect(OcrAuditLog::query()->find($entry->id))->toBeNull();
+});
+
+it('round-trips full metadata and OcrResult parity in DatabaseWorkspaceStore', function (): void {
+    $dossiersMigration = require dirname(__DIR__, 2).'/database/migrations/2026_01_01_000003_create_ocr_dossiers_table.php';
+    $documentsMigration = require dirname(__DIR__, 2).'/database/migrations/2026_01_01_000004_create_ocr_documents_table.php';
+    $dossiersMigration->up();
+    $documentsMigration->up();
+
+    $store = new DatabaseWorkspaceStore(app(CacheWorkspaceStore::class));
+    $store->flush();
+
+    $scanId = (string) Str::uuid();
+    $result = OcrResult::mock(text: 'Database workspace payload', id: $scanId, driver: 'fixture');
+    $createdAt = '2026-12-24T12:00:00+00:00';
+    $meta = [
+        'scanId' => $scanId,
+        'status' => 'completed',
+        'progress' => ['processed_pages' => 2, 'total_pages' => 2, 'percent' => 100],
+        'ownerType' => 'user',
+        'ownerId' => '42',
+        'sessionId' => 'sess-abc',
+        'originalFilename' => 'parity-check.pdf',
+        'mimeType' => 'application/pdf',
+        'fileHash' => $result->fileHash,
+        'disk' => 'local',
+        'originalPath' => 'ocr/original/parity-check.pdf',
+        'redactedPath' => 'ocr/redacted/parity-check.png',
+        'searchablePdfPath' => 'ocr/pdf/parity-check.pdf',
+        'extraPaths' => ['ocr/extra/page-1.png'],
+        'pageCount' => 2,
+        'driver' => 'fixture',
+        'profile' => 'archival_high_accuracy',
+        'targetKey' => 'record',
+        'retentionPolicy' => 'retain_days',
+        'passwordRequired' => true,
+        'zeroServerImage' => false,
+        'piiFindings' => [['type' => 'email', 'match_preview' => 'a***@example.test']],
+        'templateProvenance' => ['reference_code' => ['source' => 'template']],
+        'redactionZones' => [['page' => 1, 'bbox' => ['x' => 0.1, 'y' => 0.1, 'w' => 0.2, 'h' => 0.05]]],
+        'redactedPreviews' => ['1' => ['disk' => 'local', 'path' => 'ocr/redacted/p1.png', 'mimeType' => 'image/png', 'widthPx' => 100, 'heightPx' => 100]],
+        'preprocessedPreviews' => ['1' => ['disk' => 'local', 'path' => 'ocr/pre/p1.png', 'mimeType' => 'image/png', 'widthPx' => 100, 'heightPx' => 100]],
+        'createdAt' => $createdAt,
+        'customMetaFlag' => 'preserved-value',
+    ];
+
+    $store->putScan($scanId, $meta, $result);
+
+    $rehydrated = $store->getMeta($scanId);
+    expect($rehydrated)->not->toBeNull();
+    foreach ($meta as $key => $expectedValue) {
+        expect($rehydrated[$key] ?? null)->toBe($expectedValue, "Expected metadata key [{$key}] to round-trip identically.");
+    }
+
+    expect($store->getResult($scanId)?->toArray())->toBe($result->toArray());
+
+    $updatedResult = OcrResult::mock(text: 'Updated payload text', id: $scanId, driver: 'fixture');
+    $store->updateResult($scanId, $updatedResult);
+    expect($store->getResult($scanId)?->text)->toBe('Updated payload text');
+
+    $store->deleteScan($scanId);
+    expect($store->getMeta($scanId))->toBeNull();
+    expect($store->getResult($scanId))->toBeNull();
+
+    // Non-UUID scan IDs fall back transparently to CacheWorkspaceStore.
+    $legacyId = 'legacy-cache-scan-1';
+    $store->putScan($legacyId, ['scanId' => $legacyId, 'status' => 'completed', 'ownerId' => '99'], $result);
+    expect($store->getMeta($legacyId)['ownerId'] ?? null)->toBe('99');
+    $store->deleteScan($legacyId);
+    expect($store->getMeta($legacyId))->toBeNull();
+});
+
+it('restores soft-deleted templates via withTrashed() when re-saved in DatabaseTemplateStore', function (): void {
+    $templatesMigration = require dirname(__DIR__, 2).'/database/migrations/2026_01_01_000001_create_ocr_templates_table.php';
+    $templatesMigration->up();
+
+    $store = new DatabaseTemplateStore;
+
+    $v1 = $store->save(new OcrTemplateData(
+        id: null,
+        slug: 'restorable-layout',
+        name: 'Restorable Layout V1',
+        definition: ['zones' => []],
+    ), null);
+
+    expect($v1->id)->not->toBeNull();
+    expect($v1->version)->toBe(1);
+
+    $store->delete('restorable-layout', null);
+    expect($store->find('restorable-layout', null))->toBeNull();
+    expect($store->activeFor(null))->toHaveCount(0);
+
+    $trashed = OcrTemplate::withTrashed()->find($v1->id);
+    expect($trashed?->trashed())->toBeTrue();
+
+    // Re-saving by slug must restore the soft-deleted row instead of colliding on UNIQUE(owner_scope_key, slug).
+    $restoredBySlug = $store->save(new OcrTemplateData(
+        id: null,
+        slug: 'restorable-layout',
+        name: 'Restorable Layout V2',
+        definition: ['zones' => []],
+    ), null);
+
+    expect($restoredBySlug->id)->toBe($v1->id);
+    expect($restoredBySlug->name)->toBe('Restorable Layout V2');
+    expect($restoredBySlug->version)->toBe(2);
+    expect($store->find('restorable-layout', null)?->id)->toBe($v1->id);
+    expect(OcrTemplate::query()->find($v1->id)?->deleted_at)->toBeNull();
+
+    // Soft-delete again and confirm restore by explicit UUID id also succeeds.
+    $store->delete($v1->id, null);
+    expect($store->find($v1->id, null))->toBeNull();
+
+    $restoredById = $store->save(new OcrTemplateData(
+        id: $v1->id,
+        slug: 'restorable-layout',
+        name: 'Restorable Layout V3',
+        definition: ['zones' => []],
+    ), null);
+
+    expect($restoredById->id)->toBe($v1->id);
+    expect($restoredById->version)->toBe(3);
+    expect($store->find('restorable-layout', null)?->name)->toBe('Restorable Layout V3');
 });
