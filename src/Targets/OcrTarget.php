@@ -12,6 +12,7 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Support\Str;
 use Phoenixpev\Anagnosis\Contracts\FieldTypeRegistry as FieldTypeRegistryContract;
+use ReflectionMethod;
 
 /**
  * Declarative allowlist schema and persistence contract mapping OCR data to Eloquent models.
@@ -283,6 +284,14 @@ abstract class OcrTarget
         $gate = $container->make(GateContract::class);
 
         if (is_string($this->authorizeHandler) && $this->authorizeHandler !== '') {
+            if ($existingModel === null && $this->modelClass !== null) {
+                $policy = $gate->getPolicyFor($this->modelClass);
+
+                if (is_object($policy) && self::policyMethodRequiresModel($policy, $this->authorizeHandler)) {
+                    return false;
+                }
+            }
+
             $subject = $existingModel ?? $this->modelClass;
 
             return $subject !== null
@@ -295,9 +304,14 @@ abstract class OcrTarget
         }
 
         $subject = $existingModel ?? $this->modelClass;
+        $policy = $gate->getPolicyFor($subject);
 
-        if ($gate->getPolicyFor($subject) === null) {
+        if (! is_object($policy)) {
             return true;
+        }
+
+        if ($existingModel === null && self::policyMethodRequiresModel($policy, $ability)) {
+            return false;
         }
 
         return $gate->forUser($user)->allows($ability, $subject);
@@ -581,6 +595,19 @@ abstract class OcrTarget
             'provenance_enabled' => $this->provenanceColumn !== null && $this->provenanceColumn !== '',
             'requires_approval' => $this->requiresApprovalHandler !== false,
         ];
+    }
+
+    private static function policyMethodRequiresModel(object $policy, string $ability): bool
+    {
+        $method = Str::camel($ability);
+
+        if (! method_exists($policy, $method)) {
+            return false;
+        }
+
+        $reflection = new ReflectionMethod($policy, $method);
+
+        return $reflection->isPublic() && $reflection->getNumberOfRequiredParameters() >= 2;
     }
 
     private static function deriveKeyFromClass(string $class): string
