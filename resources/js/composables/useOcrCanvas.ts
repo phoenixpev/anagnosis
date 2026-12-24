@@ -5,7 +5,7 @@
 
 import { computed, readonly, ref, shallowRef } from 'vue';
 import type { ComputedRef, DeepReadonly, Ref } from 'vue';
-import type { BoundingBox, OcrWord, PixelRect, Point2D } from '../types';
+import type { BoundingBox, OcrWord, PixelRect, Point2D, StylusPointerSample } from '../types';
 import { estimateInkHullRect } from '../utils/canvasRedactor';
 import {
   clamp,
@@ -34,12 +34,25 @@ export interface UseOcrCanvasOptions {
   initialPage?: number;
 }
 
+export type PointerSampleInput = Pick<
+  PointerEvent,
+  'pressure' | 'pointerType' | 'tiltX' | 'tiltY' | 'clientX' | 'clientY'
+> & {
+  timeStamp?: number;
+};
+
 export interface UseOcrCanvasReturn {
   zoom: Readonly<Ref<number>>;
   pan: DeepReadonly<Ref<Point2D>>;
   rotation: Readonly<Ref<number>>;
   activePage: Readonly<Ref<number>>;
   selection: DeepReadonly<Ref<BoundingBox | null>>;
+  pressure: Readonly<Ref<number>>;
+  pointerType: Readonly<Ref<string>>;
+  tiltX: Readonly<Ref<number>>;
+  tiltY: Readonly<Ref<number>>;
+  isStylusActive: ComputedRef<boolean>;
+  lastPointerSample: DeepReadonly<Ref<StylusPointerSample | null>>;
   canUndo: ComputedRef<boolean>;
   canRedo: ComputedRef<boolean>;
   normalizedToPx: (bbox: BoundingBox, widthPx: number, heightPx: number) => PixelRect;
@@ -50,6 +63,8 @@ export interface UseOcrCanvasReturn {
     imageData: ImageData,
     luminanceThreshold?: number,
   ) => BoundingBox | null;
+  recordPointerEvent: (event: PointerSampleInput) => StylusPointerSample;
+  resetPointerState: () => void;
   setZoom: (value: number) => void;
   zoomIn: (step?: number) => void;
   zoomOut: (step?: number) => void;
@@ -96,6 +111,13 @@ export function useOcrCanvas(options: UseOcrCanvasOptions = {}): UseOcrCanvasRet
   const rotation = shallowRef<number>(0);
   const activePage = shallowRef<number>(Math.max(1, options.initialPage ?? 1));
   const selection = ref<BoundingBox | null>(null);
+  const pressure = shallowRef<number>(0);
+  const pointerType = shallowRef<string>('mouse');
+  const tiltX = shallowRef<number>(0);
+  const tiltY = shallowRef<number>(0);
+  const lastPointerSample = shallowRef<StylusPointerSample | null>(null);
+
+  const isStylusActive = computed<boolean>(() => pointerType.value === 'pen');
 
   const undoStack = ref<CanvasHistorySnapshot[]>([]);
   const redoStack = ref<CanvasHistorySnapshot[]>([]);
@@ -215,18 +237,63 @@ export function useOcrCanvas(options: UseOcrCanvasOptions = {}): UseOcrCanvasRet
     return estimateInkHullRect(rect, imageData, luminanceThreshold);
   };
 
+  const recordPointerEvent = (event: PointerSampleInput): StylusPointerSample => {
+    const safePressure = Number.isFinite(event.pressure) ? clamp(event.pressure, 0, 1) : 0;
+    const safeType =
+      typeof event.pointerType === 'string' && event.pointerType.trim().length > 0
+        ? event.pointerType.trim()
+        : 'mouse';
+    const safeTiltX = Number.isFinite(event.tiltX) ? clamp(event.tiltX, -90, 90) : 0;
+    const safeTiltY = Number.isFinite(event.tiltY) ? clamp(event.tiltY, -90, 90) : 0;
+    const sample: StylusPointerSample = {
+      pressure: safePressure,
+      pointer_type: safeType,
+      tilt_x: safeTiltX,
+      tilt_y: safeTiltY,
+      x: Number.isFinite(event.clientX) ? event.clientX : 0,
+      y: Number.isFinite(event.clientY) ? event.clientY : 0,
+      timestamp_ms:
+        typeof event.timeStamp === 'number' && Number.isFinite(event.timeStamp)
+          ? event.timeStamp
+          : Date.now(),
+    };
+
+    pressure.value = safePressure;
+    pointerType.value = safeType;
+    tiltX.value = safeTiltX;
+    tiltY.value = safeTiltY;
+    lastPointerSample.value = sample;
+    return sample;
+  };
+
+  const resetPointerState = (): void => {
+    pressure.value = 0;
+    pointerType.value = 'mouse';
+    tiltX.value = 0;
+    tiltY.value = 0;
+    lastPointerSample.value = null;
+  };
+
   return {
     zoom: readonly(zoom),
     pan: readonly(pan),
     rotation: readonly(rotation),
     activePage: readonly(activePage),
     selection: readonly(selection),
+    pressure: readonly(pressure),
+    pointerType: readonly(pointerType),
+    tiltX: readonly(tiltX),
+    tiltY: readonly(tiltY),
+    isStylusActive,
+    lastPointerSample: readonly(lastPointerSample),
     canUndo,
     canRedo,
     normalizedToPx,
     pxToNormalized,
     snapToWords,
     snapToInkHull,
+    recordPointerEvent,
+    resetPointerState,
     setZoom,
     zoomIn,
     zoomOut,

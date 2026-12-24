@@ -80,6 +80,18 @@ export interface UseOcrBatchInboxReturn {
     note: string,
     extractionId?: string,
   ) => Promise<ReviewerNote | null>;
+  requestApproval: (
+    extractionId?: string,
+    reason?: string,
+  ) => Promise<OcrExtractionItem | null>;
+  approveFourEyes: (
+    extractionId?: string,
+    note?: string,
+  ) => Promise<OcrExtractionItem | null>;
+  rejectFourEyes: (
+    extractionId?: string,
+    reason?: string,
+  ) => Promise<OcrExtractionItem | null>;
   startHeartbeat: (extractionId?: string) => void;
   stopHeartbeat: () => void;
   dismissLockConflict: () => void;
@@ -875,6 +887,146 @@ export function useOcrBatchInbox(
     }
   };
 
+  const runFourEyesMutation = async (
+    endpointSuffix: 'request-approval' | 'approve-four-eyes' | 'reject-four-eyes',
+    extractionId: string | undefined,
+    defaultStatus: OcrExtractionItem['status'],
+    messageKey: 'reason' | 'note',
+    messageValue: string | undefined,
+    successVerb: string,
+  ): Promise<OcrExtractionItem | null> => {
+    const targetId = extractionId ?? activeExtractionId.value;
+    if (!targetId) {
+      return null;
+    }
+
+    const current = extractions.value.find((item) => item.id === targetId);
+    if (current === undefined) {
+      return null;
+    }
+
+    actionController?.abort();
+    const seq = ++actionSeq;
+    const controller = new AbortController();
+    actionController = controller;
+    isSaving.value = true;
+    error.value = null;
+
+    const requestBody: Record<string, unknown> = {
+      version_lock: current.version_lock,
+    };
+    const trimmedMessage = messageValue?.trim();
+    if (trimmedMessage !== undefined && trimmedMessage.length > 0) {
+      requestBody[messageKey] = trimmedMessage;
+    }
+
+    try {
+      const { data } = await ocrFetchJson<
+        Partial<OcrExtractionItem> & { extraction?: OcrExtractionItem }
+      >(
+        joinOcrUrl(prefix, `/extractions/${encodeURIComponent(targetId)}/${endpointSuffix}`),
+        {
+          method: 'POST',
+          signal: controller.signal,
+          body: JSON.stringify(requestBody),
+        },
+      );
+
+      if (seq !== actionSeq) {
+        return null;
+      }
+
+      const returned = isPlainRecord(data.extraction) ? data.extraction : data;
+      const incoming = returned as Partial<OcrExtractionItem>;
+      const updated = mergeExtractionPreservingDisplay(current, {
+        ...current,
+        ...incoming,
+        id: current.id,
+        status: incoming.status ?? defaultStatus,
+        version_lock:
+          typeof incoming.version_lock === 'number'
+            ? incoming.version_lock
+            : current.version_lock + 1,
+      });
+
+      replaceExtraction(updated);
+      lockConflict.value = null;
+      if (isTerminalStatus(updated.status) && heartbeatTargetId === current.id) {
+        stopHeartbeat();
+      }
+      announcement.value = `${successVerb} ${updated.original_filename ?? updated.id}.`;
+      if (isTerminalStatus(updated.status)) {
+        maybeNotifyCompleted();
+      }
+      return updated;
+    } catch (cause) {
+      if (isAbortError(cause) || seq !== actionSeq) {
+        return null;
+      }
+      if (cause instanceof OcrApiError && cause.status === 409) {
+        lockConflict.value = extractConflictFromError(current.id, cause);
+        stopHeartbeat();
+        announcement.value = 'Optimistic lock conflict. Reload latest before continuing.';
+        return null;
+      }
+      if (cause instanceof OcrApiError && cause.status === 403) {
+        error.value =
+          cause.message || 'Self-approval is forbidden under four-eyes dual control.';
+        announcement.value = error.value;
+        return null;
+      }
+      error.value = cause instanceof Error ? cause.message : 'Dual-control approval action failed.';
+      return null;
+    } finally {
+      if (actionController === controller) {
+        actionController = null;
+        isSaving.value = false;
+      }
+    }
+  };
+
+  const requestApproval = async (
+    extractionId?: string,
+    reason?: string,
+  ): Promise<OcrExtractionItem | null> => {
+    return await runFourEyesMutation(
+      'request-approval',
+      extractionId,
+      'pending_approval',
+      'reason',
+      reason,
+      'Requested approval for',
+    );
+  };
+
+  const approveFourEyes = async (
+    extractionId?: string,
+    note?: string,
+  ): Promise<OcrExtractionItem | null> => {
+    return await runFourEyesMutation(
+      'approve-four-eyes',
+      extractionId,
+      'committed',
+      'note',
+      note,
+      'Approved',
+    );
+  };
+
+  const rejectFourEyes = async (
+    extractionId?: string,
+    reason?: string,
+  ): Promise<OcrExtractionItem | null> => {
+    return await runFourEyesMutation(
+      'reject-four-eyes',
+      extractionId,
+      'rejected',
+      'reason',
+      reason,
+      'Rejected',
+    );
+  };
+
   const dismissLockConflict = (): void => {
     lockConflict.value = null;
   };
@@ -946,6 +1098,9 @@ export function useOcrBatchInbox(
     approveAndNext,
     deleteAndNext,
     addReviewerNote,
+    requestApproval,
+    approveFourEyes,
+    rejectFourEyes,
     startHeartbeat,
     stopHeartbeat,
     dismissLockConflict,

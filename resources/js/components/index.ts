@@ -1,6 +1,6 @@
 /**
  * @phoenixpev/anagnosis/components — Styled Vue 3 components entrypoint.
- * Exports all 14 Tailwind v4 SFCs backed by semantic `--ocr-*` design tokens.
+ * Exports all 16 Tailwind v4 SFCs backed by semantic `--ocr-*` design tokens.
  */
 
 export const ANAGNOSIS_COMPONENTS_READY = true as const;
@@ -19,11 +19,18 @@ export { default as OcrAiConsentModal } from './OcrAiConsentModal.vue';
 export { default as OcrPageTriageBar } from './OcrPageTriageBar.vue';
 export { default as OcrBatchInbox } from './OcrBatchInbox.vue';
 export { default as OcrCommandPalette } from './OcrCommandPalette.vue';
+export { default as OcrMobileCameraCapture } from './OcrMobileCameraCapture.vue';
+export { default as OcrPipelineInspector } from './OcrPipelineInspector.vue';
 
 export type {
   AiCapabilities,
+  AiCompareResultRow,
+  AiCompareStatus,
   BatchHeartbeatResponse,
   BoundingBox,
+  CameraCaptureQualityMeta,
+  CameraQualityHint,
+  CameraQualityMetrics,
   CapabilitiesPayload,
   ChunkUploadProgress,
   ContextScope,
@@ -33,8 +40,12 @@ export type {
   DriftHeatmapEntry,
   DriftSuggestedPatch,
   DriftZoneReport,
+  DropLinkResponse,
   ExecutionTrace,
   ExportFormat,
+  FourEyesAction,
+  FourEyesActionPayload,
+  HandoffLinkResponse,
   LockConflictInfo,
   MapperDraftPayload,
   OcrBatchSummary,
@@ -51,9 +62,11 @@ export type {
   OcrTemplateVariantData,
   OcrWarning,
   OcrWord,
+  OfflineQueueItem,
   PageSourceType,
   PdfTextLayerMode,
   PiiFinding,
+  PipelineStageSnapshot,
   PrivacyProfile,
   ProvenanceEntry,
   QuadPoints,
@@ -61,6 +74,7 @@ export type {
   ReviewerNote,
   SavedPrompt,
   ScanResponse,
+  StylusPointerSample,
   TargetCommitResponse,
   TargetValidationResponse,
   TemplateDriftReport,

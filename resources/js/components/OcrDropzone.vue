@@ -22,6 +22,7 @@ const {
   targetKey = undefined,
   accept = 'image/*,application/pdf,.heic,.heif,.tiff,.tif',
   showQrHandoff = false,
+  zeroServerImageDefault = undefined,
   prefix = DEFAULT_OCR_PREFIX,
   capabilities = undefined,
   translations = null,
@@ -33,6 +34,7 @@ const {
   targetKey?: string;
   accept?: string;
   showQrHandoff?: boolean;
+  zeroServerImageDefault?: boolean;
   prefix?: string;
   capabilities?: CapabilitiesPayload | null;
   translations?: PartialOcrTranslations | null;
@@ -44,6 +46,7 @@ const emit = defineEmits<{
   error: [message: string];
   'password-required': [scanId: string];
   'qr-handoff': [];
+  'create-handoff': [];
 }>();
 
 const fileInputRef = useTemplateRef<HTMLInputElement>('fileInputEl');
@@ -53,6 +56,7 @@ const driverSelectId = useId();
 const profileSelectId = useId();
 const passwordInputId = useId();
 const fileInputId = useId();
+const zeroServerImageId = useId();
 const statusLiveId = useId();
 
 const t = computed(() => resolveTranslations(translations));
@@ -74,6 +78,16 @@ const isDragActive = shallowRef<boolean>(false);
 const pdfPassword = shallowRef<string>('');
 const selectedFiles = shallowRef<File[]>([...modelValue]);
 const activeDragDepth = shallowRef<number>(0);
+const zeroServerImage = shallowRef<boolean>(zeroServerImageDefault ?? false);
+
+watch(
+  () => zeroServerImageDefault,
+  (next) => {
+    if (next !== undefined) {
+      zeroServerImage.value = next;
+    }
+  },
+);
 
 watch(
   () => modelValue,
@@ -323,6 +337,7 @@ async function runScan(files: File[]): Promise<void> {
     driver: resolvedDriver.value,
     profile: selectedProfile.value,
     targetKey,
+    zeroServerImage: zeroServerImageDefault !== undefined ? zeroServerImage.value : undefined,
     syncToServer: resolvedDriver.value === 'browser_wasm' ? false : undefined,
   });
 
@@ -418,6 +433,18 @@ function handleRetry(): void {
     void runScan(selectedFiles.value);
   }
 }
+
+function handleQrHandoff(): void {
+  emit('qr-handoff');
+  emit('create-handoff');
+}
+
+function onZeroServerImageChange(event: Event): void {
+  const target = event.target;
+  if (target instanceof HTMLInputElement) {
+    zeroServerImage.value = target.checked;
+  }
+}
 </script>
 
 <template>
@@ -464,6 +491,24 @@ function handleRetry(): void {
           :translations="translations"
         />
       </div>
+    </div>
+
+    <!-- Optional zero-server-image mode toggle (rendered only when explicitly opted in) -->
+    <div v-if="zeroServerImageDefault !== undefined" class="ocr-dropzone-privacy-toggle">
+      <label :for="zeroServerImageId" class="ocr-dropzone-toggle-label">
+        <input
+          :id="zeroServerImageId"
+          type="checkbox"
+          class="ocr-dropzone-checkbox ocr-focus-ring"
+          :checked="zeroServerImage"
+          :disabled="ocr.isScanning.value"
+          @change="onZeroServerImageChange"
+        />
+        <span>{{ t.capture.zero_server_image }}</span>
+      </label>
+      <span class="ocr-subtle ocr-dropzone-toggle-hint">
+        {{ t.capture.zero_server_image_hint }}
+      </span>
     </div>
 
     <!-- Unavailable driver hints (accessible equivalent of option tooltips) -->
@@ -541,9 +586,9 @@ function handleRetry(): void {
             type="button"
             class="ocr-btn ocr-focus-ring"
             :disabled="ocr.isScanning.value"
-            @click="emit('qr-handoff')"
+            @click="handleQrHandoff"
           >
-            Scan from mobile
+            {{ t.capture.qr_handoff }}
           </button>
 
           <slot name="actions" :open-picker="openFilePicker" :is-scanning="ocr.isScanning.value" />
@@ -829,5 +874,38 @@ function handleRetry(): void {
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem;
+}
+
+.ocr-dropzone-privacy-toggle {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.375rem 0.625rem;
+  border: 1px solid var(--ocr-control-border);
+  border-radius: var(--ocr-radius-sm);
+  background-color: var(--ocr-surface-muted);
+}
+
+.ocr-dropzone-toggle-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 1.75rem;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--ocr-text);
+  cursor: pointer;
+}
+
+.ocr-dropzone-checkbox {
+  width: 1rem;
+  height: 1rem;
+  accent-color: var(--ocr-accent);
+}
+
+.ocr-dropzone-toggle-hint {
+  font-size: 0.75rem;
 }
 </style>

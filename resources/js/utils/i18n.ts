@@ -19,6 +19,10 @@ export type PartialOcrTranslations = {
   ai?: Partial<ResolvedOcrTranslations['ai']>;
   viewer?: Partial<ResolvedOcrTranslations['viewer']>;
   mapper?: Partial<ResolvedOcrTranslations['mapper']>;
+  camera?: Partial<ResolvedOcrTranslations['camera']>;
+  inspector?: Partial<ResolvedOcrTranslations['inspector']>;
+  voice?: Partial<ResolvedOcrTranslations['voice']>;
+  capture?: Partial<ResolvedOcrTranslations['capture']>;
 };
 
 export const DEFAULT_OCR_TRANSLATIONS: ResolvedOcrTranslations = {
@@ -180,6 +184,24 @@ export const DEFAULT_OCR_TRANSLATIONS: ResolvedOcrTranslations = {
     token_estimate: '~:tokens tokens',
     cost_estimate: 'Est. $:cost',
     unverified_badge: 'Unverified on page',
+    compare_title: 'Compare providers',
+    compare_button: 'Compare providers',
+    compare_close: 'Close comparison',
+    comparing: 'Comparing providers…',
+    compare_empty: 'Select providers and run comparison to review outputs side by side.',
+    compare_run: 'Run compare',
+    compare_select_providers: 'Providers to compare',
+    compare_browser_ready: 'On-device AI ready',
+    compare_consent_required: 'Consent required',
+    compare_client_only: 'Client only',
+    compare_unavailable: 'Unavailable',
+    compare_forbidden: 'Not allowed',
+    compare_completed: 'Completed',
+    compare_error: 'Error',
+    compare_latency: ':ms ms',
+    compare_tokens: ':in in / :out out tokens',
+    compare_stripped: 'Stripped: :fields',
+    compare_apply: 'Apply',
   },
   viewer: {
     line_strips: 'Line strips',
@@ -198,6 +220,59 @@ export const DEFAULT_OCR_TRANSLATIONS: ResolvedOcrTranslations = {
     draft_available: 'An autosaved draft is available for this record.',
     restore_draft: 'Restore draft',
     discard_draft: 'Discard draft',
+  },
+  camera: {
+    title: 'Camera capture',
+    capture: 'Capture',
+    capturing: 'Capturing burst…',
+    cancel: 'Cancel',
+    fallback_upload: 'Upload photo',
+    flip_camera: 'Switch camera',
+    unavailable: 'Live camera is unavailable on this device. Upload a photo instead.',
+    permission_denied: 'Camera permission was denied. Upload a photo instead.',
+    starting: 'Starting camera…',
+    quality_sharp: 'Sharp',
+    quality_blurry: 'Blurry — hold steady',
+    quality_glare: 'Glare detected',
+    quality_low_light: 'Low light',
+    burst_hint: 'Burst mode captures :count frames and keeps the sharpest image.',
+    metrics_sharpness: 'Sharpness: :value',
+    metrics_glare: 'Glare: :percent%',
+    selected_frame: 'Selected frame :index of :total',
+  },
+  inspector: {
+    title: 'Pipeline Inspector',
+    debug_only_badge: 'Debug only',
+    locality_label: 'Locality',
+    driver_label: 'Driver',
+    engine_label: 'Engine',
+    cache_label: 'Cache',
+    cache_hit: 'Cache hit',
+    cache_miss: 'Cache miss',
+    retries_label: 'Retries',
+    total_duration: 'Total duration',
+    stages_label: 'Stage timings',
+    no_stages: 'No stage timings recorded.',
+    snapshots_label: 'Stage snapshots',
+    snapshot_toggle: 'Show details',
+    snapshot_hide: 'Hide details',
+    snapshot_preview_alt: 'Preview snapshot for :stage',
+  },
+  voice: {
+    play: 'Read aloud',
+    pause: 'Pause',
+    resume: 'Resume',
+    stop: 'Stop',
+    rate_label: 'Speed',
+    unsupported: 'Speech synthesis is not supported in this browser.',
+    speaking: 'Reading aloud',
+    paused: 'Paused',
+    idle: 'Stopped',
+  },
+  capture: {
+    qr_handoff: 'Scan from mobile',
+    zero_server_image: 'Zero-server-image mode',
+    zero_server_image_hint: 'Keep source images on this device and avoid server image storage.',
   },
 };
 
@@ -240,6 +315,10 @@ export function resolveTranslations(
       ai: { ...DEFAULT_OCR_TRANSLATIONS.ai },
       viewer: { ...DEFAULT_OCR_TRANSLATIONS.viewer },
       mapper: { ...DEFAULT_OCR_TRANSLATIONS.mapper },
+      camera: { ...DEFAULT_OCR_TRANSLATIONS.camera },
+      inspector: { ...DEFAULT_OCR_TRANSLATIONS.inspector },
+      voice: { ...DEFAULT_OCR_TRANSLATIONS.voice },
+      capture: { ...DEFAULT_OCR_TRANSLATIONS.capture },
     };
   }
 
@@ -258,6 +337,10 @@ export function resolveTranslations(
     ai: mergeSection(DEFAULT_OCR_TRANSLATIONS.ai, overrides.ai),
     viewer: mergeSection(DEFAULT_OCR_TRANSLATIONS.viewer, overrides.viewer),
     mapper: mergeSection(DEFAULT_OCR_TRANSLATIONS.mapper, overrides.mapper),
+    camera: mergeSection(DEFAULT_OCR_TRANSLATIONS.camera, overrides.camera),
+    inspector: mergeSection(DEFAULT_OCR_TRANSLATIONS.inspector, overrides.inspector),
+    voice: mergeSection(DEFAULT_OCR_TRANSLATIONS.voice, overrides.voice),
+    capture: mergeSection(DEFAULT_OCR_TRANSLATIONS.capture, overrides.capture),
   };
 }
 
