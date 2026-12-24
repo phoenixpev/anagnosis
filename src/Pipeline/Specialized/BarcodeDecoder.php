@@ -137,17 +137,22 @@ final class BarcodeDecoder
             return null;
         }
 
-        $xs = [];
-        $ys = [];
+        $minX = null;
+        $minY = null;
+        $maxX = null;
+        $maxY = null;
         foreach ($matches as $m) {
-            $xs[] = (float) $m[1];
-            $ys[] = (float) $m[2];
+            $x = (float) $m[1];
+            $y = (float) $m[2];
+            $minX = $minX === null ? $x : min($minX, $x);
+            $minY = $minY === null ? $y : min($minY, $y);
+            $maxX = $maxX === null ? $x : max($maxX, $x);
+            $maxY = $maxY === null ? $y : max($maxY, $y);
         }
 
-        $minX = min($xs);
-        $minY = min($ys);
-        $maxX = max($xs);
-        $maxY = max($ys);
+        if ($minX === null || $minY === null || $maxX === null || $maxY === null) {
+            return null;
+        }
 
         return BoundingBox::fromPixels($minX, $minY, max(0.0, $maxX - $minX), max(0.0, $maxY - $minY), $imgW, $imgH);
     }
