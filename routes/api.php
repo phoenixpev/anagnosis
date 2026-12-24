@@ -121,9 +121,9 @@ if ($registerAiRoutes) {
         ->middleware(['throttle:ocr', EnsureAiProviderActive::class])
         ->name('api.ocr.templates.draft');
 
-    Route::post('/ai/compare', [AiCompareController::class, 'compare'])
-        ->middleware(['throttle:ocr', EnsureAiProviderActive::class])
-        ->name('api.ocr.ai.compare');
+    Route::post('/scans/{scan}/ai/compare', [AiCompareController::class, 'compare'])
+        ->middleware(['throttle:ocr', VerifyScanOwnership::class, EnsureAiProviderActive::class])
+        ->name('api.ocr.scans.ai.compare');
 
     Route::get('/ai/prompts', [SavedPromptController::class, 'index'])
         ->middleware(EnsureAiProviderActive::class)
