@@ -70,8 +70,12 @@ const emit = defineEmits<{
 
 const stageRef = useTemplateRef<HTMLElement>('stageEl');
 const packInputRef = useTemplateRef<HTMLInputElement>('packInputEl');
+const variantInputRef = useTemplateRef<HTMLInputElement>('variantInputEl');
+const variantsHeadingRef = useTemplateRef<HTMLHeadingElement>('variantsHeadingEl');
 const zoneHitRefs = new Map<string, HTMLButtonElement>();
 const zoneListSelectRefs = new Map<string, HTMLButtonElement>();
+const variantDeleteRefs = new Map<string, HTMLButtonElement>();
+let pendingDeletedVariant: { id: string; nextId: string | null } | null = null;
 
 const nameId = useId();
 const slugId = useId();
@@ -98,6 +102,7 @@ const regexErrorId = useId();
 const zoneHintId = useId();
 const resizeHintId = useId();
 const variantLabelId = useId();
+const variantHintId = useId();
 
 const t = computed(() => resolveTranslations(translations));
 
@@ -129,6 +134,7 @@ const builder = useOcrTemplateBuilder(template, {
 watch(
   () => template,
   (next) => {
+    pendingDeletedVariant = null;
     if (next !== null && next !== undefined) {
       builder.setTemplate(next);
       return;
@@ -337,6 +343,46 @@ function setZoneListSelectRef(zoneId: string, el: unknown): void {
     zoneListSelectRefs.delete(zoneId);
   }
 }
+
+function setVariantDeleteRef(variantId: string, el: unknown): void {
+  if (el instanceof HTMLButtonElement) {
+    variantDeleteRefs.set(variantId, el);
+  } else {
+    variantDeleteRefs.delete(variantId);
+  }
+}
+
+function restoreFocusAfterVariantDelete(nextId: string | null): void {
+  if (nextId !== null) {
+    const nextBtn = variantDeleteRefs.get(nextId);
+    if (nextBtn !== undefined) {
+      nextBtn.focus();
+      return;
+    }
+  }
+  if (variantInputRef.value !== null && !variantInputRef.value.disabled) {
+    variantInputRef.value.focus();
+    return;
+  }
+  variantsHeadingRef.value?.focus();
+}
+
+watch(
+  () => variants.map((item) => item.id),
+  (nextIds) => {
+    const pending = pendingDeletedVariant;
+    if (pending === null || nextIds.includes(pending.id)) {
+      return;
+    }
+    pendingDeletedVariant = null;
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    if (active !== null && active !== document.body && active.isConnected) {
+      return;
+    }
+    restoreFocusAfterVariantDelete(pending.nextId);
+  },
+  { flush: 'post' },
+);
 
 function removeZoneAndRestoreFocus(zoneId: string, source: 'canvas' | 'list'): void {
   const ordered = source === 'canvas' ? visibleZones.value : builder.zones.value;
@@ -909,6 +955,9 @@ async function handleRunSimulation(): Promise<void> {
 }
 
 function handleCreateVariant(): void {
+  if (!builder.template.value.id) {
+    return;
+  }
   const label = newVariantLabel.value.trim();
   if (label.length === 0) {
     return;
@@ -919,6 +968,10 @@ function handleCreateVariant(): void {
 }
 
 function handleDeleteVariant(variant: OcrTemplateVariantData): void {
+  const idx = variants.findIndex((item) => item.id === variant.id);
+  const nextId =
+    idx >= 0 ? (variants[idx + 1]?.id ?? variants[idx - 1]?.id ?? null) : null;
+  pendingDeletedVariant = { id: variant.id, nextId };
   emit('delete-variant', variant.id);
   liveAnnouncement.value = `Requested deletion of variant "${variant.label}".`;
 }
@@ -945,8 +998,10 @@ function handleAiDraft(): void {
 }
 
 onBeforeUnmount(() => {
+  pendingDeletedVariant = null;
   zoneHitRefs.clear();
   zoneListSelectRefs.clear();
+  variantDeleteRefs.clear();
   stopPointerTracking();
   revokePendingDownloadUrl();
 });
@@ -1745,7 +1800,11 @@ onBeforeUnmount(() => {
 
         <!-- Variants list / create / delete -->
         <div class="ocr-tb-editor">
-          <h3 class="ocr-tb-section-title ocr-tabular">
+          <h3
+            ref="variantsHeadingEl"
+            tabindex="-1"
+            class="ocr-tb-section-title ocr-tabular ocr-focus-ring"
+          >
             {{ t.templates.variants_title }} ({{ variants.length }})
           </h3>
           <p v-if="variants.length === 0" class="ocr-muted ocr-tb-empty-msg">
@@ -1765,6 +1824,7 @@ onBeforeUnmount(() => {
                 {{ variant.is_active ? 'Active' : 'Inactive' }}
               </span>
               <button
+                :ref="(el) => setVariantDeleteRef(variant.id, el)"
                 type="button"
                 class="ocr-btn ocr-btn-ghost ocr-btn-sm ocr-focus-ring"
                 :aria-label="`${t.templates.delete_variant}: ${variant.label}`"
@@ -1780,19 +1840,25 @@ onBeforeUnmount(() => {
             </label>
             <input
               :id="variantLabelId"
+              ref="variantInputEl"
               v-model="newVariantLabel"
               type="text"
               class="ocr-input ocr-focus-ring"
               :placeholder="t.templates.variant_label_placeholder"
+              :disabled="!builder.template.value.id"
+              :aria-describedby="!builder.template.value.id ? variantHintId : undefined"
             />
             <button
               type="submit"
               class="ocr-btn ocr-btn-sm ocr-focus-ring"
-              :disabled="!newVariantLabel.trim()"
+              :disabled="!builder.template.value.id || !newVariantLabel.trim()"
             >
               {{ t.templates.create_variant }}
             </button>
           </form>
+          <p v-if="!builder.template.value.id" :id="variantHintId" class="ocr-subtle ocr-tb-empty-msg">
+            Save template first
+          </p>
         </div>
 
         <!-- Dry-run Impact Simulator panel -->
