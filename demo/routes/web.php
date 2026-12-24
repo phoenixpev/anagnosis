@@ -2,6 +2,8 @@
 
 declare(strict_types=1);
 
+use App\Http\Controllers\DemoBatchController;
+use App\Http\Controllers\DemoPlaygroundController;
 use App\Http\Controllers\DemoRecordsController;
 use App\Http\Controllers\DemoSettingsController;
 use App\Http\Controllers\DemoWorkspaceController;
@@ -15,8 +17,10 @@ Route::get('/importer', [DemoWorkspaceController::class, 'importer'])->name('dem
 Route::get('/records', [DemoWorkspaceController::class, 'records'])->name('demo.records');
 Route::get('/records/{invoice}', [DemoRecordsController::class, 'show'])->whereNumber('invoice')->name('demo.records.show');
 Route::delete('/records/{invoice}', [DemoRecordsController::class, 'destroy'])->whereNumber('invoice')->name('demo.records.destroy');
-Route::get('/batch', [DemoWorkspaceController::class, 'batch'])->name('demo.batch');
-Route::get('/playground', [DemoWorkspaceController::class, 'playground'])->name('demo.playground');
+Route::get('/batch', [DemoBatchController::class, 'index'])->name('demo.batch');
+Route::post('/demo/batches/seed-sample', [DemoBatchController::class, 'seedSample'])->name('demo.batches.seed-sample');
+Route::get('/playground', [DemoPlaygroundController::class, 'index'])->name('demo.playground');
+Route::post('/demo/playground/debug-match', [DemoPlaygroundController::class, 'debugMatch'])->name('demo.playground.debug-match');
 Route::get('/audit-logs', [DemoWorkspaceController::class, 'auditLogs'])->name('demo.audit-logs');
 
 Route::get('/demo/samples/{sample}', [DemoWorkspaceController::class, 'sample'])->name('demo.samples.show');
