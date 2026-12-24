@@ -23,7 +23,7 @@ use Phoenixpev\Anagnosis\Enums\ExtractionStatus;
  * @property array<string, mixed>|null $mapped_payload
  * @property array<string, mixed>|null $validation_errors
  * @property array<string, mixed>|null $soft_warnings
- * @property array<string, mixed>|null $reviewer_notes
+ * @property list<array<string, mixed>>|null $reviewer_notes
  * @property int|string|null $locked_by_user_id
  * @property CarbonImmutable|null $locked_at
  * @property int $version_lock
