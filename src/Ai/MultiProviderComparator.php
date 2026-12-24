@@ -6,7 +6,6 @@ namespace Phoenixpev\Anagnosis\Ai;
 
 use Illuminate\Contracts\Auth\Authenticatable;
 use Illuminate\Contracts\Cache\Repository as CacheRepository;
-use Illuminate\Contracts\Config\Repository as ConfigRepository;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Facade;
@@ -428,40 +427,38 @@ final class MultiProviderComparator
         $app = Facade::getFacadeApplication();
         $configKey = "ocr.ai.providers.{$providerKey}";
         $configRepo = null;
-        $originalConfig = null;
+        $originalConfig = [];
 
         if ($app !== null && $app->bound('config')) {
             $candidate = $app->make('config');
-            if ($candidate instanceof ConfigRepository) {
-                $rawConfig = $candidate->get($configKey);
-                if (is_array($rawConfig)) {
-                    $driver = is_string($rawConfig['driver'] ?? null) && $rawConfig['driver'] !== ''
-                        ? $rawConfig['driver']
-                        : $providerKey;
+            $rawConfig = $candidate->get($configKey);
+            if (is_array($rawConfig)) {
+                $driver = is_string($rawConfig['driver'] ?? null) && $rawConfig['driver'] !== ''
+                    ? $rawConfig['driver']
+                    : $providerKey;
 
-                    if (in_array($driver, self::HTTP_TIMEOUT_DRIVERS, true)) {
-                        $configRepo = $candidate;
-                        $originalConfig = $rawConfig;
-                        $compareTimeout = min(
-                            self::MAX_COMPARE_TIMEOUT_SECONDS,
-                            max(1, $this->configInt('ocr.ai.compare_timeout_seconds', self::MAX_COMPARE_TIMEOUT_SECONDS)),
-                        );
-                        $existingTimeout = $rawConfig['timeout_seconds'] ?? 60;
-                        $timeoutInt = is_int($existingTimeout)
-                            ? $existingTimeout
-                            : (is_string($existingTimeout) && is_numeric($existingTimeout) ? (int) $existingTimeout : 60);
-                        $existingConnect = $rawConfig['connect_timeout_seconds'] ?? 10;
-                        $connectInt = is_int($existingConnect)
-                            ? $existingConnect
-                            : (is_string($existingConnect) && is_numeric($existingConnect) ? (int) $existingConnect : 10);
+                if (in_array($driver, self::HTTP_TIMEOUT_DRIVERS, true)) {
+                    $configRepo = $candidate;
+                    $originalConfig = $rawConfig;
+                    $compareTimeout = min(
+                        self::MAX_COMPARE_TIMEOUT_SECONDS,
+                        max(1, $this->configInt('ocr.ai.compare_timeout_seconds', self::MAX_COMPARE_TIMEOUT_SECONDS)),
+                    );
+                    $existingTimeout = $rawConfig['timeout_seconds'] ?? 60;
+                    $timeoutInt = is_int($existingTimeout)
+                        ? $existingTimeout
+                        : (is_string($existingTimeout) && is_numeric($existingTimeout) ? (int) $existingTimeout : 60);
+                    $existingConnect = $rawConfig['connect_timeout_seconds'] ?? 10;
+                    $connectInt = is_int($existingConnect)
+                        ? $existingConnect
+                        : (is_string($existingConnect) && is_numeric($existingConnect) ? (int) $existingConnect : 10);
 
-                        $patched = $rawConfig;
-                        $patched['timeout_seconds'] = min($compareTimeout, max(1, $timeoutInt));
-                        $patched['connect_timeout_seconds'] = min(10, $compareTimeout, max(1, $connectInt));
-                        $patched['retry_times'] = 0;
+                    $patched = $rawConfig;
+                    $patched['timeout_seconds'] = min($compareTimeout, max(1, $timeoutInt));
+                    $patched['connect_timeout_seconds'] = min(10, $compareTimeout, max(1, $connectInt));
+                    $patched['retry_times'] = 0;
 
-                        $configRepo->set($configKey, $patched);
-                    }
+                    $configRepo->set($configKey, $patched);
                 }
             }
         }
@@ -469,7 +466,7 @@ final class MultiProviderComparator
         try {
             return $this->aiManager->provider($providerKey);
         } finally {
-            if ($configRepo !== null && $originalConfig !== null) {
+            if ($configRepo !== null) {
                 $configRepo->set($configKey, $originalConfig);
             }
         }

@@ -192,7 +192,7 @@ final class CompareAiProvidersAction
             }
         }
 
-        if ($completedCalls > 0 || $totalTokens > 0) {
+        if ($completedCalls > 0) {
             $quotaGuard->recordUsage($user, $totalTokens, $completedCalls);
         }
 
