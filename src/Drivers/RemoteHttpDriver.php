@@ -396,6 +396,7 @@ final class RemoteHttpDriver implements OcrDriver
     private function buildClient(): PendingRequest
     {
         $client = Http::acceptJson()
+            ->withoutRedirecting()
             ->connectTimeout($this->connectTimeoutSeconds)
             ->timeout($this->timeoutSeconds);
 
@@ -712,6 +713,16 @@ final class RemoteHttpDriver implements OcrDriver
 
     private function hasSameOrigin(string $baseUrl, string $candidateUrl): bool
     {
+        if (
+            str_contains($baseUrl, '\\')
+            || str_contains($candidateUrl, '\\')
+            || preg_match('/[\x00-\x1f\x7f]/', $baseUrl) === 1
+            || preg_match('/[\x00-\x1f\x7f]/', $candidateUrl) === 1
+            || filter_var($candidateUrl, FILTER_VALIDATE_URL) === false
+        ) {
+            return false;
+        }
+
         if (! $this->hasValidHttpScheme($baseUrl) || ! $this->hasValidHttpScheme($candidateUrl)) {
             return false;
         }
@@ -719,6 +730,15 @@ final class RemoteHttpDriver implements OcrDriver
         $baseParts = parse_url($baseUrl);
         $candParts = parse_url($candidateUrl);
         if (! is_array($baseParts) || ! is_array($candParts)) {
+            return false;
+        }
+
+        if (
+            array_key_exists('user', $baseParts)
+            || array_key_exists('pass', $baseParts)
+            || array_key_exists('user', $candParts)
+            || array_key_exists('pass', $candParts)
+        ) {
             return false;
         }
 

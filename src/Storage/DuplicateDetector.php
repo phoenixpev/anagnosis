@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Phoenixpev\Anagnosis\Storage;
 
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\Schema;
 use Phoenixpev\Anagnosis\Data\DuplicateMatch;
 use Phoenixpev\Anagnosis\Models\OcrDocument;
@@ -210,6 +212,7 @@ final class DuplicateDetector
         float $similarityThreshold = 0.85,
         ?string $excludeDocumentId = null,
         int $maxCandidates = 1000,
+        ?Model $owner = null,
     ): ?DuplicateMatch {
         if (! Schema::connection(OcrSchema::connection())->hasTable('ocr_documents')) {
             return null;
@@ -217,9 +220,12 @@ final class DuplicateDetector
 
         $normalizedHash = strtolower(trim($fileHash));
         if ($normalizedHash !== '') {
-            $exactQuery = OcrDocument::query()
-                ->select(['id', 'file_hash'])
-                ->where('file_hash', $normalizedHash);
+            $exactQuery = $this->scopeByOwner(
+                OcrDocument::query()
+                    ->select(['id', 'file_hash'])
+                    ->where('file_hash', $normalizedHash),
+                $owner,
+            );
 
             if ($excludeDocumentId !== null && $excludeDocumentId !== '') {
                 $exactQuery->where('id', '!=', $excludeDocumentId);
@@ -246,12 +252,15 @@ final class DuplicateDetector
             return null;
         }
 
-        $query = OcrDocument::query()
-            ->select(['id', 'file_hash', 'text_fingerprint'])
-            ->whereNotNull('text_fingerprint')
-            ->where('text_fingerprint', '!=', '')
-            ->latest('created_at')
-            ->limit(max(1, min(5000, $maxCandidates)));
+        $query = $this->scopeByOwner(
+            OcrDocument::query()
+                ->select(['id', 'file_hash', 'text_fingerprint'])
+                ->whereNotNull('text_fingerprint')
+                ->where('text_fingerprint', '!=', '')
+                ->latest('created_at')
+                ->limit(max(1, min(5000, $maxCandidates))),
+            $owner,
+        );
 
         if ($excludeDocumentId !== null && $excludeDocumentId !== '') {
             $query->where('id', '!=', $excludeDocumentId);
@@ -279,5 +288,44 @@ final class DuplicateDetector
         }
 
         return $bestMatch;
+    }
+
+    /**
+     * @param  Builder<OcrDocument>  $query
+     * @return Builder<OcrDocument>
+     */
+    private function scopeByOwner(Builder $query, ?Model $owner): Builder
+    {
+        if ($owner !== null) {
+            $ownerKey = $owner->getKey();
+            if (! is_string($ownerKey) && ! is_int($ownerKey)) {
+                return $query->whereRaw('1 = 0');
+            }
+
+            return $query
+                ->where('owner_type', $owner->getMorphClass())
+                ->where('owner_id', $ownerKey);
+        }
+
+        if ($this->isMultiTenantMode()) {
+            return $query
+                ->whereNull('owner_type')
+                ->whereNull('owner_id');
+        }
+
+        return $query;
+    }
+
+    private function isMultiTenantMode(): bool
+    {
+        if (! function_exists('config')) {
+            return false;
+        }
+
+        try {
+            return (bool) config('ocr.templates.multi_tenant', false);
+        } catch (\Throwable) {
+            return false;
+        }
     }
 }

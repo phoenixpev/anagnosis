@@ -150,6 +150,14 @@ final class PdfRedactor
                 continue;
             }
 
+            $rotate = $this->resolvePageRotate($objects[$pageObjId]['dictionary'], $objects);
+            if ($rotate !== 0) {
+                throw new RedactionVerificationFailedException(
+                    remainingGlyphCount: 0,
+                    message: "Page {$pageNumber} has non-zero /Rotate ({$rotate}) and cannot be safely redacted.",
+                );
+            }
+
             $userRects = [];
             foreach ($pageRedactions as $entry) {
                 $userRect = $this->normalizedToUserRect($entry['bbox'], $pageBoxes[$pageNumber]);
@@ -218,9 +226,14 @@ final class PdfRedactor
                     continue;
                 }
 
+                $this->assertSafeFormXObjectMatrix($objects[$formId]['dictionary'], $pageNumber, $formId);
+
                 $decodedForm = $this->decodeStream($objects[$formId]);
                 if ($decodedForm === null) {
-                    continue;
+                    throw new RedactionVerificationFailedException(
+                        remainingGlyphCount: 0,
+                        message: "Unable to decode Form XObject stream {$formId} on page {$pageNumber} for safe redaction.",
+                    );
                 }
 
                 $rewrittenForm = $this->stripOverlappingTextFromStream(
@@ -348,10 +361,15 @@ final class PdfRedactor
                 if (! isset($objects[$formId])) {
                     continue;
                 }
+                $this->assertSafeFormXObjectMatrix($objects[$formId]['dictionary'], $pageNumber, $formId);
                 $decodedForm = $this->decodeStream($objects[$formId]);
-                if ($decodedForm !== null) {
-                    $remaining += $this->countOverlappingGlyphsInStream($decodedForm, $rects);
+                if ($decodedForm === null) {
+                    throw new RedactionVerificationFailedException(
+                        remainingGlyphCount: 1,
+                        message: "Unable to decode Form XObject stream {$formId} on page {$pageNumber} during redaction verification.",
+                    );
                 }
+                $remaining += $this->countOverlappingGlyphsInStream($decodedForm, $rects);
             }
 
             // Confirm no intersecting annotations remain.
@@ -430,34 +448,67 @@ final class PdfRedactor
 
         try {
             $process->mustRun();
-        } catch (ProcessTimedOutException|ProcessFailedException) {
-            // Fail closed only when pdftotext cannot run? No — PurePhpPdfInspector + geometric verifier already ran.
-            return 0;
+        } catch (ProcessTimedOutException|ProcessFailedException $e) {
+            throw new RedactionVerificationFailedException(
+                remainingGlyphCount: 1,
+                message: "External pdftotext verification failed on page {$pageNumber}.",
+                previous: $e,
+            );
         }
 
         $xml = $process->getOutput();
-        if (trim($xml) === '' || preg_match('/<!(?:DOCTYPE|ENTITY)\b/i', $xml) === 1) {
-            return 0;
+        if (trim($xml) === '') {
+            throw new RedactionVerificationFailedException(
+                remainingGlyphCount: 1,
+                message: "External pdftotext verification returned empty output on page {$pageNumber}.",
+            );
+        }
+
+        if (preg_match('/<!ENTITY\b/i', $xml) === 1 || preg_match('/<!DOCTYPE\b[^>]*\[/i', $xml) === 1) {
+            throw new RedactionVerificationFailedException(
+                remainingGlyphCount: 1,
+                message: "External pdftotext verification returned disallowed XML DTD/ENTITY syntax on page {$pageNumber}.",
+            );
+        }
+
+        $sanitizedXml = preg_replace(
+            '/^(<\?xml\b[^?]*\?>\s*)?<!DOCTYPE\s+html\s+PUBLIC\s+"-\/\/W3C\/\/DTD\s+XHTML\s+1\.0\s+Transitional\/\/EN"\s+"http:\/\/www\.w3\.org\/TR\/xhtml1\/DTD\/xhtml1-transitional\.dtd">\s*/i',
+            '$1',
+            ltrim($xml),
+            1,
+        );
+
+        if (! is_string($sanitizedXml) || preg_match('/<!(?:DOCTYPE|ENTITY)\b/i', $sanitizedXml) === 1) {
+            throw new RedactionVerificationFailedException(
+                remainingGlyphCount: 1,
+                message: "External pdftotext verification returned an unexpected XML DOCTYPE declaration on page {$pageNumber}.",
+            );
         }
 
         $doc = new \DOMDocument;
         $prev = libxml_use_internal_errors(true);
         try {
-            $loaded = $doc->loadXML($xml, LIBXML_NONET | LIBXML_NOERROR | LIBXML_NOWARNING);
+            $loaded = $doc->loadXML($sanitizedXml, LIBXML_NONET | LIBXML_NOERROR | LIBXML_NOWARNING);
         } finally {
             libxml_clear_errors();
             libxml_use_internal_errors($prev);
         }
 
         if (! $loaded) {
-            return 0;
+            throw new RedactionVerificationFailedException(
+                remainingGlyphCount: 1,
+                message: "External pdftotext verification returned invalid XML on page {$pageNumber}.",
+            );
         }
 
         $xpath = new \DOMXPath($doc);
         $xpath->registerNamespace('x', 'http://www.w3.org/1999/xhtml');
         $words = $xpath->query('//x:word | //word');
         if ($words === false) {
-            return 0;
+            throw new RedactionVerificationFailedException(
+                remainingGlyphCount: 1,
+                message: "External pdftotext verification XPath query failed on page {$pageNumber}.",
+            );
         }
 
         $ury = $pageBox[3];
@@ -1137,12 +1188,26 @@ final class PdfRedactor
      */
     private function stripOverlappingAnnotations(string $pageDict, array &$objects, array $rects, int &$removedCount): string
     {
-        if (preg_match('/\/Annots\s*\[([^\]]*)\]/s', $pageDict, $match) !== 1) {
+        $annotsObjId = null;
+        $annotsBody = null;
+
+        if (preg_match('/\/Annots\s+(\d+)\s+\d+\s+R(?![A-Za-z0-9])/', $pageDict, $indirectMatch) === 1) {
+            $annotsObjId = (int) $indirectMatch[1];
+            if (! isset($objects[$annotsObjId]) || preg_match('/\[([^\]]*)\]/s', $objects[$annotsObjId]['dictionary'], $arrMatch) !== 1) {
+                throw new RedactionVerificationFailedException(
+                    remainingGlyphCount: 0,
+                    message: "Unable to resolve indirect /Annots object {$annotsObjId} for safe redaction.",
+                );
+            }
+            $annotsBody = $arrMatch[1];
+        } elseif (preg_match('/\/Annots\s*\[([^\]]*)\]/s', $pageDict, $match) === 1) {
+            $annotsBody = $match[1];
+        } else {
             return $pageDict;
         }
 
         $keptRefs = [];
-        if (preg_match_all('/(\d+)\s+(\d+)\s+R/', $match[1], $refs) > 0) {
+        if (preg_match_all('/(\d+)\s+(\d+)\s+R/', $annotsBody, $refs) > 0) {
             foreach ($refs[1] as $idx => $idStr) {
                 $annotId = (int) $idStr;
                 $gen = $refs[2][$idx];
@@ -1174,6 +1239,18 @@ final class PdfRedactor
             }
         }
 
+        if ($annotsObjId !== null) {
+            if ($keptRefs === []) {
+                $objects[$annotsObjId]['dictionary'] = '[]';
+
+                return (string) preg_replace('/\/Annots\s+\d+\s+\d+\s+R(?![A-Za-z0-9])/', '', $pageDict);
+            }
+
+            $objects[$annotsObjId]['dictionary'] = '['.implode(' ', $keptRefs).']';
+
+            return $pageDict;
+        }
+
         if ($keptRefs === []) {
             return (string) preg_replace('/\/Annots\s*\[[^\]]*\]/s', '', $pageDict);
         }
@@ -1187,12 +1264,25 @@ final class PdfRedactor
      */
     private function countOverlappingAnnotations(string $pageDict, array $objects, array $rects): int
     {
-        if (preg_match('/\/Annots\s*\[([^\]]*)\]/s', $pageDict, $match) !== 1) {
+        $annotsBody = null;
+
+        if (preg_match('/\/Annots\s+(\d+)\s+\d+\s+R(?![A-Za-z0-9])/', $pageDict, $indirectMatch) === 1) {
+            $annotsObjId = (int) $indirectMatch[1];
+            if (! isset($objects[$annotsObjId]) || preg_match('/\[([^\]]*)\]/s', $objects[$annotsObjId]['dictionary'], $arrMatch) !== 1) {
+                throw new RedactionVerificationFailedException(
+                    remainingGlyphCount: 1,
+                    message: "Unable to resolve indirect /Annots object {$annotsObjId} during redaction verification.",
+                );
+            }
+            $annotsBody = $arrMatch[1];
+        } elseif (preg_match('/\/Annots\s*\[([^\]]*)\]/s', $pageDict, $match) === 1) {
+            $annotsBody = $match[1];
+        } else {
             return 0;
         }
 
         $count = 0;
-        if (preg_match_all('/(\d+)\s+\d+\s+R/', $match[1], $refs) > 0) {
+        if (preg_match_all('/(\d+)\s+\d+\s+R/', $annotsBody, $refs) > 0) {
             foreach ($refs[1] as $idStr) {
                 $annotId = (int) $idStr;
                 if (! isset($objects[$annotId])) {
@@ -1713,6 +1803,89 @@ final class PdfRedactor
         }
 
         return $ids;
+    }
+
+    /**
+     * @param  array<int, array{dictionary: string, stream: ?string}>  $objects
+     */
+    private function resolvePageRotate(string $pageDict, array $objects): int
+    {
+        $currentDict = $pageDict;
+        $visited = [];
+
+        for ($depth = 0; $depth < 32; $depth++) {
+            if (preg_match('/\/Rotate\s+(\d+)\s+\d+\s+R(?![A-Za-z0-9])/', $currentDict, $rm) === 1) {
+                $rotObjId = (int) $rm[1];
+                if (isset($objects[$rotObjId]) && preg_match('/^\s*(-?\d+)\s*$/', $objects[$rotObjId]['dictionary'], $val) === 1) {
+                    return (((int) $val[1] % 360) + 360) % 360;
+                }
+
+                throw new RedactionVerificationFailedException(
+                    remainingGlyphCount: 0,
+                    message: 'Unable to resolve indirect page /Rotate entry for safe redaction.',
+                );
+            }
+
+            if (preg_match('/\/Rotate\s+(-?\d+)(?![A-Za-z0-9.])/', $currentDict, $m) === 1) {
+                return (((int) $m[1] % 360) + 360) % 360;
+            }
+
+            if (preg_match('/\/Rotate\b/', $currentDict) === 1) {
+                throw new RedactionVerificationFailedException(
+                    remainingGlyphCount: 0,
+                    message: 'Unsupported page /Rotate entry cannot be safely redacted.',
+                );
+            }
+
+            if (preg_match('/\/Parent\s+(\d+)\s+\d+\s+R/', $currentDict, $pm) !== 1) {
+                break;
+            }
+
+            $parentId = (int) $pm[1];
+            if (isset($visited[$parentId]) || ! isset($objects[$parentId])) {
+                break;
+            }
+            $visited[$parentId] = true;
+            $currentDict = $objects[$parentId]['dictionary'];
+        }
+
+        return 0;
+    }
+
+    private function assertSafeFormXObjectMatrix(string $formDict, int $pageNumber, int $formId): void
+    {
+        if (preg_match('/\/Matrix\b/', $formDict) !== 1) {
+            return;
+        }
+
+        $pattern = '/\/Matrix\s*\[\s*(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s*\]/';
+        if (preg_match($pattern, $formDict, $m) !== 1) {
+            throw new RedactionVerificationFailedException(
+                remainingGlyphCount: 0,
+                message: "Form XObject {$formId} on page {$pageNumber} has an unparseable /Matrix entry and cannot be safely redacted.",
+            );
+        }
+
+        $a = (float) $m[1];
+        $b = (float) $m[2];
+        $c = (float) $m[3];
+        $d = (float) $m[4];
+        $e = (float) $m[5];
+        $f = (float) $m[6];
+
+        if (
+            abs($a - 1.0) > 1e-6
+            || abs($b) > 1e-6
+            || abs($c) > 1e-6
+            || abs($d - 1.0) > 1e-6
+            || abs($e) > 1e-6
+            || abs($f) > 1e-6
+        ) {
+            throw new RedactionVerificationFailedException(
+                remainingGlyphCount: 0,
+                message: "Form XObject {$formId} on page {$pageNumber} uses a transformed /Matrix and cannot be safely redacted.",
+            );
+        }
     }
 
     /**

@@ -100,54 +100,66 @@ final class ChunkedUploadManager
         }
 
         $dir = $this->resolveUploadDirectory($uploadId);
-        $meta = $this->readMeta($dir);
-        $this->assertOwner($meta, $ownerId);
+        $shouldCleanup = false;
 
-        $chunksDir = $dir.DIRECTORY_SEPARATOR.'parts';
-        if (! is_dir($chunksDir)) {
-            throw new SecurityViolationException('Upload chunk workspace is missing.', 'chunk_dir_unavailable');
+        try {
+            return $this->withUploadLock($dir, function () use ($dir, $uploadId, $chunkIndex, $chunkBytes, $ownerId, &$shouldCleanup): array {
+                $meta = $this->readMeta($dir);
+                $this->assertOwner($meta, $ownerId);
+                $this->assertNotExpired($meta);
+
+                $chunksDir = $dir.DIRECTORY_SEPARATOR.'parts';
+                if (! is_dir($chunksDir)) {
+                    throw new SecurityViolationException('Upload chunk workspace is missing.', 'chunk_dir_unavailable');
+                }
+
+                $partPath = $chunksDir.DIRECTORY_SEPARATOR.sprintf('%06d.part', $chunkIndex);
+                $existingPartSize = is_file($partPath) ? (int) (@filesize($partPath) ?: 0) : 0;
+                $currentTotal = $this->sumPartsBytes($chunksDir);
+                $projectedTotal = $currentTotal - $existingPartSize + strlen($chunkBytes);
+                $maxBytes = $this->maxTotalBytes();
+
+                if ($projectedTotal > $maxBytes) {
+                    $shouldCleanup = true;
+                    @unlink($dir.DIRECTORY_SEPARATOR.'meta.json');
+
+                    throw new SecurityViolationException(
+                        'Chunked upload exceeded max_chunk_total_kb limit and was aborted.',
+                        'chunk_total_size_exceeded',
+                        ['max_chunk_total_kb' => intdiv($maxBytes, 1024)],
+                    );
+                }
+
+                if (@file_put_contents($partPath, $chunkBytes, LOCK_EX) === false) {
+                    throw new OcrException('Failed to persist uploaded chunk.', 'chunk_write_failed', 500);
+                }
+
+                if (PHP_OS_FAMILY !== 'Windows') {
+                    @chmod($partPath, 0600);
+                }
+
+                $parts = $this->listPartFiles($chunksDir);
+
+                return [
+                    'upload_id' => $uploadId,
+                    'chunk_index' => $chunkIndex,
+                    'received_bytes' => $projectedTotal,
+                    'total_chunks' => count($parts),
+                ];
+            });
+        } finally {
+            if ($shouldCleanup) {
+                $this->deleteDirectory($dir);
+            }
         }
-
-        $partPath = $chunksDir.DIRECTORY_SEPARATOR.sprintf('%06d.part', $chunkIndex);
-        $existingPartSize = is_file($partPath) ? (int) (@filesize($partPath) ?: 0) : 0;
-        $currentTotal = $this->sumPartsBytes($chunksDir);
-        $projectedTotal = $currentTotal - $existingPartSize + strlen($chunkBytes);
-        $maxBytes = $this->maxTotalBytes();
-
-        if ($projectedTotal > $maxBytes) {
-            $this->deleteDirectory($dir);
-
-            throw new SecurityViolationException(
-                'Chunked upload exceeded max_chunk_total_kb limit and was aborted.',
-                'chunk_total_size_exceeded',
-                ['max_chunk_total_kb' => intdiv($maxBytes, 1024)],
-            );
-        }
-
-        if (@file_put_contents($partPath, $chunkBytes, LOCK_EX) === false) {
-            throw new OcrException('Failed to persist uploaded chunk.', 'chunk_write_failed', 500);
-        }
-
-        if (PHP_OS_FAMILY !== 'Windows') {
-            @chmod($partPath, 0600);
-        }
-
-        $parts = $this->listPartFiles($chunksDir);
-
-        return [
-            'upload_id' => $uploadId,
-            'chunk_index' => $chunkIndex,
-            'received_bytes' => $projectedTotal,
-            'total_chunks' => count($parts),
-        ];
     }
 
     /**
      * Assemble chunks in order, validate magic-byte MIME type, move to destination,
-     * and always remove the temporary UUID upload directory in finally.
+     * and always remove the temporary UUID upload directory in finally once assembly starts.
      *
      * @param  list<string>|null  $allowedMimeTypes
-     * @return array{path: string, mime_type: string, size_bytes: int, file_hash: string}
+     * @return array{path: string, mime_type: string, size_bytes: int, file_hash: string, original_filename: ?string}
      */
     public function assemble(
         string $uploadId,
@@ -160,102 +172,168 @@ final class ChunkedUploadManager
         }
 
         $dir = $this->resolveUploadDirectory($uploadId);
+        $shouldCleanup = false;
 
         try {
-            $meta = $this->readMeta($dir);
-            $this->assertOwner($meta, $ownerId);
+            return $this->withUploadLock($dir, function () use ($dir, $destinationPath, $ownerId, $allowedMimeTypes, &$shouldCleanup): array {
+                // Pre-checks run BEFORE enabling destructive directory cleanup so unauthorized,
+                // expired, empty, or incomplete calls cannot destroy a legitimate owner's upload.
+                $meta = $this->readMeta($dir);
+                $this->assertOwner($meta, $ownerId);
+                $this->assertNotExpired($meta);
 
-            $chunksDir = $dir.DIRECTORY_SEPARATOR.'parts';
-            $parts = $this->listPartFiles($chunksDir);
-            if ($parts === []) {
-                throw new SecurityViolationException('No chunks found to assemble.', 'chunk_assembly_empty');
-            }
+                $chunksDir = $dir.DIRECTORY_SEPARATOR.'parts';
+                $parts = $this->listPartFiles($chunksDir);
+                if ($parts === []) {
+                    throw new SecurityViolationException('No chunks found to assemble.', 'chunk_assembly_empty');
+                }
 
-            $assembledTemp = $dir.DIRECTORY_SEPARATOR.'assembled.bin';
-            $maxBytes = $this->maxTotalBytes();
-            $totalBytes = 0;
+                foreach ($parts as $expectedIndex => $partPath) {
+                    $expectedName = sprintf('%06d.part', $expectedIndex);
+                    if (basename($partPath) !== $expectedName) {
+                        throw new SecurityViolationException(
+                            'Uploaded chunks are not contiguous starting at index 0.',
+                            'chunk_sequence_incomplete',
+                        );
+                    }
+                }
 
-            $out = @fopen($assembledTemp, 'wb');
-            if ($out === false) {
-                throw new OcrException('Failed to open temporary file for chunk assembly.', 'chunk_assembly_failed', 500);
-            }
+                $expectedTotalRaw = $meta['expected_total_bytes'] ?? null;
+                if ($expectedTotalRaw !== null) {
+                    if (! is_int($expectedTotalRaw) || $expectedTotalRaw < 0) {
+                        throw new SecurityViolationException(
+                            'Upload session size metadata is invalid.',
+                            'chunk_meta_invalid',
+                        );
+                    }
 
-            try {
-                foreach ($parts as $partPath) {
-                    $in = @fopen($partPath, 'rb');
-                    if ($in === false) {
-                        throw new OcrException('Failed to read uploaded chunk during assembly.', 'chunk_assembly_failed', 500);
+                    $receivedBytes = $this->sumPartsBytes($chunksDir);
+                    if ($receivedBytes !== $expectedTotalRaw) {
+                        throw new SecurityViolationException(
+                            'Uploaded chunk total size does not match expected_total_bytes.',
+                            'chunk_size_mismatch',
+                            [
+                                'expected_total_bytes' => $expectedTotalRaw,
+                                'received_bytes' => $receivedBytes,
+                            ],
+                        );
+                    }
+                }
+
+                $originalFilename = is_string($meta['original_filename'] ?? null) && $meta['original_filename'] !== ''
+                    ? $meta['original_filename']
+                    : null;
+
+                $shouldCleanup = true;
+
+                try {
+                    $assembledTemp = $dir.DIRECTORY_SEPARATOR.'assembled.bin';
+                    $maxBytes = $this->maxTotalBytes();
+                    $totalBytes = 0;
+
+                    $out = @fopen($assembledTemp, 'wb');
+                    if ($out === false) {
+                        throw new OcrException('Failed to open temporary file for chunk assembly.', 'chunk_assembly_failed', 500);
                     }
 
                     try {
-                        while (! feof($in)) {
-                            $buf = fread($in, 65_536);
-                            if ($buf === false) {
-                                break;
+                        foreach ($parts as $partPath) {
+                            $in = @fopen($partPath, 'rb');
+                            if ($in === false) {
+                                throw new OcrException('Failed to read uploaded chunk during assembly.', 'chunk_assembly_failed', 500);
                             }
-                            $totalBytes += strlen($buf);
-                            if ($totalBytes > $maxBytes) {
-                                throw new SecurityViolationException(
-                                    'Assembled upload exceeds max_chunk_total_kb limit.',
-                                    'chunk_total_size_exceeded',
-                                    ['max_chunk_total_kb' => intdiv($maxBytes, 1024)],
-                                );
+
+                            try {
+                                while (! feof($in)) {
+                                    $buf = fread($in, 65_536);
+                                    if ($buf === false) {
+                                        break;
+                                    }
+                                    $totalBytes += strlen($buf);
+                                    if ($totalBytes > $maxBytes) {
+                                        throw new SecurityViolationException(
+                                            'Assembled upload exceeds max_chunk_total_kb limit.',
+                                            'chunk_total_size_exceeded',
+                                            ['max_chunk_total_kb' => intdiv($maxBytes, 1024)],
+                                        );
+                                    }
+                                    fwrite($out, $buf);
+                                }
+                            } finally {
+                                fclose($in);
                             }
-                            fwrite($out, $buf);
                         }
                     } finally {
-                        fclose($in);
+                        fclose($out);
                     }
+
+                    if ($totalBytes <= 0) {
+                        throw new SecurityViolationException('Assembled upload is empty.', 'file_empty');
+                    }
+
+                    if (is_int($expectedTotalRaw) && $totalBytes !== $expectedTotalRaw) {
+                        throw new SecurityViolationException(
+                            'Assembled upload size does not match expected_total_bytes.',
+                            'chunk_size_mismatch',
+                            [
+                                'expected_total_bytes' => $expectedTotalRaw,
+                                'received_bytes' => $totalBytes,
+                            ],
+                        );
+                    }
+
+                    $mime = $this->securityValidator->detectMagicMimeType($assembledTemp);
+                    $allowed = $allowedMimeTypes ?? $this->configuredAllowedMimeTypes();
+                    if (! in_array($mime, $allowed, true)) {
+                        throw new UnsupportedFormatException(
+                            "Detected MIME type '{$mime}' is not allowed for chunked uploads.",
+                            $mime,
+                        );
+                    }
+
+                    $hash = hash_file('sha256', $assembledTemp);
+                    $destDir = dirname($destinationPath);
+                    if (! is_dir($destDir) && ! @mkdir($destDir, 0700, true) && ! is_dir($destDir)) {
+                        throw new SecurityViolationException('Unable to create destination directory for assembled upload.', 'output_dir_unavailable');
+                    }
+
+                    if (! @rename($assembledTemp, $destinationPath)) {
+                        if (! @copy($assembledTemp, $destinationPath)) {
+                            throw new OcrException('Failed to move assembled upload to destination.', 'chunk_assembly_failed', 500);
+                        }
+                    }
+
+                    if (PHP_OS_FAMILY !== 'Windows') {
+                        @chmod($destinationPath, 0600);
+                    }
+
+                    return [
+                        'path' => $destinationPath,
+                        'mime_type' => $mime,
+                        'size_bytes' => $totalBytes,
+                        'file_hash' => is_string($hash) ? $hash : '',
+                        'original_filename' => $originalFilename,
+                    ];
+                } finally {
+                    @unlink($dir.DIRECTORY_SEPARATOR.'meta.json');
                 }
-            } finally {
-                fclose($out);
-            }
-
-            if ($totalBytes <= 0) {
-                throw new SecurityViolationException('Assembled upload is empty.', 'file_empty');
-            }
-
-            $mime = $this->securityValidator->detectMagicMimeType($assembledTemp);
-            $allowed = $allowedMimeTypes ?? $this->configuredAllowedMimeTypes();
-            if (! in_array($mime, $allowed, true)) {
-                throw new UnsupportedFormatException(
-                    "Detected MIME type '{$mime}' is not allowed for chunked uploads.",
-                    $mime,
-                );
-            }
-
-            $hash = hash_file('sha256', $assembledTemp);
-            $destDir = dirname($destinationPath);
-            if (! is_dir($destDir) && ! @mkdir($destDir, 0700, true) && ! is_dir($destDir)) {
-                throw new SecurityViolationException('Unable to create destination directory for assembled upload.', 'output_dir_unavailable');
-            }
-
-            if (! @rename($assembledTemp, $destinationPath)) {
-                if (! @copy($assembledTemp, $destinationPath)) {
-                    throw new OcrException('Failed to move assembled upload to destination.', 'chunk_assembly_failed', 500);
-                }
-            }
-
-            if (PHP_OS_FAMILY !== 'Windows') {
-                @chmod($destinationPath, 0600);
-            }
-
-            return [
-                'path' => $destinationPath,
-                'mime_type' => $mime,
-                'size_bytes' => $totalBytes,
-                'file_hash' => is_string($hash) ? $hash : '',
-            ];
+            });
         } finally {
-            $this->deleteDirectory($dir);
+            if ($shouldCleanup) {
+                $this->deleteDirectory($dir);
+            }
         }
     }
 
     public function abort(string $uploadId, ?string $ownerId = null): bool
     {
         $dir = $this->resolveUploadDirectory($uploadId);
-        $meta = $this->readMeta($dir);
-        $this->assertOwner($meta, $ownerId);
+
+        $this->withUploadLock($dir, function () use ($dir, $ownerId): void {
+            $meta = $this->readMeta($dir);
+            $this->assertOwner($meta, $ownerId);
+            @unlink($dir.DIRECTORY_SEPARATOR.'meta.json');
+        });
 
         return $this->deleteDirectory($dir);
     }
@@ -302,28 +380,61 @@ final class ChunkedUploadManager
     }
 
     /**
+     * @template TReturn
+     *
+     * @param  callable(): TReturn  $callback
+     * @return TReturn
+     */
+    private function withUploadLock(string $dir, callable $callback): mixed
+    {
+        $lockPath = $dir.DIRECTORY_SEPARATOR.'upload.lock';
+        $handle = @fopen($lockPath, 'c+b');
+        if ($handle === false) {
+            throw new OcrException('Unable to acquire upload session lock.', 'chunk_lock_failed', 500);
+        }
+
+        if (PHP_OS_FAMILY !== 'Windows') {
+            @chmod($lockPath, 0600);
+        }
+
+        try {
+            if (! @flock($handle, LOCK_EX)) {
+                throw new OcrException('Unable to lock upload session.', 'chunk_lock_failed', 500);
+            }
+
+            try {
+                return $callback();
+            } finally {
+                @flock($handle, LOCK_UN);
+            }
+        } finally {
+            @fclose($handle);
+        }
+    }
+
+    /**
      * @return array<string, mixed>
      */
     private function readMeta(string $dir): array
     {
         $path = $dir.DIRECTORY_SEPARATOR.'meta.json';
         if (! is_file($path)) {
-            return [];
+            throw new SecurityViolationException('Upload session metadata is missing or corrupted.', 'chunk_meta_invalid');
         }
 
         $raw = @file_get_contents($path);
         if (! is_string($raw) || $raw === '') {
-            return [];
+            throw new SecurityViolationException('Upload session metadata is missing or corrupted.', 'chunk_meta_invalid');
         }
 
         try {
             $decoded = json_decode($raw, true, 16, JSON_THROW_ON_ERROR);
         } catch (\JsonException) {
-            return [];
+            throw new SecurityViolationException('Upload session metadata is missing or corrupted.', 'chunk_meta_invalid');
         }
 
         if (! is_array($decoded)) {
-            return [];
+            throw new SecurityViolationException('Upload session metadata is missing or corrupted.', 'chunk_meta_invalid');
         }
 
         $result = [];
@@ -331,6 +442,10 @@ final class ChunkedUploadManager
             if (is_string($k)) {
                 $result[$k] = $v;
             }
+        }
+
+        if (! is_string($result['upload_id'] ?? null) || ! array_key_exists('owner_id', $result)) {
+            throw new SecurityViolationException('Upload session metadata is missing or corrupted.', 'chunk_meta_invalid');
         }
 
         return $result;
@@ -341,13 +456,47 @@ final class ChunkedUploadManager
      */
     private function assertOwner(array $meta, ?string $ownerId): void
     {
-        $expected = is_string($meta['owner_id'] ?? null) ? $meta['owner_id'] : null;
-        if ($expected === null || $expected === '') {
+        if ($meta === [] || ! array_key_exists('owner_id', $meta)) {
+            throw new SecurityViolationException('Upload session metadata is missing or corrupted.', 'chunk_meta_invalid');
+        }
+
+        $rawExpected = $meta['owner_id'];
+        if ($rawExpected !== null && ! is_string($rawExpected)) {
+            throw new SecurityViolationException('Upload session ownership metadata is invalid.', 'chunk_meta_invalid');
+        }
+
+        $expected = $rawExpected !== null && $rawExpected !== '' ? $rawExpected : null;
+        if ($expected === null) {
+            if ($ownerId !== null && $ownerId !== '') {
+                throw new SecurityViolationException('Caller is not authorized to access this chunked upload session.', 'chunk_owner_mismatch');
+            }
+
             return;
         }
 
-        if ($ownerId === null || ! hash_equals($expected, $ownerId)) {
+        if ($ownerId === null || $ownerId === '' || ! hash_equals($expected, $ownerId)) {
             throw new SecurityViolationException('Caller is not authorized to access this chunked upload session.', 'chunk_owner_mismatch');
+        }
+    }
+
+    /**
+     * @param  array<string, mixed>  $meta
+     */
+    private function assertNotExpired(array $meta): void
+    {
+        $raw = $meta['expires_at'] ?? null;
+        if (! is_string($raw) || trim($raw) === '') {
+            throw new SecurityViolationException('Upload session expiration metadata is missing or invalid.', 'chunk_meta_invalid');
+        }
+
+        try {
+            $expiresAt = new \DateTimeImmutable($raw);
+        } catch (\Throwable) {
+            throw new SecurityViolationException('Upload session expiration metadata is invalid.', 'chunk_meta_invalid');
+        }
+
+        if ($expiresAt <= new \DateTimeImmutable) {
+            throw new SecurityViolationException('Chunked upload session has expired.', 'upload_expired');
         }
     }
 
