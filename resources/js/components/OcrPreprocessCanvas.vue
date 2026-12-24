@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, shallowRef, useId, useTemplateRef, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, shallowRef, useId, useTemplateRef, watch } from 'vue';
 import { useOcrCanvas } from '../composables/useOcrCanvas';
 import { useOcrRedaction } from '../composables/useOcrRedaction';
 import type { ServerRedactionResponse } from '../composables/useOcrRedaction';
@@ -72,10 +72,12 @@ const emit = defineEmits<{
 
 const stageRef = useTemplateRef<HTMLElement>('stageEl');
 const canvasRef = useTemplateRef<HTMLCanvasElement>('canvasEl');
+const redactionAdjustRefs = new Map<string, HTMLButtonElement>();
 
 const profileId = useId();
 const curtainInputId = useId();
 const boxMoveHintId = useId();
+const cornerMoveHintId = useId();
 
 const t = computed(() => resolveTranslations(translations));
 
@@ -541,6 +543,33 @@ function applyRectKeyAdjustment(
   });
 }
 
+function setRedactionAdjustRef(boxId: string, el: unknown): void {
+  if (el instanceof HTMLButtonElement) {
+    redactionAdjustRefs.set(boxId, el);
+  } else {
+    redactionAdjustRefs.delete(boxId);
+  }
+}
+
+function removeRedactionBoxAndRestoreFocus(boxId: string): void {
+  const boxes = pageRedactionBoxes.value;
+  const idx = boxes.findIndex((item) => item.id === boxId);
+  const nextBoxId =
+    idx >= 0 ? (boxes[idx + 1]?.id ?? boxes[idx - 1]?.id ?? null) : null;
+  redaction.removeBox(pageNumber, boxId);
+  statusMessage.value = 'Redaction box removed.';
+  void nextTick(() => {
+    if (nextBoxId !== null) {
+      const nextBtn = redactionAdjustRefs.get(nextBoxId);
+      if (nextBtn !== undefined) {
+        nextBtn.focus();
+        return;
+      }
+    }
+    stageRef.value?.focus();
+  });
+}
+
 function onCropKeydown(event: KeyboardEvent): void {
   if (cropBox.value === null) {
     return;
@@ -548,6 +577,9 @@ function onCropKeydown(event: KeyboardEvent): void {
   if (event.key === 'Delete' || event.key === 'Backspace') {
     event.preventDefault();
     resetCrop();
+    void nextTick(() => {
+      stageRef.value?.focus();
+    });
     return;
   }
   const next = applyRectKeyAdjustment(cropBox.value, event);
@@ -563,8 +595,7 @@ function onRedactionKeydown(
 ): void {
   if (event.key === 'Delete' || event.key === 'Backspace') {
     event.preventDefault();
-    redaction.removeBox(pageNumber, box.id);
-    statusMessage.value = 'Redaction box removed.';
+    removeRedactionBoxAndRestoreFocus(box.id);
     return;
   }
   const next = applyRectKeyAdjustment(box.bbox, event);
@@ -699,6 +730,8 @@ async function handleApplyRedactions(): Promise<void> {
   imageError.value = null;
   statusMessage.value = null;
   const previousPreviewUrl = previewUrl.value;
+  const previousObjectUrl = createdObjectUrl;
+  let nextObjectUrl: string | null = null;
   let flattenedBlob: Blob | null = null;
   let serverResult: ServerRedactionResponse | null = null;
 
@@ -708,9 +741,8 @@ async function handleApplyRedactions(): Promise<void> {
       flattenedBlob = await redaction.flattenCanvasWithoutExif(canvas, boxes, {
         mimeType: 'image/png',
       });
-      revokeCreatedUrl();
-      createdObjectUrl = URL.createObjectURL(flattenedBlob);
-      previewUrl.value = createdObjectUrl;
+      nextObjectUrl = URL.createObjectURL(flattenedBlob);
+      previewUrl.value = nextObjectUrl;
     } catch (cause) {
       imageError.value =
         cause instanceof Error
@@ -725,16 +757,35 @@ async function handleApplyRedactions(): Promise<void> {
   if (scanId !== null && scanId !== '') {
     serverResult = await redaction.commitServerRedaction(scanId);
     if (serverResult === null) {
-      if (createdObjectUrl !== null && previewUrl.value === createdObjectUrl) {
-        revokeCreatedUrl();
-        previewUrl.value = previousPreviewUrl;
+      if (nextObjectUrl !== null) {
+        URL.revokeObjectURL(nextObjectUrl);
+        if (previewUrl.value === nextObjectUrl) {
+          previewUrl.value = previousPreviewUrl;
+        }
       }
       imageError.value = redaction.error.value ?? 'Failed to commit redaction to server.';
       return;
     }
     if (serverResult.redacted_preview_url) {
+      if (nextObjectUrl !== null) {
+        URL.revokeObjectURL(nextObjectUrl);
+        nextObjectUrl = null;
+      }
+      if (previousObjectUrl !== null && createdObjectUrl === previousObjectUrl) {
+        revokeCreatedUrl();
+      }
       previewUrl.value = serverResult.redacted_preview_url;
+    } else if (nextObjectUrl !== null) {
+      if (previousObjectUrl !== null && createdObjectUrl === previousObjectUrl) {
+        revokeCreatedUrl();
+      }
+      createdObjectUrl = nextObjectUrl;
     }
+  } else if (nextObjectUrl !== null) {
+    if (previousObjectUrl !== null && createdObjectUrl === previousObjectUrl) {
+      revokeCreatedUrl();
+    }
+    createdObjectUrl = nextObjectUrl;
   }
 
   statusMessage.value = `Applied ${boxes.length} redaction box${boxes.length === 1 ? '' : 'es'}.`;
@@ -753,6 +804,7 @@ onBeforeUnmount(() => {
   imageLoadToken += 1;
   previewController?.abort();
   previewController = null;
+  redactionAdjustRefs.clear();
   stopWindowPointerTracking();
   revokeCreatedUrl();
 });
@@ -916,12 +968,15 @@ onBeforeUnmount(() => {
     <div v-if="imageError" class="ocr-banner ocr-severity-error ocr-pp-alert" role="alert">
       {{ imageError }}
     </div>
-    <p v-if="statusMessage" class="ocr-sr-only" aria-live="polite">
-      {{ statusMessage }}
+    <p class="ocr-sr-only" aria-live="polite" aria-atomic="true">
+      {{ statusMessage ?? '' }}
     </p>
 
     <p :id="boxMoveHintId" class="ocr-sr-only">
       Use arrow keys to move, Shift plus arrow keys for larger steps, Alt plus arrow keys to resize, or Delete to remove.
+    </p>
+    <p :id="cornerMoveHintId" class="ocr-sr-only">
+      Use arrow keys to move this corner, or Shift plus arrow keys for larger steps.
     </p>
 
     <!-- Canvas stage -->
@@ -933,6 +988,8 @@ onBeforeUnmount(() => {
       <div
         v-show="!isLoadingImage"
         ref="stageEl"
+        role="group"
+        aria-label="Document preview stage. Press R to rotate 90 degrees."
         tabindex="0"
         class="ocr-pp-stage ocr-focus-ring"
         :class="{
@@ -942,7 +999,7 @@ onBeforeUnmount(() => {
         @pointerdown="onStagePointerDown"
       >
         <!-- Original canvas layer -->
-        <canvas ref="canvasEl" class="ocr-pp-canvas" />
+        <canvas ref="canvasEl" role="img" aria-label="Document preview canvas" class="ocr-pp-canvas" />
 
         <!-- After preview clipped by curtain slider -->
         <img
@@ -978,7 +1035,8 @@ onBeforeUnmount(() => {
         <div
           v-if="cropBox"
           tabindex="0"
-          role="region"
+          role="application"
+          aria-roledescription="resizable crop region"
           class="ocr-pp-crop-box ocr-pp-crop-interactive ocr-focus-ring"
           :style="boxStyle(cropBox)"
           :aria-label="`Selected crop region: x ${Math.round(cropBox.x * 100)}%, y ${Math.round(cropBox.y * 100)}%, width ${Math.round(cropBox.w * 100)}%, height ${Math.round(cropBox.h * 100)}%`"
@@ -996,6 +1054,7 @@ onBeforeUnmount(() => {
           :style="boxStyle(box.bbox)"
         >
           <button
+            :ref="(el) => setRedactionAdjustRef(box.id, el)"
             type="button"
             class="ocr-pp-redaction-adjust ocr-focus-ring"
             :aria-label="`Adjust ${box.label ?? box.id}`"
@@ -1008,7 +1067,7 @@ onBeforeUnmount(() => {
             class="ocr-pp-redaction-remove ocr-focus-ring"
             :aria-label="`Remove redaction ${box.label ?? box.id}`"
             @pointerdown.stop
-            @click.stop="redaction.removeBox(pageNumber, box.id)"
+            @click.stop="removeRedactionBoxAndRestoreFocus(box.id)"
           >
             ×
           </button>
@@ -1045,7 +1104,8 @@ onBeforeUnmount(() => {
             type="button"
             class="ocr-pp-corner-handle ocr-focus-ring"
             :style="{ left: `${pt.x * 100}%`, top: `${pt.y * 100}%` }"
-            :aria-label="`${CORNER_LABELS[idx] ?? `Corner ${idx + 1}`}: x ${Math.round(pt.x * 100)}%, y ${Math.round(pt.y * 100)}%`"
+            :aria-label="`${idx + 1}: ${CORNER_LABELS[idx] ?? 'Corner'}: x ${Math.round(pt.x * 100)}%, y ${Math.round(pt.y * 100)}%`"
+            :aria-describedby="cornerMoveHintId"
             @pointerdown.stop="onCornerPointerDown(idx as 0 | 1 | 2 | 3)"
             @keydown="onCornerKeydown(idx as 0 | 1 | 2 | 3, $event)"
           >

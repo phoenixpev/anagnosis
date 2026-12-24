@@ -9,6 +9,7 @@ import type {
   RelationCandidate,
   ScanResponse,
   TargetCommitResponse,
+  UndoCommitResponse,
 } from '../types';
 import { DEFAULT_OCR_PREFIX } from '../utils/http';
 import { formatTranslation, resolveTranslations } from '../utils/i18n';
@@ -183,7 +184,11 @@ watch(
       relationQueries.value = {};
       undoStatusMessage.value = null;
       errorJumpIndex.value = 0;
+      const shouldReloadSchema = schema.value === null || mapper.isLoadingSchema.value;
       mapper.reset();
+      if (shouldReloadSchema && targetKey) {
+        void loadTargetSchema();
+      }
     }
 
     const extracted = scan?.result?.extracted_fields;
@@ -587,12 +592,13 @@ async function handleCommit(): Promise<void> {
   }
 }
 
-async function handleUndo(): Promise<void> {
+async function handleUndo(): Promise<UndoCommitResponse | null> {
   const undone = await mapper.undoCommit();
   if (undone?.undone) {
     undoStatusMessage.value = 'Last commit undone.';
     emit('undone');
   }
+  return undone;
 }
 
 function bindWord(word: OcrWord, mode: BindMode = 'replace', page = 1): void {
@@ -609,7 +615,7 @@ function bindWord(word: OcrWord, mode: BindMode = 'replace', page = 1): void {
 defineExpose({
   bindWord,
   validateAll: () => mapper.validateAll(),
-  undoCommit: () => mapper.undoCommit(),
+  undoCommit: () => handleUndo(),
   getProvenance: () => provenanceCopy(),
 });
 </script>
@@ -746,6 +752,7 @@ defineExpose({
                 class="ocr-btn ocr-btn-sm ocr-focus-ring"
                 :class="{ 'ocr-btn-active': mapper.activeFieldPath.value === field.key }"
                 :aria-pressed="mapper.activeFieldPath.value === field.key"
+                :aria-label="`${mapper.activeFieldPath.value === field.key ? 'Mapping' : 'Map'} ${field.label}`"
                 @click="focusFieldPath(field.key)"
               >
                 {{ mapper.activeFieldPath.value === field.key ? 'Mapping…' : 'Map' }}
@@ -756,7 +763,7 @@ defineExpose({
           <!-- Update mode Current -> New diff -->
           <div v-if="hasDiff(field.key)" class="ocr-mapper-diff ocr-tabular">
             <span class="ocr-mapper-diff-old">{{ getPreviousValue(field.key) || '(empty)' }}</span>
-            <span aria-hidden="true">to</span>
+            <span>to</span>
             <span class="ocr-mapper-diff-new">{{ getFieldValue(field.key) || '(empty)' }}</span>
           </div>
 
@@ -1015,7 +1022,7 @@ defineExpose({
             <button
               type="button"
               class="ocr-btn ocr-btn-ghost ocr-btn-sm ocr-focus-ring"
-              :aria-label="`Remove ${rel.label} row ${rIdx + 1}`"
+              :aria-label="`Remove row ${rIdx + 1} from ${rel.label}`"
               @click="removeHasManyRow(rel.key, rIdx)"
             >
               Remove row
