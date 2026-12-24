@@ -12,9 +12,11 @@ import type {
   AiCompareResultRow,
   CapabilitiesPayload,
   ExecutionTrace,
+  ExportFormat,
   OcrBatchSummary,
   OcrExtractionItem,
   PipelineStageSnapshot,
+  ScanResponse,
 } from '../../types';
 import {
   completePromptOnDevice,
@@ -30,6 +32,7 @@ import OcrAiAssistPanel from '../OcrAiAssistPanel.vue';
 import OcrDropzone from '../OcrDropzone.vue';
 import OcrMobileCameraCapture from '../OcrMobileCameraCapture.vue';
 import OcrPipelineInspector from '../OcrPipelineInspector.vue';
+import OcrResultSplitView from '../OcrResultSplitView.vue';
 
 const mountedWrappers: VueWrapper[] = [];
 const activeScopes: EffectScope[] = [];
@@ -459,6 +462,8 @@ describe('pwaOfflineQueue', () => {
     expect(failedEntry?.status).toBe('failed');
     expect(failedEntry?.last_error).toContain('Network down');
 
+    vi.advanceTimersByTime(5000);
+
     const abortController = new AbortController();
     const abortedResult = await queue.flush(
       async () => {
@@ -678,6 +683,50 @@ describe('useOcrBatchInbox four-eyes workflows', () => {
     expect(inbox.lockConflict.value?.locked_by).toBe('reviewer-2');
     expect(inbox.lockConflict.value?.current_version_lock).toBe(5);
   });
+
+  it('routes 409 invalid_extraction_state to error/errorCode instead of lockConflict while optimistic_lock_conflict populates lockConflict', async () => {
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        makeJsonResponse(
+          {
+            code: 'invalid_extraction_state',
+            message: 'Only pending_approval extractions can be approved.',
+          },
+          409,
+        ),
+      )
+      .mockResolvedValueOnce(
+        makeJsonResponse(
+          {
+            code: 'optimistic_lock_conflict',
+            message: 'Version conflict.',
+            locked_by: 'reviewer-9',
+            version_lock: 7,
+          },
+          409,
+        ),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const inbox = runInScope(() =>
+      useOcrBatchInbox('batch-v20-1', {
+        autoStartHeartbeat: false,
+        initialBatch: makeBatchFixture(),
+        initialExtractions: [makeExtractionFixture({ status: 'draft', version_lock: 2 })],
+      }),
+    );
+
+    expect(await inbox.approveFourEyes('ext-v20-1')).toBeNull();
+    expect(inbox.errorCode.value).toBe('invalid_extraction_state');
+    expect(inbox.error.value).toContain('Only pending_approval extractions can be approved.');
+    expect(inbox.lockConflict.value).toBeNull();
+
+    expect(await inbox.rejectFourEyes('ext-v20-1', 'Stale')).toBeNull();
+    expect(inbox.errorCode.value).toBe('optimistic_lock_conflict');
+    expect(inbox.error.value).toBeNull();
+    expect(inbox.lockConflict.value?.locked_by).toBe('reviewer-9');
+    expect(inbox.lockConflict.value?.current_version_lock).toBe(7);
+  });
 });
 
 describe('useOcrAi compareProviders', () => {
@@ -839,13 +888,15 @@ describe('OcrPipelineInspector', () => {
     },
   ];
 
-  it('stays hidden when debugEnabled is false and no debug slot is provided', () => {
+  it('stays hidden when debugEnabled is false even when debug slot is provided', () => {
     const wrapper = track(
       mount(OcrPipelineInspector, {
         props: { trace: sampleTrace, stageSnapshots: sampleSnapshots, debugEnabled: false },
+        slots: { debug: '<div data-testid="debug-slot">Debug content</div>' },
       }),
     );
     expect(wrapper.find('section').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="debug-slot"]').exists()).toBe(false);
   });
 
   it('renders engine, locality, waterfall stages, and expandable snapshots when debugEnabled is true', async () => {
@@ -992,5 +1043,125 @@ describe('OcrAiAssistPanel compare drawer', () => {
     expect(applyBtn.exists()).toBe(true);
     await applyBtn.trigger('click');
     expect(wrapper.emitted('apply-text')?.[0]).toEqual(['Alpha drafted summary']);
+
+    const consentRetryBtn = wrapper.find('button[aria-label="Review consent & retry — fake_beta"]');
+    expect(consentRetryBtn.exists()).toBe(true);
+    expect(consentRetryBtn.text()).toContain('Review consent & retry');
+    expect(consentRetryBtn.attributes('disabled')).toBeUndefined();
+    await consentRetryBtn.trigger('click');
+    await nextTick();
+    expect(document.body.querySelector('[role="dialog"]')).not.toBeNull();
+  });
+
+  it('disables compare trigger when prompt and action are both empty', async () => {
+    const wrapper = track(
+      mount(OcrAiAssistPanel, {
+        props: {
+          scanId: 'scan-cmp-empty',
+          ocrText: 'Sample text for comparison',
+          capabilities: makeAiCapabilities({ actions: [] }),
+        },
+      }),
+    );
+
+    const openBtn = wrapper.findAll('button').find((btn) => btn.text().includes('Compare providers'));
+    expect(openBtn).toBeDefined();
+    await openBtn?.trigger('click');
+    await nextTick();
+
+    const runBtn = wrapper.findAll('button').find((btn) => btn.text().includes('Run compare'));
+    expect(runBtn).toBeDefined();
+    expect(runBtn?.attributes('disabled')).toBeDefined();
+
+    const promptArea = wrapper.find('textarea');
+    await promptArea.setValue('Summarize briefly');
+    await nextTick();
+    expect(runBtn?.attributes('disabled')).toBeUndefined();
+  });
+});
+
+describe('OcrResultSplitView default export formats', () => {
+  it('exposes all 14 ExportFormat cases by default', async () => {
+    const scan: ScanResponse = {
+      scan_id: 'scan-export-1',
+      status: 'completed',
+      progress: { processed_pages: 1, total_pages: 1, percent: 100 },
+      requires_password: false,
+      original_filename: 'sample.png',
+      preview_urls: {},
+      redacted_preview_urls: {},
+      pii_findings: [],
+      result: {
+        id: 'scan-export-1',
+        text: 'Sample OCR text',
+        markdown: null,
+        average_confidence: 0.95,
+        file_hash: '0'.repeat(64),
+        pages: [],
+        quality_report: {
+          overall_score: 90,
+          estimated_dpi: 300,
+          skew_angle_degrees: 0,
+          contrast_ratio: 10,
+          lighting_variance: 0.1,
+          blur_score: 100,
+          ink_coverage_ratio: 0.1,
+          tips: [],
+        },
+        structured_payload: null,
+        barcodes: [],
+        figures: [],
+        template_match: null,
+        extracted_fields: {},
+        trace: {
+          engine: 'fixture',
+          driver: 'fixture',
+          data_locality: 'local_server',
+          stage_timings_ms: {},
+          cache_hit: false,
+          retry_count: 0,
+        },
+        duplicate_of: null,
+        warnings: [],
+      },
+    };
+
+    const expectedFormats: readonly ExportFormat[] = [
+      'txt',
+      'md',
+      'json',
+      'csv',
+      'tsv',
+      'xlsx',
+      'pdf',
+      'pdfa',
+      'hocr',
+      'alto',
+      'page_xml',
+      'vcf',
+      'ics',
+      'audit_pdf',
+    ];
+
+    const wrapper = track(mount(OcrResultSplitView, { props: { scan } }));
+    const exportTrigger = wrapper.find('button[aria-haspopup="menu"]');
+    expect(exportTrigger.exists()).toBe(true);
+
+    await exportTrigger.trigger('click');
+    await nextTick();
+    expect(wrapper.findAll('[role="menuitem"]')).toHaveLength(14);
+    await exportTrigger.trigger('click');
+    await nextTick();
+
+    for (let i = 0; i < expectedFormats.length; i += 1) {
+      await exportTrigger.trigger('click');
+      await nextTick();
+      const menuItem = wrapper.findAll('[role="menuitem"]')[i];
+      expect(menuItem).toBeDefined();
+      await menuItem?.trigger('click');
+      await nextTick();
+    }
+
+    expect(wrapper.emitted('export')).toEqual(expectedFormats.map((fmt) => [fmt]));
   });
 });
