@@ -18,6 +18,7 @@ export { default as OcrAiAssistPanel } from './OcrAiAssistPanel.vue';
 export { default as OcrAiConsentModal } from './OcrAiConsentModal.vue';
 
 export type {
+  AiCapabilities,
   BoundingBox,
   CapabilitiesPayload,
   ContextScope,
@@ -30,9 +31,22 @@ export type {
   OcrPageResult,
   OcrProfile,
   OcrResult,
+  OcrTargetSchema,
+  OcrTemplateData,
   OcrWarning,
   OcrWord,
   PageSourceType,
   PdfTextLayerMode,
+  PiiFinding,
   PrivacyProfile,
+  ProvenanceEntry,
+  QuadPoints,
+  RedactionBox,
+  ScanResponse,
+  TargetCommitResponse,
+  TargetValidationResponse,
+  TemplateMatchResult,
 } from '../types';
+
+export type { PartialOcrTranslations } from '../utils/i18n';
+export type { ServerRedactionResponse } from '../composables/useOcrRedaction';

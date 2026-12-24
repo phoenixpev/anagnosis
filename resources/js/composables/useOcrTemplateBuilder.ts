@@ -82,6 +82,7 @@ export interface UseOcrTemplateBuilderReturn {
   isSimulating: Readonly<Ref<boolean>>;
   error: Readonly<Ref<string | null>>;
   setTemplate: (next: OcrTemplateData) => void;
+  reset: () => void;
   updateMeta: (
     patch: Partial<
       Pick<
@@ -256,6 +257,204 @@ function cloneTemplate(data: OcrTemplateData): OcrTemplateData {
   };
 }
 
+function splitTopLevelAlternation(body: string): string[] {
+  const branches: string[] = [];
+  let start = 0;
+  let nestedDepth = 0;
+
+  for (let i = 0; i < body.length; i += 1) {
+    const ch = body[i];
+    if (ch === '\\') {
+      i += 1;
+      continue;
+    }
+    if (ch === '[') {
+      while (i + 1 < body.length) {
+        i += 1;
+        if (body[i] === '\\') {
+          i += 1;
+          continue;
+        }
+        if (body[i] === ']') {
+          break;
+        }
+      }
+      continue;
+    }
+    if (ch === '(') {
+      nestedDepth += 1;
+    } else if (ch === ')' && nestedDepth > 0) {
+      nestedDepth -= 1;
+    } else if (ch === '|' && nestedDepth === 0) {
+      branches.push(body.slice(start, i));
+      start = i + 1;
+    }
+  }
+
+  branches.push(body.slice(start));
+  return branches;
+}
+
+function stripNonCapturingPrefix(body: string): string {
+  if (body.startsWith('?:') || body.startsWith('?>')) {
+    return body.slice(2);
+  }
+  const namedMatch = /^\?<[^>]+>/.exec(body);
+  if (namedMatch !== null) {
+    return body.slice(namedMatch[0].length);
+  }
+  return body;
+}
+
+function extractLeadingCharClass(branch: string): { wildcard: boolean; chars: Set<string>; shorthand: string | null; literal: string } | null {
+  if (branch.length === 0) {
+    return null;
+  }
+
+  if (branch[0] === '.') {
+    return { wildcard: true, chars: new Set(), shorthand: null, literal: '' };
+  }
+
+  if (branch[0] === '\\' && branch.length >= 2) {
+    const esc = branch[1] ?? '';
+    if (esc === 'w' || esc === 'd' || esc === 's' || esc === 'W' || esc === 'D' || esc === 'S') {
+      return { wildcard: false, chars: new Set(), shorthand: esc, literal: '' };
+    }
+    return { wildcard: false, chars: new Set([esc]), shorthand: null, literal: esc };
+  }
+
+  if (branch[0] === '[') {
+    const chars = new Set<string>();
+    let i = 1;
+    let negated = false;
+    if (branch[i] === '^') {
+      negated = true;
+      i += 1;
+    }
+    if (negated) {
+      return { wildcard: true, chars: new Set(), shorthand: null, literal: '' };
+    }
+    while (i < branch.length && branch[i] !== ']') {
+      const ch = branch[i];
+      if (ch === '\\' && i + 1 < branch.length) {
+        const esc = branch[i + 1] ?? '';
+        if (esc === 'w' || esc === 'd' || esc === 's' || esc === 'W' || esc === 'D' || esc === 'S') {
+          return { wildcard: false, chars: new Set(), shorthand: esc, literal: '' };
+        }
+        chars.add(esc);
+        i += 2;
+        continue;
+      }
+      if (branch[i + 1] === '-' && i + 2 < branch.length && branch[i + 2] !== ']') {
+        const startCode = branch.charCodeAt(i);
+        const endCode = branch.charCodeAt(i + 2);
+        const limit = Math.min(endCode, startCode + 128);
+        for (let code = startCode; code <= limit; code += 1) {
+          chars.add(String.fromCharCode(code));
+        }
+        i += 3;
+        continue;
+      }
+      if (ch !== undefined) {
+        chars.add(ch);
+      }
+      i += 1;
+    }
+    return { wildcard: false, chars, shorthand: null, literal: '' };
+  }
+
+  const first = branch[0] ?? '';
+  if (first === '(' || first === '^' || first === '$') {
+    return { wildcard: true, chars: new Set(), shorthand: null, literal: '' };
+  }
+
+  return { wildcard: false, chars: new Set([first]), shorthand: null, literal: first };
+}
+
+function shorthandOverlapsChar(shorthand: string, ch: string): boolean {
+  if (shorthand === 'd') return /[0-9]/.test(ch);
+  if (shorthand === 'w') return /[A-Za-z0-9_]/.test(ch);
+  if (shorthand === 's') return /\s/.test(ch);
+  if (shorthand === 'D') return !/[0-9]/.test(ch);
+  if (shorthand === 'W') return !/[A-Za-z0-9_]/.test(ch);
+  if (shorthand === 'S') return !/\s/.test(ch);
+  return false;
+}
+
+function shorthandsOverlap(a: string, b: string): boolean {
+  if (a === b) return true;
+  const pair = [a, b].sort().join('');
+  if (pair === 'dD' || pair === 'sS' || pair === 'wW') return false;
+  if (pair === 'ds' || pair === 'sw') return false;
+  return true;
+}
+
+function isPlainLiteral(branch: string): boolean {
+  return !/[\\.[()+*?{^$]/.test(branch);
+}
+
+function alternationBranchesOverlap(branches: readonly string[]): boolean {
+  for (let i = 0; i < branches.length; i += 1) {
+    const a = branches[i] ?? '';
+    if (a.length === 0) {
+      return true;
+    }
+
+    for (let j = i + 1; j < branches.length; j += 1) {
+      const b = branches[j] ?? '';
+      if (b.length === 0 || a === b) {
+        return true;
+      }
+
+      if (isPlainLiteral(a) && isPlainLiteral(b)) {
+        if (a.startsWith(b) || b.startsWith(a)) {
+          return true;
+        }
+        continue;
+      }
+
+      const leadA = extractLeadingCharClass(a);
+      const leadB = extractLeadingCharClass(b);
+      if (leadA === null || leadB === null || leadA.wildcard || leadB.wildcard) {
+        return true;
+      }
+
+      if (leadA.shorthand !== null && leadB.shorthand !== null) {
+        if (shorthandsOverlap(leadA.shorthand, leadB.shorthand)) {
+          return true;
+        }
+        continue;
+      }
+
+      if (leadA.shorthand !== null) {
+        for (const ch of leadB.chars) {
+          if (shorthandOverlapsChar(leadA.shorthand, ch)) {
+            return true;
+          }
+        }
+        continue;
+      }
+
+      if (leadB.shorthand !== null) {
+        for (const ch of leadA.chars) {
+          if (shorthandOverlapsChar(leadB.shorthand, ch)) {
+            return true;
+          }
+        }
+        continue;
+      }
+
+      for (const ch of leadA.chars) {
+        if (leadB.chars.has(ch)) {
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
 /**
  * Guards user-supplied template regexes against catastrophic backtracking (ReDoS)
  * and enforces the canonical 256-character limit from spec §3.7G.
@@ -277,9 +476,10 @@ export function checkRegexSafety(pattern: string): RegexSafetyResult {
     return { safe: false, reason: 'Backreferences are not permitted in template regexes.' };
   }
 
-  // Detect nested quantifiers inside capturing/non-capturing groups (e.g. `(a+)+`, `(a|aa)+`, `([a-z]*){2,}`).
+  // Detect nested quantifiers and overlapping quantified alternations (e.g. `(a+)+`, `(a|aa)+`, `([a-z]*){2,}`).
   let depth = 0;
   const groupHasQuantifier: boolean[] = [];
+  const groupStartIndex: number[] = [];
 
   for (let i = 0; i < pattern.length; i += 1) {
     const ch = pattern[i];
@@ -305,6 +505,7 @@ export function checkRegexSafety(pattern: string): RegexSafetyResult {
     if (ch === '(') {
       depth += 1;
       groupHasQuantifier[depth] = false;
+      groupStartIndex[depth] = i;
       continue;
     }
 
@@ -338,18 +539,31 @@ export function checkRegexSafety(pattern: string): RegexSafetyResult {
 
     if (ch === ')' && depth > 0) {
       const innerQuantified = groupHasQuantifier[depth] === true;
+      const openIdx = groupStartIndex[depth] ?? 0;
       groupHasQuantifier[depth] = false;
+      groupStartIndex[depth] = 0;
       depth -= 1;
 
       const nextCh = pattern[i + 1];
-      const hasOuterQuantifier =
-        nextCh === '+' || nextCh === '*' || (nextCh === '{' && /^\{\d+(?:,\d*)?\}/.test(pattern.slice(i + 1)));
+      const braceOuter = nextCh === '{' ? /^\{\d+(?:,\d*)?\}/.exec(pattern.slice(i + 1)) : null;
+      const hasOuterQuantifier = nextCh === '+' || nextCh === '*' || braceOuter !== null;
 
-      if (innerQuantified && hasOuterQuantifier) {
-        return {
-          safe: false,
-          reason: 'Nested quantifiers are rejected to prevent ReDoS backtracking.',
-        };
+      if (hasOuterQuantifier) {
+        if (innerQuantified) {
+          return {
+            safe: false,
+            reason: 'Nested quantifiers are rejected to prevent ReDoS backtracking.',
+          };
+        }
+
+        const rawBody = stripNonCapturingPrefix(pattern.slice(openIdx + 1, i));
+        const branches = splitTopLevelAlternation(rawBody);
+        if (branches.length > 1 && alternationBranchesOverlap(branches)) {
+          return {
+            safe: false,
+            reason: 'Overlapping alternation inside a quantified group is rejected to prevent ReDoS backtracking.',
+          };
+        }
       }
 
       if (hasOuterQuantifier && depth > 0) {
@@ -577,7 +791,25 @@ export function useOcrTemplateBuilder(
     return warnings;
   });
 
-  let activeController: AbortController | null = null;
+  let saveController: AbortController | null = null;
+  let simulateController: AbortController | null = null;
+
+  const abortRequests = (): void => {
+    saveController?.abort();
+    saveController = null;
+    simulateController?.abort();
+    simulateController = null;
+  };
+
+  const reset = (): void => {
+    abortRequests();
+    template.value = createEmptyTemplate();
+    selectedZoneId.value = null;
+    simulationReport.value = null;
+    isSaving.value = false;
+    isSimulating.value = false;
+    error.value = null;
+  };
 
   const setTemplate = (next: OcrTemplateData): void => {
     template.value = cloneTemplate(next);
@@ -724,9 +956,9 @@ export function useOcrTemplateBuilder(
   };
 
   const save = async (): Promise<OcrTemplateData | null> => {
-    activeController?.abort();
+    saveController?.abort();
     const controller = new AbortController();
-    activeController = controller;
+    saveController = controller;
     isSaving.value = true;
     error.value = null;
 
@@ -767,8 +999,8 @@ export function useOcrTemplateBuilder(
       error.value = cause instanceof Error ? cause.message : 'Failed to save template.';
       return null;
     } finally {
-      if (activeController === controller) {
-        activeController = null;
+      if (saveController === controller) {
+        saveController = null;
         isSaving.value = false;
       }
     }
@@ -783,9 +1015,9 @@ export function useOcrTemplateBuilder(
       return null;
     }
 
-    activeController?.abort();
+    simulateController?.abort();
     const controller = new AbortController();
-    activeController = controller;
+    simulateController = controller;
     isSimulating.value = true;
     error.value = null;
 
@@ -812,8 +1044,8 @@ export function useOcrTemplateBuilder(
       error.value = cause instanceof Error ? cause.message : 'Template simulation failed.';
       return null;
     } finally {
-      if (activeController === controller) {
-        activeController = null;
+      if (simulateController === controller) {
+        simulateController = null;
         isSimulating.value = false;
       }
     }
@@ -1037,8 +1269,7 @@ export function useOcrTemplateBuilder(
 
   if (getCurrentScope()) {
     onScopeDispose(() => {
-      activeController?.abort();
-      activeController = null;
+      abortRequests();
     });
   }
 
@@ -1052,6 +1283,7 @@ export function useOcrTemplateBuilder(
     isSimulating: readonly(isSimulating),
     error: readonly(error),
     setTemplate,
+    reset,
     updateMeta,
     selectZone,
     addZone,
