@@ -60,6 +60,14 @@ final class TemplateCrudActions
     public function store(array $attributes, ?Authenticatable $user = null, array $sampleTexts = []): array
     {
         $owner = $this->resolveOwner($user);
+        if ($user !== null && $owner === null) {
+            throw new OcrException(
+                message: (string) __('anagnosis::ocr.errors.forbidden'),
+                errorCode: 'forbidden',
+                httpStatus: 403,
+            );
+        }
+
         $data = $this->buildTemplateData($attributes, existing: null);
         $this->assertValidTemplate($data);
         $warnings = $this->piiAnchorGuard->warnings($data, $sampleTexts);
@@ -83,7 +91,7 @@ final class TemplateCrudActions
         $owner = $this->resolveOwner($user);
         $existing = $this->show($idOrSlug, $user);
 
-        if (! $this->canMutateTemplate($existing, $owner)) {
+        if (! $this->canMutateTemplate($existing, $user, $owner)) {
             throw new OcrException(
                 message: (string) __('anagnosis::ocr.errors.forbidden'),
                 errorCode: 'forbidden',
@@ -109,7 +117,7 @@ final class TemplateCrudActions
         $owner = $this->resolveOwner($user);
         $existing = $this->show($idOrSlug, $user);
 
-        if (! $this->canMutateTemplate($existing, $owner)) {
+        if (! $this->canMutateTemplate($existing, $user, $owner)) {
             throw new OcrException(
                 message: (string) __('anagnosis::ocr.errors.forbidden'),
                 errorCode: 'forbidden',
@@ -145,6 +153,15 @@ final class TemplateCrudActions
      */
     public function importPack(array|string $packPayload, ?Authenticatable $user = null): array
     {
+        $owner = $this->resolveOwner($user);
+        if ($user !== null && $owner === null) {
+            throw new OcrException(
+                message: (string) __('anagnosis::ocr.errors.forbidden'),
+                errorCode: 'forbidden',
+                httpStatus: 403,
+            );
+        }
+
         if (is_string($packPayload)) {
             try {
                 $decoded = json_decode($packPayload, true, 512, JSON_THROW_ON_ERROR);
@@ -179,7 +196,6 @@ final class TemplateCrudActions
             );
         }
 
-        $owner = $this->resolveOwner($user);
         $userId = $this->resolveUserId($user);
         $imported = [];
         $warnings = [];
@@ -303,10 +319,10 @@ final class TemplateCrudActions
         }
     }
 
-    private function canMutateTemplate(OcrTemplateData $template, ?Model $owner): bool
+    private function canMutateTemplate(OcrTemplateData $template, ?Authenticatable $user, ?Model $owner): bool
     {
         if ($owner === null) {
-            return $template->ownerScopeKey === 'global';
+            return $user === null && $template->ownerScopeKey === 'global';
         }
 
         return $this->ownsTemplate($template, $owner);

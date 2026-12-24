@@ -388,6 +388,7 @@ final class RunAiAssistAction
         }
 
         $redactedMeta = is_array($meta['redactedPreviews'] ?? null) ? $meta['redactedPreviews'] : [];
+        $redactedHashes = is_array($meta['redactedPreviewHashes'] ?? null) ? $meta['redactedPreviewHashes'] : [];
         $slot = $this->scratchFiles->allocate('bin');
         $paths = [];
 
@@ -413,13 +414,24 @@ final class RunAiAssistAction
                 }
 
                 $pageHasRedactionZone = $this->pageHasRedactionZone($redactionZones, $page);
-                if ($isExternalVision && $pageHasRedactionZone && ! $hasRedactedPreview) {
-                    throw new OcrException(
-                        message: "Page {$page} has redaction zones without a flattened redacted preview; cannot send unredacted image to an external AI provider.",
-                        errorCode: 'redaction_preview_required',
-                        httpStatus: 422,
-                        context: ['scan_id' => $scanId, 'page' => $page],
-                    );
+                if ($isExternalVision && $pageHasRedactionZone) {
+                    $expectedZonesHash = RedactScanAction::hashZonesForPage($redactionZones, $page);
+                    $rawStoredHash = $redactedHashes[(string) $page] ?? null;
+                    $storedZonesHash = is_string($rawStoredHash) && $rawStoredHash !== '' ? $rawStoredHash : null;
+
+                    if (
+                        ! $hasRedactedPreview
+                        || $expectedZonesHash === null
+                        || $storedZonesHash === null
+                        || ! hash_equals($expectedZonesHash, $storedZonesHash)
+                    ) {
+                        throw new OcrException(
+                            message: "Page {$page} has redaction zones without a flattened redacted preview covering all active zones; cannot send unredacted image to an external AI provider.",
+                            errorCode: 'redaction_preview_required',
+                            httpStatus: 422,
+                            context: ['scan_id' => $scanId, 'page' => $page],
+                        );
+                    }
                 }
 
                 if ($preview === null) {

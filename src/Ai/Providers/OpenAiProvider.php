@@ -26,7 +26,7 @@ class OpenAiProvider extends AbstractHttpAiProvider
      * @param  array<string, mixed>  $config
      */
     public function __construct(
-        array $config = [],
+        #[\SensitiveParameter] array $config = [],
         string $providerKey = 'openai',
         string $defaultName = 'OpenAI',
         string $defaultBaseUrl = self::DEFAULT_BASE_URL,

@@ -27,7 +27,7 @@ final class GeminiProvider extends AbstractHttpAiProvider
     /**
      * @param  array<string, mixed>  $config
      */
-    public function __construct(array $config = [], string $providerKey = 'gemini')
+    public function __construct(#[\SensitiveParameter] array $config = [], string $providerKey = 'gemini')
     {
         parent::__construct(
             config: $config,

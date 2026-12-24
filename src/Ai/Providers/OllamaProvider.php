@@ -27,7 +27,7 @@ final class OllamaProvider extends AbstractHttpAiProvider
     /**
      * @param  array<string, mixed>  $config
      */
-    public function __construct(array $config = [], string $providerKey = 'ollama')
+    public function __construct(#[\SensitiveParameter] array $config = [], string $providerKey = 'ollama')
     {
         parent::__construct(
             config: $config,
