@@ -87,15 +87,19 @@ const quickFillValues = ref<Record<string, string>>(createEmptyQuickFillValues()
 const quickFillProvenance = ref<Record<string, ProvenanceEntry>>({})
 const quickFillNotice = shallowRef<string | null>(null)
 const pdfPassword = shallowRef('')
+const samplePasswordError = shallowRef<string | null>(null)
 
 const samplePasswordInputId = useId()
+const samplePasswordErrorId = useId()
 const samplePasswordInputRef = useTemplateRef<HTMLInputElement>('samplePasswordInputEl')
 const preprocessSectionRef = useTemplateRef<HTMLElement>('preprocessSectionEl')
+const sampleButtonRefs = new Map<string, HTMLButtonElement>()
 
 let sampleAbortController: AbortController | null = null
 let revokeDownloadTimer: ReturnType<typeof setTimeout> | null = null
 let pendingDownloadUrl: string | null = null
 let lastFailedSample: DemoSampleItem | null = null
+let passwordTriggerSampleId: string | null = null
 
 const driverLocality = computed(() => getDriverLocality(demoState.value.ocrDriver))
 const driverLabel = computed(() => getDriverLabel(demoState.value.ocrDriver))
@@ -142,6 +146,14 @@ const quickFillEntries = computed(() =>
 const quickFillProvenanceCount = computed(() => Object.keys(quickFillProvenance.value).length)
 
 const hasSamples = computed(() => demoState.value.samples.length > 0)
+
+function setSampleButtonRef(id: string, el: unknown): void {
+  if (el instanceof HTMLButtonElement) {
+    sampleButtonRefs.set(id, el)
+  } else {
+    sampleButtonRefs.delete(id)
+  }
+}
 
 function formatFieldLabel(key: string): string {
   const known = QUICK_FILL_LABELS[key]
@@ -253,6 +265,8 @@ async function loadSample(sample: DemoSampleItem): Promise<void> {
   }
   ocr.cancel()
   pdfPassword.value = ''
+  samplePasswordError.value = null
+  passwordTriggerSampleId = sample.id
 
   const controller = new AbortController()
   sampleAbortController = controller
@@ -300,6 +314,8 @@ async function loadSample(sample: DemoSampleItem): Promise<void> {
       activeScan.value = result
       activePage.value = 1
       lastFailedSample = null
+      passwordTriggerSampleId = null
+      samplePasswordError.value = null
       statusMessage.value = `Scanned "${sample.title}" (${result.result?.pages.length ?? 1} page${(result.result?.pages.length ?? 1) === 1 ? '' : 's'}).`
     } else if (ocr.requiresPassword.value) {
       statusMessage.value = 'This PDF is password protected. Enter the password below to continue.'
@@ -336,6 +352,7 @@ async function handleSamplePasswordSubmit(): Promise<void> {
   }
 
   localError.value = null
+  samplePasswordError.value = null
   statusMessage.value = 'Unlocking password-protected PDF...'
 
   const result = await ocr.submitPassword(secret)
@@ -343,19 +360,35 @@ async function handleSamplePasswordSubmit(): Promise<void> {
     activeScan.value = result
     activePage.value = 1
     lastFailedSample = null
+    passwordTriggerSampleId = null
+    samplePasswordError.value = null
     statusMessage.value = `Unlocked and scanned "${result.original_filename}".`
   } else if (ocr.requiresPassword.value) {
-    statusMessage.value = ocr.error.value ?? 'Password required to unlock this PDF. Try again.'
+    samplePasswordError.value =
+      ocr.error.value ?? 'Incorrect or missing PDF password. Try again.'
+    statusMessage.value = null
+    void nextTick(() => {
+      samplePasswordInputRef.value?.focus()
+    })
   } else if (ocr.error.value !== null) {
+    samplePasswordError.value = null
     localError.value = ocr.error.value
     statusMessage.value = null
   }
 }
 
 function handleCancelSamplePassword(): void {
+  const triggerId = passwordTriggerSampleId
+  passwordTriggerSampleId = null
   pdfPassword.value = ''
+  samplePasswordError.value = null
   ocr.cancel()
   statusMessage.value = 'Cancelled PDF unlock.'
+  if (triggerId !== null) {
+    void nextTick(() => {
+      sampleButtonRefs.get(triggerId)?.focus()
+    })
+  }
 }
 
 function handleRetrySample(): void {
@@ -369,6 +402,8 @@ function handleScanned(scan: ScanResponse): void {
   sampleAbortController = null
   loadingSampleId.value = null
   pdfPassword.value = ''
+  samplePasswordError.value = null
+  passwordTriggerSampleId = null
   ocr.cancel()
   activeScan.value = scan
   activePage.value = 1
@@ -520,6 +555,8 @@ function clearQuickFill(): void {
 
 onBeforeUnmount(() => {
   pdfPassword.value = ''
+  samplePasswordError.value = null
+  sampleButtonRefs.clear()
   sampleAbortController?.abort()
   sampleAbortController = null
   revokeDownloadUrl()
@@ -553,13 +590,13 @@ onBeforeUnmount(() => {
       <div class="flex flex-wrap items-center gap-2">
         <Link
           href="/vault"
-          class="ocr-focus-ring inline-flex items-center rounded-lg border border-(--demo-border) bg-(--demo-surface) px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800"
+          class="ocr-focus-ring inline-flex items-center rounded-lg border border-(--demo-control-border) bg-(--demo-surface) px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800"
         >
           Save templates in Vault
         </Link>
         <Link
           href="/importer"
-          class="ocr-focus-ring inline-flex items-center rounded-lg border border-(--demo-border) bg-(--demo-surface) px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800"
+          class="ocr-focus-ring inline-flex items-center rounded-lg border border-(--demo-control-border) bg-(--demo-surface) px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800"
         >
           Open Importer
         </Link>
@@ -649,6 +686,7 @@ onBeforeUnmount(() => {
           class="flex"
         >
           <button
+            :ref="(el) => setSampleButtonRef(sample.id, el)"
             type="button"
             :disabled="loadingSampleId !== null"
             :aria-busy="loadingSampleId === sample.id"
@@ -656,7 +694,7 @@ onBeforeUnmount(() => {
             :class="
               activeSampleId === sample.id
                 ? 'border-teal-700 bg-teal-50/70 dark:border-teal-400 dark:bg-teal-950/50'
-                : 'border-(--demo-border) bg-(--demo-surface-inset) hover:border-(--demo-border-strong) hover:bg-(--demo-surface)'
+                : 'border-(--demo-control-border) bg-(--demo-surface-inset) hover:border-(--demo-accent) hover:bg-(--demo-surface)'
             "
             @click="loadSample(sample)"
           >
@@ -699,6 +737,8 @@ onBeforeUnmount(() => {
             type="password"
             autocomplete="off"
             placeholder="PDF password"
+            :aria-invalid="samplePasswordError ? 'true' : undefined"
+            :aria-describedby="samplePasswordError ? samplePasswordErrorId : undefined"
             class="demo-control-input min-w-52 flex-1 px-3 py-1.5 text-xs"
           />
           <button
@@ -716,6 +756,14 @@ onBeforeUnmount(() => {
             Cancel
           </button>
         </div>
+        <p
+          v-if="samplePasswordError"
+          :id="samplePasswordErrorId"
+          role="alert"
+          class="font-medium text-red-900 dark:text-red-200"
+        >
+          {{ samplePasswordError }}
+        </p>
       </form>
     </section>
 
@@ -770,7 +818,7 @@ onBeforeUnmount(() => {
             <button
               v-if="quickFillNotice || quickFillProvenanceCount > 0"
               type="button"
-              class="ocr-focus-ring rounded-lg border border-(--demo-border) px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+              class="ocr-focus-ring rounded-lg border border-(--demo-control-border) px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
               @click="clearQuickFill"
             >
               Clear
@@ -836,7 +884,7 @@ onBeforeUnmount(() => {
         </div>
         <button
           type="button"
-          class="ocr-focus-ring rounded-lg border border-(--demo-border) bg-(--demo-surface) px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800"
+          class="ocr-focus-ring rounded-lg border border-(--demo-control-border) bg-(--demo-surface) px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800"
           :aria-expanded="showPreprocess"
           @click="showPreprocess = !showPreprocess"
         >
@@ -874,7 +922,7 @@ onBeforeUnmount(() => {
         <Link
           v-if="activeScan"
           href="/vault"
-          class="ocr-focus-ring rounded-lg border border-(--demo-border) bg-(--demo-surface) px-3 py-1.5 text-xs font-medium text-teal-800 hover:bg-teal-50 dark:text-teal-200 dark:hover:bg-teal-950/60"
+          class="ocr-focus-ring rounded-lg border border-(--demo-control-border) bg-(--demo-surface) px-3 py-1.5 text-xs font-medium text-teal-800 hover:bg-teal-50 dark:text-teal-200 dark:hover:bg-teal-950/60"
         >
           Open Vault to save as template
         </Link>
@@ -913,7 +961,7 @@ onBeforeUnmount(() => {
         </div>
         <Link
           href="/audit-logs"
-          class="ocr-focus-ring rounded-lg border border-(--demo-border) bg-(--demo-surface) px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800"
+          class="ocr-focus-ring rounded-lg border border-(--demo-control-border) bg-(--demo-surface) px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800"
         >
           Inspect audit logs
         </Link>
