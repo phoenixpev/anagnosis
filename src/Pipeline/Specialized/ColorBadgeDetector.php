@@ -110,10 +110,6 @@ final class ColorBadgeDetector
             }
         }
 
-        if ($bestBucket === null) {
-            return $fallback;
-        }
-
         $r = max(0, min(255, (int) round($bestBucket['r'] / $bestBucket['count'])));
         $g = max(0, min(255, (int) round($bestBucket['g'] / $bestBucket['count'])));
         $b = max(0, min(255, (int) round($bestBucket['b'] / $bestBucket['count'])));

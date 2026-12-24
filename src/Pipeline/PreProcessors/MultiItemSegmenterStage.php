@@ -84,20 +84,24 @@ final class MultiItemSegmenterStage implements PreProcessStage
             imagecopyresampled($thumb, $source, 0, 0, 0, 0, $gridW, $gridH, $srcW, $srcH);
 
             $bg = $this->estimateBorderRgb($thumb, $gridW, $gridH);
-            $mask = array_fill(0, $gridH, array_fill(0, $gridW, false));
+            $mask = [];
 
             for ($y = 0; $y < $gridH; $y++) {
+                $maskRow = [];
                 for ($x = 0; $x < $gridW; $x++) {
                     $rgb = imagecolorat($thumb, $x, $y);
                     if (! is_int($rgb)) {
+                        $maskRow[] = false;
+
                         continue;
                     }
                     $dr = (($rgb >> 16) & 0xFF) - $bg['r'];
                     $dg = (($rgb >> 8) & 0xFF) - $bg['g'];
                     $db = ($rgb & 0xFF) - $bg['b'];
                     $dist = sqrt(($dr * $dr) + ($dg * $dg) + ($db * $db));
-                    $mask[$y][$x] = $dist >= $this->contrastThreshold;
+                    $maskRow[] = $dist >= $this->contrastThreshold;
                 }
+                $mask[] = $maskRow;
             }
         } finally {
             unset($thumb);
@@ -268,6 +272,11 @@ final class MultiItemSegmenterStage implements PreProcessStage
             }
         }
 
-        return $out;
+        $normalized = [];
+        foreach ($out as $row) {
+            $normalized[] = array_values($row);
+        }
+
+        return $normalized;
     }
 }

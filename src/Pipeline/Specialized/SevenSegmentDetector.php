@@ -87,7 +87,6 @@ final class SevenSegmentDetector
                 return $empty;
             }
 
-            $lumaSum = 0.0;
             $borderSum = 0.0;
             $borderCount = 0;
             $grid = [];
@@ -100,7 +99,6 @@ final class SevenSegmentDetector
                         ? (0.299 * (($rgb >> 16) & 0xFF)) + (0.587 * (($rgb >> 8) & 0xFF)) + (0.114 * ($rgb & 0xFF))
                         : 255.0;
                     $row[] = $luma;
-                    $lumaSum += $luma;
                     if ($y === 0 || $y === $roiH - 1 || $x === 0 || $x === $roiW - 1) {
                         $borderSum += $luma;
                         $borderCount++;
@@ -112,26 +110,28 @@ final class SevenSegmentDetector
             unset($image);
         }
 
-        $bgMean = $borderCount > 0 ? ($borderSum / $borderCount) : ($lumaSum / max(1, $roiW * $roiH));
+        $bgMean = $borderSum / $borderCount;
         $polarity = $bgMean < 128.0 ? 'light_on_dark' : 'dark_on_light';
 
-        $binary = array_fill(0, $roiH, array_fill(0, $roiW, false));
+        $binary = [];
         $colCounts = array_fill(0, $roiW, 0);
 
         for ($y = 0; $y < $roiH; $y++) {
+            $binaryRow = [];
             for ($x = 0; $x < $roiW; $x++) {
                 $active = $polarity === 'light_on_dark'
                     ? $grid[$y][$x] > ($bgMean + 40.0)
                     : $grid[$y][$x] < ($bgMean - 40.0);
+                $binaryRow[] = $active;
                 if ($active) {
-                    $binary[$y][$x] = true;
                     $colCounts[$x]++;
                 }
             }
+            $binary[] = $binaryRow;
         }
         unset($grid);
 
-        $spans = $this->findHorizontalSpans($colCounts, $roiW);
+        $spans = $this->findHorizontalSpans(array_values($colCounts), $roiW);
         if ($spans === []) {
             return [
                 'text' => '',
