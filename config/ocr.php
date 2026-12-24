@@ -67,6 +67,7 @@ return [
         'browser_wasm' => [
             'enabled' => true,
             'allow_zero_server_image_mode' => true,
+            'zero_server_image_default' => false,
         ],
         'remote_http' => [
             'endpoint' => env('OCR_REMOTE_ENDPOINT'),
@@ -248,6 +249,7 @@ return [
         'signing_secret' => env('OCR_WEBHOOK_SECRET'),
         'endpoints' => [], // [['url' => '...', 'events' => ['scan.completed', 'template.matched', 'record.committed']]]
         'max_retries' => 3,
+        'rate_limit_per_minute' => 60,
     ],
 
     'security' => [
@@ -274,7 +276,7 @@ return [
         'template_drift_channels' => null, // null = inherit notifications.channels
         'batch_completed_channels' => null, // null = inherit notifications.channels
         'review_required_channels' => null, // null = inherit notifications.channels
-        'date_trigger_channels' => ['database'],
+        'date_trigger_channels' => null, // null = inherit notifications.channels
         'notifiable_resolver' => null, // ?callable(OcrTemplateDriftDetected): (object|iterable<object>|null)
         'batch_notifiable_resolver' => null, // ?callable(OcrBatch): (object|iterable<object>|null)
     ],

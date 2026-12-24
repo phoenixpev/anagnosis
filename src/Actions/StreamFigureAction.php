@@ -92,12 +92,15 @@ final class StreamFigureAction
      */
     private function resolveFigureAsset(string $scanId, string $figureId, array $meta): ?array
     {
-        $defaultDisk = is_string($meta['disk'] ?? null) && $meta['disk'] !== ''
-            ? $meta['disk']
-            : (is_string(config('ocr.storage.temp_disk')) && config('ocr.storage.temp_disk') !== ''
-                ? (string) config('ocr.storage.temp_disk')
-                : 'local');
-        $scanPrefix = "anagnosis/scans/{$scanId}/";
+        $allowedDisks = $this->allowedDisks();
+        $configuredTempDisk = config('ocr.storage.temp_disk');
+        $fallbackTempDisk = is_string($configuredTempDisk) && trim($configuredTempDisk) !== ''
+            ? trim($configuredTempDisk)
+            : 'local';
+        $defaultDisk = is_string($meta['disk'] ?? null) && trim($meta['disk']) !== ''
+            ? trim($meta['disk'])
+            : $fallbackTempDisk;
+        $scanPrefix = "anagnosis/scans/{$scanId}/figures/";
 
         $figures = $meta['figures'] ?? null;
         if (is_array($figures)) {
@@ -127,10 +130,19 @@ final class StreamFigureAction
                 $disk = is_string($entry['disk'] ?? null) && trim($entry['disk']) !== ''
                     ? trim($entry['disk'])
                     : $defaultDisk;
+                if (! in_array($disk, $allowedDisks, true)) {
+                    return null;
+                }
+
                 $rawMime = $entry['mimeType'] ?? $entry['mime_type'] ?? 'image/png';
-                $mimeType = is_string($rawMime) && array_key_exists(strtolower(trim($rawMime)), self::ALLOWED_MIME_EXTENSIONS)
-                    ? strtolower(trim($rawMime))
-                    : 'image/png';
+                if (! is_string($rawMime)) {
+                    return null;
+                }
+
+                $mimeType = strtolower(trim($rawMime));
+                if (! array_key_exists($mimeType, self::ALLOWED_MIME_EXTENSIONS)) {
+                    return null;
+                }
 
                 return [
                     'disk' => $disk,
@@ -140,11 +152,35 @@ final class StreamFigureAction
             }
         }
 
+        if (! in_array($defaultDisk, $allowedDisks, true)) {
+            return null;
+        }
+
         return [
             'disk' => $defaultDisk,
-            'path' => "{$scanPrefix}figures/{$figureId}.png",
+            'path' => "{$scanPrefix}{$figureId}.png",
             'mimeType' => 'image/png',
         ];
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function allowedDisks(): array
+    {
+        $candidates = [
+            config('ocr.storage.temp_disk', 'local'),
+            config('ocr.storage.archive_disk', 'local'),
+        ];
+
+        $allowed = [];
+        foreach ($candidates as $candidate) {
+            if (is_string($candidate) && trim($candidate) !== '') {
+                $allowed[] = trim($candidate);
+            }
+        }
+
+        return $allowed !== [] ? array_values(array_unique($allowed)) : ['local'];
     }
 
     private function sanitizeScopedPath(string $rawPath, string $requiredPrefix): ?string

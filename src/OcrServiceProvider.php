@@ -130,6 +130,8 @@ class OcrServiceProvider extends PackageServiceProvider
 {
     public const string DEFAULT_AUDIT_GATE_BINDING = 'anagnosis.audit.default_gate';
 
+    public const string DEFAULT_REVIEW_GATE_BINDING = 'anagnosis.review.default_gate';
+
     public function configurePackage(Package $package): void
     {
         $package
@@ -559,6 +561,17 @@ class OcrServiceProvider extends PackageServiceProvider
     private function registerRateLimiters(): void
     {
         RateLimiter::for('ocr', static function (mixed $subject = null): Limit {
+            if ($subject instanceof DispatchOcrWebhook) {
+                $webhookMax = config('ocr.webhooks.rate_limit_per_minute', 60);
+                $webhookLimit = is_int($webhookMax) || is_numeric($webhookMax) ? max(1, (int) $webhookMax) : 60;
+                $host = parse_url($subject->url, PHP_URL_HOST);
+                $target = is_string($host) && $host !== ''
+                    ? strtolower($host)
+                    : ($subject->deliveryId !== '' ? $subject->deliveryId : $subject->event);
+
+                return Limit::perMinute($webhookLimit)->by('webhook:'.hash('sha256', $target));
+            }
+
             $max = config('ocr.limits.rate_limit_per_minute', 30);
             $limit = is_int($max) || is_numeric($max) ? max(1, (int) $max) : 30;
 
@@ -582,12 +595,6 @@ class OcrServiceProvider extends PackageServiceProvider
                 $key = $userId !== ''
                     ? 'user:'.$userId
                     : 'job:watch:'.$subject->driver;
-            } elseif ($subject instanceof DispatchOcrWebhook) {
-                $host = parse_url($subject->url, PHP_URL_HOST);
-                $target = is_string($host) && $host !== ''
-                    ? strtolower($host)
-                    : ($subject->deliveryId !== null && $subject->deliveryId !== '' ? $subject->deliveryId : $subject->event);
-                $key = 'webhook:'.hash('sha256', $target);
             } else {
                 $key = 'global';
             }
@@ -611,6 +618,20 @@ class OcrServiceProvider extends PackageServiceProvider
 
                 $this->app->instance(self::DEFAULT_AUDIT_GATE_BINDING, $defaultGate);
                 Gate::define('viewOcrAuditLogs', $defaultGate);
+            }
+
+            if (! Gate::has('reviewOcrExtractions')) {
+                $defaultReviewGate = function (?Authenticatable $user = null): bool {
+                    if ($user === null || (bool) config('ocr.templates.multi_tenant', false)) {
+                        return false;
+                    }
+
+                    // Fail closed outside local/testing unless the host defines an explicit gate.
+                    return $this->app->environment('local', 'testing');
+                };
+
+                $this->app->instance(self::DEFAULT_REVIEW_GATE_BINDING, $defaultReviewGate);
+                Gate::define('reviewOcrExtractions', $defaultReviewGate);
             }
         });
     }
