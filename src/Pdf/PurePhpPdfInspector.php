@@ -369,7 +369,7 @@ final class PurePhpPdfInspector
                 }
             }
 
-            if ($hasStream && $streamPos !== false) {
+            if ($hasStream) {
                 $dictionary = substr($bytes, $headerEnd, $streamPos - $headerEnd);
                 $streamData = null;
 
@@ -822,18 +822,14 @@ final class PurePhpPdfInspector
     private function decodePdfStringBytes(string $bytes): string
     {
         if (str_starts_with($bytes, "\xFE\xFF")) {
-            $utf8 = @mb_convert_encoding(substr($bytes, 2), 'UTF-8', 'UTF-16BE');
-
-            return is_string($utf8) ? $utf8 : '';
+            return @mb_convert_encoding(substr($bytes, 2), 'UTF-8', 'UTF-16BE');
         }
 
         if (mb_check_encoding($bytes, 'UTF-8')) {
             return $bytes;
         }
 
-        $converted = @mb_convert_encoding($bytes, 'UTF-8', 'Windows-1252');
-
-        return is_string($converted) ? $converted : $bytes;
+        return @mb_convert_encoding($bytes, 'UTF-8', 'Windows-1252');
     }
 
     /**

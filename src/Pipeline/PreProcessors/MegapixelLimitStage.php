@@ -32,10 +32,10 @@ final class MegapixelLimitStage implements PreProcessStage
             return $next($context->withStage('megapixel_limit', ['skipped' => true, 'reason' => 'unreadable_dimensions']));
         }
 
-        $origW = $info[0] ?? 0;
-        $origH = $info[1] ?? 0;
+        $origW = $info[0];
+        $origH = $info[1];
 
-        if (! is_int($origW) || ! is_int($origH) || $origW <= 0 || $origH <= 0) {
+        if ($origW <= 0 || $origH <= 0) {
             return $next($context->withStage('megapixel_limit', ['skipped' => true, 'reason' => 'invalid_dimensions']));
         }
 
@@ -137,14 +137,16 @@ final class MegapixelLimitStage implements PreProcessStage
             return false;
         } finally {
             if (is_object($imagick)) {
-                if (method_exists($imagick, 'clear')) {
-                    $imagick->clear();
-                }
+                $imagick->clear();
                 unset($imagick);
             }
         }
     }
 
+    /**
+     * @param  int<1, max>  $targetW
+     * @param  int<1, max>  $targetH
+     */
     private function downscaleWithGd(string $path, string $mimeType, int $targetW, int $targetH): bool
     {
         if (! extension_loaded('gd')) {

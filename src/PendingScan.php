@@ -66,7 +66,7 @@ final readonly class PendingScan
     {
         return $this->withOptions(new OcrOptions(
             profile: $this->options->profile,
-            languages: array_values($languages),
+            languages: $languages,
             pdfTextLayerMode: $this->options->pdfTextLayerMode,
             fixtureKey: $this->options->fixtureKey,
             maxPages: $this->options->maxPages,
@@ -296,7 +296,7 @@ final readonly class PendingScan
             deferred: $this->options->deferred,
             targetKey: $this->options->targetKey,
             templateId: $this->options->templateId,
-            pageNumbers: array_values($pageNumbers),
+            pageNumbers: $pageNumbers,
             region: $this->options->region,
             preprocessOverrides: $this->options->preprocessOverrides,
             userWordsPath: $this->options->userWordsPath,

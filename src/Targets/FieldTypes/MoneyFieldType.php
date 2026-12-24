@@ -214,7 +214,7 @@ final class MoneyFieldType implements OcrFieldType
 
     private function formatScale(string $canonical, int $scale): string
     {
-        if (function_exists('bcadd')) {
+        if (function_exists('bcadd') && is_numeric($canonical)) {
             return bcadd($canonical, '0', $scale);
         }
 
