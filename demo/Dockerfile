@@ -24,7 +24,6 @@ FROM php:8.4-cli-bookworm AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive \
     OMP_THREAD_LIMIT=1 \
-    COMPOSER_ALLOW_SUPERUSER=1 \
     APP_ENV=local
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -80,12 +79,6 @@ RUN set -eux; \
     test "$policy_found" -eq 1
 
 COPY --from=composer-bin /usr/bin/composer /usr/bin/composer
-COPY --from=node-base /usr/local/bin/node /usr/local/bin/node
-COPY --from=node-base /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
-RUN ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
-    && ln -sf /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
-    && npm install -g pnpm@12.30.1 \
-    && npm cache clean --force
 
 RUN groupadd --gid 1000 appuser \
     && useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash appuser
