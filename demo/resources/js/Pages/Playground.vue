@@ -31,14 +31,20 @@ defineOptions({ layout: DemoLayout })
 const {
   targets = [],
   pipelineTrace = null,
+  stageSnapshots,
   pipelineSnapshots = [],
   debugEnabled = false,
 } = defineProps<{
   targets?: readonly OcrTargetSchema[]
   pipelineTrace?: ExecutionTrace | null
+  stageSnapshots?: readonly PipelineStageSnapshot[]
   pipelineSnapshots?: readonly PipelineStageSnapshot[]
   debugEnabled?: boolean
 }>()
+
+const resolvedStageSnapshots = computed<readonly PipelineStageSnapshot[]>(() =>
+  stageSnapshots !== undefined ? stageSnapshots : pipelineSnapshots,
+)
 
 type MatchDecision = TemplateMatchResult['decision']
 
@@ -160,11 +166,27 @@ watch(
 
 // Pipeline Debug Inspector gating state
 const showPipelineInspector = shallowRef<boolean>(debugEnabled)
+const activePipelineTrace = shallowRef<ExecutionTrace | null>(pipelineTrace)
+const activeStageSnapshots = shallowRef<readonly PipelineStageSnapshot[]>(resolvedStageSnapshots.value)
 
 watch(
   () => debugEnabled,
   (next) => {
     showPipelineInspector.value = next
+  },
+)
+
+watch(
+  () => pipelineTrace,
+  (next) => {
+    activePipelineTrace.value = next
+  },
+)
+
+watch(
+  resolvedStageSnapshots,
+  (next) => {
+    activeStageSnapshots.value = next
   },
 )
 
@@ -185,6 +207,43 @@ const cameraStatus = shallowRef<string | null>(null)
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isDataLocality(value: unknown): value is ExecutionTrace['data_locality'] {
+  return (
+    value === 'browser' ||
+    value === 'local_server' ||
+    value === 'self_hosted' ||
+    value === 'external'
+  )
+}
+
+function isExecutionTrace(value: unknown): value is ExecutionTrace {
+  if (!isPlainRecord(value)) {
+    return false
+  }
+  const timings = value['stage_timings_ms']
+  return (
+    typeof value['engine'] === 'string' &&
+    typeof value['driver'] === 'string' &&
+    isDataLocality(value['data_locality']) &&
+    isPlainRecord(timings) &&
+    Object.values(timings).every((entry) => typeof entry === 'number' && Number.isFinite(entry)) &&
+    typeof value['cache_hit'] === 'boolean' &&
+    typeof value['retry_count'] === 'number'
+  )
+}
+
+function isPipelineStageSnapshotList(value: unknown): value is PipelineStageSnapshot[] {
+  return (
+    Array.isArray(value) &&
+    value.every(
+      (entry) =>
+        isPlainRecord(entry) &&
+        typeof entry['stage'] === 'string' &&
+        typeof entry['duration_ms'] === 'number',
+    )
+  )
 }
 
 function isTemplateMatchResult(value: unknown): value is TemplateMatchResult {
@@ -286,6 +345,15 @@ async function handleAnalyzeMatch(): Promise<void> {
 
     matchResult.value = parsed
     matchStatus.value = `Match decision: ${decisionBadgeLabel(parsed.decision)} (${formatScorePct(parsed.score)}).`
+
+    if (isPlainRecord(data) && data['debug_enabled'] === true) {
+      if (isExecutionTrace(data['trace'])) {
+        activePipelineTrace.value = data['trace']
+      }
+      if (isPipelineStageSnapshotList(data['stage_snapshots'])) {
+        activeStageSnapshots.value = data['stage_snapshots']
+      }
+    }
   } catch (cause) {
     if (isAbortError(cause)) {
       return
@@ -1193,9 +1261,9 @@ onBeforeUnmount(() => {
       </p>
 
       <OcrPipelineInspector
-        v-else-if="pipelineTrace"
-        :trace="pipelineTrace"
-        :stage-snapshots="pipelineSnapshots"
+        v-else-if="activePipelineTrace"
+        :trace="activePipelineTrace"
+        :stage-snapshots="activeStageSnapshots"
         :debug-enabled="showPipelineInspector"
       />
 
