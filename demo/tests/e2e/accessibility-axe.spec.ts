@@ -365,4 +365,153 @@ test.describe('Accessibility (axe-core WCAG 2.2 AA)', () => {
         await expect(dialog).not.toBeVisible()
         await expect(trigger).toBeFocused()
     })
+
+    async function deleteBatchWithCsrf(page: Page, batchId: string): Promise<void> {
+        const cookies = await page.context().cookies()
+        const xsrfCookie = cookies.find((cookie) => cookie.name === 'XSRF-TOKEN')
+        const headers: Record<string, string> = {
+            Accept: 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+        }
+        if (xsrfCookie) {
+            try {
+                headers['X-XSRF-TOKEN'] = decodeURIComponent(xsrfCookie.value)
+            } catch {
+                headers['X-XSRF-TOKEN'] = xsrfCookie.value
+            }
+        }
+        await page.request.delete(`/ocr/batches/${encodeURIComponent(batchId)}`, { headers })
+    }
+
+    async function expandPlaygroundV20Panels(page: Page): Promise<void> {
+        const inspector = page.getByRole('region', { name: 'Pipeline Inspector' })
+        await expect(inspector).toBeVisible()
+        await inspector.getByRole('button', { name: 'Show details', exact: true }).first().click()
+        await expect(inspector.getByRole('button', { name: 'Hide details', exact: true }).first()).toBeVisible()
+
+        const shareSection = page.getByRole('region', {
+            name: 'QR Mobile Handoff & Guest Drop Links',
+        })
+        const handoffPromise = page.waitForResponse(
+            (response) =>
+                response.url().includes('/ocr/handoff') &&
+                response.request().method() === 'POST',
+        )
+        await shareSection.getByRole('button', { name: 'Create mobile handoff link', exact: true }).click()
+        const handoffResponse = await handoffPromise
+        expect(handoffResponse.status()).toBe(201)
+        await expect(
+            shareSection.getByRole('textbox', { name: 'Signed URL (copy to open on mobile)', exact: true }),
+        ).toBeVisible()
+
+        await shareSection.getByRole('button', { name: 'Try Live Camera Capture', exact: true }).click()
+        const cameraSection = page.getByRole('region', { name: 'Camera capture' })
+        await expect(cameraSection).toBeVisible()
+        await expect(cameraSection.getByRole('alert')).toBeVisible()
+    }
+
+    async function seedBatchForFourEyesAudit(page: Page): Promise<string> {
+        const seedPromise = page.waitForResponse(
+            (response) =>
+                response.url().includes('/demo/batches/seed-sample') &&
+                response.request().method() === 'POST',
+        )
+        await page.getByRole('button', { name: 'Create sample batch (3 docs)', exact: true }).first().click()
+        const seedResponse = await seedPromise
+        expect(seedResponse.status()).toBe(201)
+        const payload = (await seedResponse.json()) as { batch_id?: string }
+        const batchId = typeof payload.batch_id === 'string' ? payload.batch_id : ''
+        expect(batchId).not.toBe('')
+        await page.waitForLoadState('networkidle')
+        await expect(page.getByRole('region', { name: 'Four-Eyes Dual Approval' })).toBeVisible()
+        return batchId
+    }
+
+    for (const scheme of ['light', 'dark'] as const) {
+        test(`/playground v2.0 inspector, share link card, and camera fallback have 0 critical/serious/moderate violations in ${scheme} mode`, async ({ page }) => {
+            await page.emulateMedia({ colorScheme: scheme })
+            await page.goto('/playground')
+            await page.waitForLoadState('networkidle')
+            await expect(page.getByRole('heading', { level: 1 })).toBeVisible()
+
+            if (scheme === 'dark') {
+                await ensureDarkMode(page)
+            }
+
+            await expandPlaygroundV20Panels(page)
+            await assertNoBlockingViolations(
+                page,
+                `/playground v2.0 expanded panels (${scheme})`,
+            )
+        })
+
+        test(`/batch with Four-Eyes Dual Approval panel active has 0 critical/serious/moderate violations in ${scheme} mode`, async ({ page }) => {
+            await page.emulateMedia({ colorScheme: scheme })
+            await page.goto('/batch')
+            await page.waitForLoadState('networkidle')
+            await expect(page.getByRole('heading', { level: 1 })).toBeVisible()
+
+            if (scheme === 'dark') {
+                await ensureDarkMode(page)
+            }
+
+            const batchId = await seedBatchForFourEyesAudit(page)
+            try {
+                await assertNoBlockingViolations(
+                    page,
+                    `/batch Four-Eyes Dual Approval active (${scheme})`,
+                )
+            } finally {
+                await deleteBatchWithCsrf(page, batchId)
+            }
+        })
+
+        test(`/quick-scan with extended export controls and handoff card has 0 critical/serious/moderate violations in ${scheme} mode`, async ({ page }) => {
+            await page.emulateMedia({ colorScheme: scheme })
+            await page.goto('/quick-scan')
+            await page.waitForLoadState('networkidle')
+            await expect(page.getByRole('heading', { level: 1 })).toBeVisible()
+
+            if (scheme === 'dark') {
+                await ensureDarkMode(page)
+            }
+
+            await expect(page.getByRole('heading', { name: 'All export formats (14)', exact: true })).toBeVisible()
+            const handoffPromise = page.waitForResponse(
+                (response) =>
+                    response.url().includes('/ocr/handoff') &&
+                    response.request().method() === 'POST',
+            )
+            await page.getByRole('button', { name: 'Scan from mobile', exact: true }).click()
+            const handoffResponse = await handoffPromise
+            expect(handoffResponse.status()).toBe(201)
+            await expect(
+                page.getByRole('textbox', { name: 'Signed mobile handoff URL', exact: true }),
+            ).toBeVisible()
+
+            await assertNoBlockingViolations(
+                page,
+                `/quick-scan v2.0 extended exports & handoff (${scheme})`,
+            )
+        })
+
+        test(`/importer with Read Aloud controls has 0 critical/serious/moderate violations in ${scheme} mode`, async ({ page }) => {
+            await page.emulateMedia({ colorScheme: scheme })
+            await page.goto('/importer')
+            await page.waitForLoadState('networkidle')
+            await expect(page.getByRole('heading', { level: 1 })).toBeVisible()
+
+            if (scheme === 'dark') {
+                await ensureDarkMode(page)
+            }
+
+            await expect(
+                page.getByRole('region', { name: 'Voice read-aloud proofreading' }),
+            ).toBeVisible()
+            await assertNoBlockingViolations(
+                page,
+                `/importer v2.0 Read Aloud controls (${scheme})`,
+            )
+        })
+    }
 })
