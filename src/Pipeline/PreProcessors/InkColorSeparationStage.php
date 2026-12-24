@@ -219,6 +219,10 @@ final class InkColorSeparationStage implements PreProcessStage
 
     private function createWhiteCanvas(int $width, int $height): ?\GdImage
     {
+        if ($width < 1 || $height < 1) {
+            return null;
+        }
+
         $canvas = imagecreatetruecolor($width, $height);
         if (! $canvas instanceof \GdImage) {
             return null;

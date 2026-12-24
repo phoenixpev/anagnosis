@@ -6,6 +6,7 @@ namespace Phoenixpev\Anagnosis\Pipeline\Layout;
 
 use Phoenixpev\Anagnosis\Data\BoundingBox;
 use Phoenixpev\Anagnosis\Data\OcrPageResult;
+use Phoenixpev\Anagnosis\Data\OcrWord;
 
 /**
  * Detects 90-degree / 270-degree rotated narrow vertical text strips from OCR geometry
@@ -295,7 +296,7 @@ final class VerticalBlockRecovery
     }
 
     /**
-     * @param  non-empty-list<\Phoenixpev\Anagnosis\Data\OcrWord>  $words
+     * @param  non-empty-list<OcrWord>  $words
      * @return array{bbox: BoundingBox, orientation_degrees: 90|270, source: 'ocr', text: string, confidence: float}
      */
     private function buildCluster(array $words): array

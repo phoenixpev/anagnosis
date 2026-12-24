@@ -205,7 +205,7 @@ final class PostcodeEnrichmentResolver implements EnrichmentResolver
                 return $uk;
             }
 
-            if (strlen($compact) === 9 && preg_match(self::US_PATTERN, $compact, $m) === 1) {
+            if (strlen($compact) === 9 && preg_match(self::US_PATTERN, $compact, $m) === 1 && isset($m[2])) {
                 return [
                     'normalized' => $m[1].'-'.$m[2],
                     'country' => 'US',
