@@ -58,12 +58,15 @@ final class FileSecurityValidator
         'application/pdf' => 'pdf',
     ];
 
+    private readonly ?Container $container;
+
     private readonly PurePhpPdfInspector $pdfInspector;
 
     public function __construct(
         ?Container $container = null,
         ?PurePhpPdfInspector $pdfInspector = null,
     ) {
+        $this->container = ($container === null || $container === ActiveContainer::getInstance()) ? null : $container;
         $this->pdfInspector = $pdfInspector ?? new PurePhpPdfInspector;
     }
 
@@ -271,7 +274,7 @@ final class FileSecurityValidator
             );
         }
 
-        $scanner = ActiveContainer::getInstance()->make($hook);
+        $scanner = ($this->container ?? ActiveContainer::getInstance())->make($hook);
 
         if (! $scanner instanceof AntivirusScanner) {
             throw new SecurityViolationException(

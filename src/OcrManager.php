@@ -166,10 +166,7 @@ class OcrManager
 
         $container = $this->activeContainer();
         if ($container->resolved(DatabaseWorkspaceStore::class)) {
-            $store = $container->make(DatabaseWorkspaceStore::class);
-            if ($store instanceof DatabaseWorkspaceStore) {
-                $store->flush();
-            }
+            $container->make(DatabaseWorkspaceStore::class)->flush();
         }
     }
 

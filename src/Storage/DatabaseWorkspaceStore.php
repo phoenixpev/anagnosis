@@ -170,7 +170,7 @@ final class DatabaseWorkspaceStore implements WorkspaceStore
         ];
 
         foreach ($metadata as $key => $value) {
-            if (is_string($key) && ! array_key_exists($key, $rehydrated)) {
+            if (! array_key_exists($key, $rehydrated)) {
                 $rehydrated[$key] = $value;
             }
         }

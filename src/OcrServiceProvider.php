@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace Phoenixpev\Anagnosis;
 
 use Illuminate\Cache\RateLimiting\Limit;
-use Illuminate\Container\Container as ConcreteContainer;
 use Illuminate\Contracts\Auth\Authenticatable;
 use Illuminate\Contracts\Cache\Factory as CacheFactory;
 use Illuminate\Contracts\Container\Container;
@@ -386,8 +385,8 @@ class OcrServiceProvider extends PackageServiceProvider
             if ($container->resolved(BinaryLocator::class)) {
                 $container->make(BinaryLocator::class)->flush();
             }
-            if ($container->resolved(OcrTargetRegistry::class) && $container instanceof ConcreteContainer) {
-                $container->forgetInstance(OcrTargetRegistry::class);
+            if ($container->resolved(OcrTargetRegistry::class)) {
+                $container->make(OcrTargetRegistry::class)->flush();
             }
         };
 

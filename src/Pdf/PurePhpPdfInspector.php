@@ -459,7 +459,6 @@ final class PurePhpPdfInspector
                 break;
             }
 
-            $hasStream = false;
             $streamPos = false;
             $dataStart = 0;
             $searchCursor = $headerEnd;
@@ -476,13 +475,11 @@ final class PurePhpPdfInspector
 
                 if ($validStart && $afterStream < $length) {
                     if ($bytes[$afterStream] === "\r" && ($afterStream + 1 < $length) && $bytes[$afterStream + 1] === "\n") {
-                        $hasStream = true;
                         $streamPos = $candidate;
                         $dataStart = $afterStream + 2;
                         break;
                     }
                     if ($bytes[$afterStream] === "\n" || $bytes[$afterStream] === "\r") {
-                        $hasStream = true;
                         $streamPos = $candidate;
                         $dataStart = $afterStream + 1;
                         break;
@@ -492,7 +489,7 @@ final class PurePhpPdfInspector
                 $searchCursor = $afterStream;
             }
 
-            if ($hasStream && $streamPos !== false) {
+            if ($streamPos !== false) {
                 $dictionary = substr($bytes, $headerEnd, $streamPos - $headerEnd);
                 $skipStreamCopy = $this->isNonContentObject($dictionary);
                 $streamData = null;

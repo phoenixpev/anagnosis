@@ -252,6 +252,11 @@ abstract class OcrTarget
         return $this;
     }
 
+    public function hasCustomAuthorizeHandler(): bool
+    {
+        return $this->authorizeHandler !== null;
+    }
+
     public function isAuthorized(?Authenticatable $user, ?Model $existingModel = null, string $ability = 'create'): bool
     {
         if (is_bool($this->authorizeHandler)) {

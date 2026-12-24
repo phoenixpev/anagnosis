@@ -149,18 +149,23 @@ final class BelongsToResolver
             $pattern = '%'.$escaped.'%';
 
             $builder->where(static function (Builder $sub) use ($searchColumns, $pattern): void {
-                $grammar = $sub->getQuery()->getGrammar();
+                $query = $sub->getQuery();
+                $grammar = $query->getGrammar();
+                $wheres = [];
+                $bindings = [];
 
                 foreach ($searchColumns as $index => $column) {
                     $wrapped = $grammar->wrap($column);
-                    $sql = "LOWER({$wrapped}) LIKE ? ESCAPE '!'";
-
-                    if ($index === 0) {
-                        $sub->whereRaw($sql, [$pattern]);
-                    } else {
-                        $sub->orWhereRaw($sql, [$pattern]);
-                    }
+                    $wheres[] = [
+                        'type' => 'raw',
+                        'sql' => "LOWER({$wrapped}) LIKE ? ESCAPE '!'",
+                        'boolean' => $index === 0 ? 'and' : 'or',
+                    ];
+                    $bindings[] = $pattern;
                 }
+
+                // Append raw entries via mergeWheres so grammar-wrapped columns keep bound ESCAPE '!' semantics.
+                $query->mergeWheres($wheres, $bindings);
             });
         }
 
@@ -351,9 +356,7 @@ final class BelongsToResolver
                 'allow_create' => $relation->allowsCreate(),
                 'create_payload' => null,
                 'exists_rule' => $existsRule,
-                'error' => ($selectedId === null && $relation->isRequired())
-                ? "The {$relation->getLabel()} relation is required."
-                : null,
+                'error' => null,
             ];
         }
 
@@ -394,9 +397,7 @@ final class BelongsToResolver
             'allow_create' => $relation->allowsCreate(),
             'create_payload' => null,
             'exists_rule' => $existsRule,
-            'error' => ($selectedId === null && $relation->isRequired())
-                ? "The {$relation->getLabel()} relation is required."
-                : null,
+            'error' => null,
         ];
     }
 
@@ -508,9 +509,7 @@ final class BelongsToResolver
             'allow_create' => true,
             'create_payload' => $payload,
             'exists_rule' => $existsRule,
-            'error' => ($selectedId === null && $relation->isRequired())
-                ? "The {$relation->getLabel()} relation is required."
-                : null,
+            'error' => null,
         ];
     }
 

@@ -49,10 +49,7 @@ final class GetTargetSchemaAction
 
     private function canUpdate(OcrTarget $target, ?Authenticatable $user): bool
     {
-        $authorizeProperty = new \ReflectionProperty(OcrTarget::class, 'authorizeHandler');
-        $hasCustomHandler = $authorizeProperty->getValue($target) !== null;
-
-        if (! $hasCustomHandler) {
+        if (! $target->hasCustomAuthorizeHandler()) {
             $modelClass = $target->getModelClass();
             $container = Container::getInstance();
 
