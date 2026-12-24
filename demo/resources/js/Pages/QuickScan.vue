@@ -3,6 +3,8 @@ import { Head, Link, router, usePage } from '@inertiajs/vue3'
 import {
   DEFAULT_OCR_PREFIX,
   OcrApiError,
+  defaultQuadForRect,
+  dewarpImageFromUrl,
   isAbortError,
   joinOcrUrl,
   ocrFetch,
@@ -19,6 +21,7 @@ import type {
   ExportFormat,
   OcrProfile,
   ProvenanceEntry,
+  QuadPoints,
   SavedPrompt,
   ScanResponse,
 } from '@phoenixpev/anagnosis'
@@ -199,10 +202,20 @@ interface ReocrResultSummary {
   note: string | null
 }
 
+interface PreprocessPreviewApiResponse {
+  after_preview_url?: string | null
+  before_score?: number | null
+  after_score?: number | null
+  confidence_delta?: number | null
+}
+
 const isReocringRegion = shallowRef(false)
 const reocrResultSummary = shallowRef<ReocrResultSummary | null>(null)
 const reocrCopyState = shallowRef<'idle' | 'copied' | 'failed'>('idle')
 const reocrActionFeedback = shallowRef<string | null>(null)
+const originalPreviewUrlsByPage = ref<Record<string, string>>({})
+const dewarpedPreviewUrlsByPage = ref<Record<string, string>>({})
+const isDewarping = shallowRef(false)
 
 const QUICK_FILL_LABELS: Readonly<Record<string, string>> = {
   name: 'Name',
@@ -253,6 +266,9 @@ let revokeManagedPdfPreviews: (() => void) | null = null
 let reocrAbortController: AbortController | null = null
 let reocrRequestSeq = 0
 let reocrCopyTimer: ReturnType<typeof setTimeout> | null = null
+let dewarpAbortController: AbortController | null = null
+let dewarpRequestSeq = 0
+const managedDewarpBlobUrls = new Set<string>()
 let handoffAbortController: AbortController | null = null
 let exportAbortController: AbortController | null = null
 let revokeDownloadTimer: ReturnType<typeof setTimeout> | null = null
@@ -365,6 +381,10 @@ const quickFillEntries = computed(() =>
 const quickFillProvenanceCount = computed(() => Object.keys(quickFillProvenance.value).length)
 
 const reocrHasText = computed(() => (reocrResultSummary.value?.text.trim().length ?? 0) > 0)
+
+const isActivePageDewarped = computed(() =>
+  Boolean(dewarpedPreviewUrlsByPage.value[String(activePage.value)]),
+)
 
 const hasSamples = computed(() => demoState.value.samples.length > 0)
 
@@ -608,6 +628,282 @@ function resetReocrState(): void {
   clearReocrCopyFeedback()
   isReocringRegion.value = false
   reocrResultSummary.value = null
+}
+
+function revokeManagedDewarpBlobUrl(url: string | undefined): void {
+  if (url !== undefined && managedDewarpBlobUrls.has(url)) {
+    URL.revokeObjectURL(url)
+    managedDewarpBlobUrls.delete(url)
+  }
+}
+
+function cancelPendingDewarp(): void {
+  dewarpRequestSeq += 1
+  dewarpAbortController?.abort()
+  dewarpAbortController = null
+  isDewarping.value = false
+}
+
+function resetDewarpState(): void {
+  cancelPendingDewarp()
+  for (const url of managedDewarpBlobUrls) {
+    URL.revokeObjectURL(url)
+  }
+  managedDewarpBlobUrls.clear()
+  originalPreviewUrlsByPage.value = {}
+  dewarpedPreviewUrlsByPage.value = {}
+}
+
+async function applyClientDewarpForPage(
+  sourceUrl: string,
+  pageKey: string,
+  requestScanId: string,
+  mode: 'auto_book' | 'perspective',
+  quad: QuadPoints | null,
+  seq: number,
+  signal: AbortSignal,
+): Promise<void> {
+  const result = await dewarpImageFromUrl(
+    sourceUrl,
+    mode === 'auto_book'
+      ? { mode: 'auto_book', maxSide: 1800 }
+      : { mode: 'perspective', quad: quad ?? defaultQuadForRect(1, 1), maxSide: 1800 },
+  )
+
+  if (
+    seq !== dewarpRequestSeq ||
+    signal.aborted ||
+    activeScan.value?.scan_id !== requestScanId
+  ) {
+    URL.revokeObjectURL(result.previewUrl)
+    return
+  }
+
+  const prevDewarpedUrl = dewarpedPreviewUrlsByPage.value[pageKey]
+  if (prevDewarpedUrl !== undefined && prevDewarpedUrl !== result.previewUrl) {
+    revokeManagedDewarpBlobUrl(prevDewarpedUrl)
+  }
+  managedDewarpBlobUrls.add(result.previewUrl)
+  dewarpedPreviewUrlsByPage.value = {
+    ...dewarpedPreviewUrlsByPage.value,
+    [pageKey]: result.previewUrl,
+  }
+
+  const currentScan = activeScan.value
+  if (currentScan !== null) {
+    activeScan.value = {
+      ...currentScan,
+      preview_urls: {
+        ...currentScan.preview_urls,
+        [pageKey]: result.previewUrl,
+      },
+    }
+  }
+
+  if (mode === 'auto_book' && 'applied' in result) {
+    statusMessage.value = result.applied
+      ? `Applied book-curve dewarp (max shift ${Math.round(result.maxShiftPx)} px).`
+      : 'Page appears flat — no curve shift needed.'
+  } else {
+    statusMessage.value = 'Perspective dewarp applied.'
+  }
+}
+
+async function handleSplitViewDewarpApply(payload: {
+  page: number
+  mode: 'auto_book' | 'perspective'
+  quad: QuadPoints | null
+  profile: OcrProfile
+}): Promise<void> {
+  const scan = activeScan.value
+  if (scan === null) {
+    return
+  }
+
+  const pageNumber = payload.page
+  const pageKey = String(pageNumber)
+  const requestScanId = scan.scan_id
+  const existingOriginal = originalPreviewUrlsByPage.value[pageKey]
+  const currentUrl =
+    scan.preview_urls[pageKey] ?? (pageNumber === 1 ? localPreviewUrl.value : null)
+  const sourceUrl = existingOriginal ?? currentUrl
+
+  if (sourceUrl === null || sourceUrl.length === 0) {
+    localError.value = `No preview image available to dewarp page ${pageNumber}.`
+    statusMessage.value = null
+    return
+  }
+
+  if (existingOriginal === undefined) {
+    originalPreviewUrlsByPage.value = {
+      ...originalPreviewUrlsByPage.value,
+      [pageKey]: sourceUrl,
+    }
+  }
+
+  dewarpRequestSeq += 1
+  const seq = dewarpRequestSeq
+  dewarpAbortController?.abort()
+  const controller = new AbortController()
+  dewarpAbortController = controller
+
+  isDewarping.value = true
+  localError.value = null
+  statusMessage.value =
+    payload.mode === 'auto_book'
+      ? `Applying book-curve dewarp on page ${pageNumber}...`
+      : `Applying perspective dewarp on page ${pageNumber}...`
+
+  const canUseServer =
+    requestScanId.length > 0 &&
+    scan.result?.trace.driver !== 'browser_wasm' &&
+    !sourceUrl.startsWith('blob:')
+
+  try {
+    if (canUseServer) {
+      const bodyPayload: Record<string, unknown> = {
+        page: pageNumber,
+        profile: payload.profile,
+        ...(payload.quad !== null ? { quad: payload.quad } : {}),
+      }
+      const { data } = await ocrFetchJson<PreprocessPreviewApiResponse>(
+        joinOcrUrl(
+          DEFAULT_OCR_PREFIX,
+          `/scans/${encodeURIComponent(requestScanId)}/preprocess-preview`,
+        ),
+        {
+          method: 'POST',
+          signal: controller.signal,
+          body: JSON.stringify(bodyPayload),
+        },
+      )
+
+      if (
+        seq !== dewarpRequestSeq ||
+        controller.signal.aborted ||
+        activeScan.value?.scan_id !== requestScanId
+      ) {
+        return
+      }
+
+      if (typeof data.after_preview_url === 'string' && data.after_preview_url.length > 0) {
+        const prevDewarpedUrl = dewarpedPreviewUrlsByPage.value[pageKey]
+        if (prevDewarpedUrl !== undefined && prevDewarpedUrl !== data.after_preview_url) {
+          revokeManagedDewarpBlobUrl(prevDewarpedUrl)
+        }
+        dewarpedPreviewUrlsByPage.value = {
+          ...dewarpedPreviewUrlsByPage.value,
+          [pageKey]: data.after_preview_url,
+        }
+        const currentScan = activeScan.value
+        if (currentScan !== null) {
+          activeScan.value = {
+            ...currentScan,
+            preview_urls: {
+              ...currentScan.preview_urls,
+              [pageKey]: data.after_preview_url,
+            },
+          }
+        }
+        statusMessage.value =
+          payload.mode === 'auto_book'
+            ? 'Applied book-curve dewarp.'
+            : 'Perspective dewarp applied.'
+        return
+      }
+    }
+
+    await applyClientDewarpForPage(
+      sourceUrl,
+      pageKey,
+      requestScanId,
+      payload.mode,
+      payload.quad,
+      seq,
+      controller.signal,
+    )
+  } catch (cause) {
+    if (
+      isAbortError(cause) ||
+      seq !== dewarpRequestSeq ||
+      controller.signal.aborted ||
+      activeScan.value?.scan_id !== requestScanId
+    ) {
+      return
+    }
+
+    const isPreviewNotFound =
+      cause instanceof OcrApiError &&
+      (cause.status === 404 || cause.code === 'preview_not_found')
+
+    if (isPreviewNotFound) {
+      try {
+        await applyClientDewarpForPage(
+          sourceUrl,
+          pageKey,
+          requestScanId,
+          payload.mode,
+          payload.quad,
+          seq,
+          controller.signal,
+        )
+        return
+      } catch (fallbackCause) {
+        if (
+          isAbortError(fallbackCause) ||
+          seq !== dewarpRequestSeq ||
+          controller.signal.aborted ||
+          activeScan.value?.scan_id !== requestScanId
+        ) {
+          return
+        }
+        localError.value =
+          fallbackCause instanceof Error ? fallbackCause.message : 'Client-side dewarp failed.'
+        statusMessage.value = null
+        return
+      }
+    }
+
+    localError.value = cause instanceof Error ? cause.message : 'Failed to dewarp page preview.'
+    statusMessage.value = null
+  } finally {
+    if (seq === dewarpRequestSeq) {
+      dewarpAbortController = null
+      isDewarping.value = false
+    }
+  }
+}
+
+function handleSplitViewDewarpRevert(payload: { page: number }): void {
+  const pageKey = String(payload.page)
+  cancelPendingDewarp()
+
+  const originalUrl = originalPreviewUrlsByPage.value[pageKey]
+  const dewarpedUrl = dewarpedPreviewUrlsByPage.value[pageKey]
+  if (dewarpedUrl !== undefined) {
+    revokeManagedDewarpBlobUrl(dewarpedUrl)
+  }
+
+  const nextDewarped = { ...dewarpedPreviewUrlsByPage.value }
+  delete nextDewarped[pageKey]
+  dewarpedPreviewUrlsByPage.value = nextDewarped
+
+  const nextOriginals = { ...originalPreviewUrlsByPage.value }
+  delete nextOriginals[pageKey]
+  originalPreviewUrlsByPage.value = nextOriginals
+
+  const scan = activeScan.value
+  if (scan !== null && originalUrl !== undefined) {
+    activeScan.value = {
+      ...scan,
+      preview_urls: {
+        ...scan.preview_urls,
+        [pageKey]: originalUrl,
+      },
+    }
+  }
+
+  statusMessage.value = `Reverted page ${payload.page} to original preview.`
 }
 
 function resolveRegionPreviewUrl(scan: ScanResponse, pageNumber: number): string | null {
@@ -1019,12 +1315,17 @@ watch(
   () => activeScan.value?.scan_id,
   (nextId) => {
     resetReocrState()
+    resetDewarpState()
     if (nextId !== undefined) {
       activePage.value = 1
     }
     aiDiffHunks.value = []
   },
 )
+
+watch(activePage, () => {
+  cancelPendingDewarp()
+})
 
 watch(
   isAiPanelVisible,
@@ -1088,6 +1389,7 @@ async function loadSample(sample: DemoSampleItem): Promise<void> {
     sampleAbortController.abort()
   }
   resetReocrState()
+  resetDewarpState()
   ocr.cancel()
   pdfPassword.value = ''
   samplePasswordError.value = null
@@ -1247,6 +1549,7 @@ function handleScanned(scan: ScanResponse): void {
   samplePasswordError.value = null
   passwordTriggerSampleId = null
   resetReocrState()
+  resetDewarpState()
   ocr.cancel()
   clearManagedPdfPreviews()
   if (Object.keys(scan.preview_urls).length === 0) {
@@ -1618,6 +1921,7 @@ onBeforeUnmount(() => {
     handoffCopyTimer = null
   }
   resetReocrState()
+  resetDewarpState()
   clearManagedPdfPreviews()
   revokeDownloadUrl()
   revokeLocalPreview()
@@ -2164,9 +2468,14 @@ onBeforeUnmount(() => {
         :editable="true"
         :show-heatmap="true"
         :active-page="activePage"
+        :dewarp-enabled="true"
+        :is-dewarping="isDewarping"
+        :is-dewarped="isActivePageDewarped"
         @update:active-page="activePage = $event"
         @update:text="handleTextUpdate"
         @reocr-region="handleReocrRegion"
+        @dewarp-apply="handleSplitViewDewarpApply"
+        @dewarp-revert="handleSplitViewDewarpRevert"
         @save-as-template="handleSaveAsTemplate"
         @export="handleExport"
       />

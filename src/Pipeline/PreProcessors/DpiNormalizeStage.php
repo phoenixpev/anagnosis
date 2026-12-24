@@ -123,12 +123,51 @@ final class DpiNormalizeStage implements PreProcessStage
             }
         }
 
+        $limitBytes = $this->parseMemoryLimitBytes(ini_get('memory_limit'));
+        if ($limitBytes !== null) {
+            // Reserve framework + zlib PNG encoder headroom; budget 16 B/px for dual GD truecolor buffers.
+            $reserveBytes = 56 * 1024 * 1024;
+            $safeMp = max(1, (int) floor(($limitBytes - $reserveBytes) / 16_000_000));
+            $configuredMax = min($configuredMax, $safeMp);
+        }
+
         $override = $context->overrides['max_megapixels'] ?? null;
         if (is_int($override) || is_numeric($override)) {
             return max(1, min($configuredMax, (int) $override));
         }
 
         return $configuredMax;
+    }
+
+    private function parseMemoryLimitBytes(string|false $raw): ?int
+    {
+        if ($raw === false) {
+            return null;
+        }
+
+        $trimmed = trim($raw);
+        if ($trimmed === '' || $trimmed === '-1') {
+            return null;
+        }
+
+        if (preg_match('/^(\d+)\s*([KMG])?$/i', $trimmed, $matches) !== 1) {
+            return null;
+        }
+
+        $unit = strtolower($matches[2] ?? '');
+        $multiplier = match ($unit) {
+            'k' => 1024,
+            'm' => 1024 * 1024,
+            'g' => 1024 * 1024 * 1024,
+            default => 1,
+        };
+
+        $value = (int) $matches[1];
+        if ($value <= 0 || $value > intdiv(PHP_INT_MAX, $multiplier)) {
+            return null;
+        }
+
+        return $value * $multiplier;
     }
 
     private function saveImage(\GdImage $image, string $path, string $mimeType): bool

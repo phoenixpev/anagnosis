@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use Phoenixpev\Anagnosis\Data\PageImageContext;
 use Phoenixpev\Anagnosis\Pipeline\PreProcessors\BookSpineCurvatureStage;
+use Phoenixpev\Anagnosis\Pipeline\PreProcessors\DpiNormalizeStage;
 
 function createBookStageTempDir(): string
 {
@@ -232,6 +233,83 @@ it('safely skips images smaller than 80x80', function (): void {
         expect($out->metadata['applied'] ?? null)->toBeFalse();
         expect($out->metadata['reason'] ?? null)->toBe('too_small');
         expect(file_get_contents($path))->toBe($before);
+    } finally {
+        removeBookStageTempDir($dir);
+    }
+});
+
+it('respects max_megapixels override in DpiNormalizeStage when upscaling a 1200x1600 scan', function (): void {
+    $dir = createBookStageTempDir();
+    $stage = new DpiNormalizeStage;
+
+    try {
+        $path = $dir.'/page-1200x1600.png';
+        $img = imagecreatetruecolor(1200, 1600);
+        expect($img)->toBeInstanceOf(GdImage::class);
+        $bg = imagecolorallocate($img, 255, 255, 255);
+        imagefilledrectangle($img, 0, 0, 1199, 1599, (int) $bg);
+        imageresolution($img, 96, 96);
+        imagepng($img, $path, 6);
+        unset($img);
+
+        $context = new PageImageContext(
+            pageNumber: 1,
+            imagePath: $path,
+            mimeType: 'image/png',
+            widthPx: 1200,
+            heightPx: 1600,
+            dpi: 300,
+            overrides: ['max_megapixels' => 4],
+        );
+
+        $out = $stage->handle($context, static fn (PageImageContext $ctx): PageImageContext => $ctx);
+
+        expect($out->widthPx)->toBe(1200);
+        expect($out->heightPx)->toBe(1600);
+        expect($out->metadata['dpi_normalize'] ?? null)->toMatchArray([
+            'source_dpi' => 96,
+            'target_dpi' => 300,
+            'upscaled' => false,
+            'width' => 1200,
+            'height' => 1600,
+        ]);
+
+        $info = getimagesize($path);
+        expect($info)->toBeArray();
+        expect($info[0])->toBe(1200);
+        expect($info[1])->toBe(1600);
+
+        // Smaller low-res image whose upscaled candidate fits within 4 MP still upscales.
+        $smallPath = $dir.'/page-800x600.png';
+        $smallImg = imagecreatetruecolor(800, 600);
+        expect($smallImg)->toBeInstanceOf(GdImage::class);
+        $smallBg = imagecolorallocate($smallImg, 255, 255, 255);
+        imagefilledrectangle($smallImg, 0, 0, 799, 599, (int) $smallBg);
+        imageresolution($smallImg, 96, 96);
+        imagepng($smallImg, $smallPath, 6);
+        unset($smallImg);
+
+        $smallContext = new PageImageContext(
+            pageNumber: 1,
+            imagePath: $smallPath,
+            mimeType: 'image/png',
+            widthPx: 800,
+            heightPx: 600,
+            dpi: 300,
+            overrides: ['max_megapixels' => 4],
+        );
+
+        $smallOut = $stage->handle($smallContext, static fn (PageImageContext $ctx): PageImageContext => $ctx);
+
+        expect($smallOut->widthPx)->toBe(2000);
+        expect($smallOut->heightPx)->toBe(1500);
+        expect($smallOut->metadata['dpi_normalize'] ?? null)->toMatchArray([
+            'source_dpi' => 96,
+            'target_dpi' => 300,
+            'upscaled' => true,
+            'width' => 2000,
+            'height' => 1500,
+        ]);
     } finally {
         removeBookStageTempDir($dir);
     }

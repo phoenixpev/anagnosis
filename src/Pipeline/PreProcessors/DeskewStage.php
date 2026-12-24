@@ -38,6 +38,7 @@ final class DeskewStage implements PreProcessStage
         }
 
         $src = @imagecreatefromstring($bytes);
+        unset($bytes);
         if (! $src instanceof \GdImage) {
             return $next($context->withStage('deskew', ['applied' => false, 'reason' => 'decode_failed']));
         }

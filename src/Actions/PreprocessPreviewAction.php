@@ -83,22 +83,30 @@ final class PreprocessPreviewAction
             ? $meta['disk']
             : $preview['disk'];
 
+        $existingMaxMp = is_numeric($overrides['max_megapixels'] ?? null)
+            ? (int) $overrides['max_megapixels']
+            : 4;
+        $effectiveOverrides = $overrides;
+        $effectiveOverrides['max_megapixels'] = max(1, min(4, $existingMaxMp));
+
         /** @var array{bytes: string, width: int, height: int, before_score: int, after_score: int, applied_stages: list<string>} $outcome */
         $outcome = $this->scratchFiles->withWorkspace(function (string $workspace) use (
-            $originalBytes,
+            &$originalBytes,
             $preview,
             $safePage,
             $resolvedProfile,
-            $overrides,
+            $effectiveOverrides,
         ): array {
             $beforePath = $workspace.DIRECTORY_SEPARATOR.'before.png';
             $afterPath = $workspace.DIRECTORY_SEPARATOR.'after.png';
 
             file_put_contents($beforePath, $originalBytes, LOCK_EX);
             file_put_contents($afterPath, $originalBytes, LOCK_EX);
+            // Clear the shared buffer before GD allocates full-resolution images.
+            $originalBytes = '';
 
             $beforeReport = $this->qualityAdvisor->analyze($beforePath);
-            $manualStages = $this->applyManualTransforms($afterPath, $overrides);
+            $manualStages = $this->applyManualTransforms($afterPath, $effectiveOverrides);
 
             $dimensions = @getimagesize($afterPath);
             $width = is_array($dimensions) ? $dimensions[0] : $preview['widthPx'];
@@ -111,7 +119,7 @@ final class PreprocessPreviewAction
                 widthPx: max(1, $width),
                 heightPx: max(1, $height),
                 profile: $resolvedProfile,
-                overrides: $overrides,
+                overrides: $effectiveOverrides,
             );
 
             $processed = $this->pipeline->process($context);
