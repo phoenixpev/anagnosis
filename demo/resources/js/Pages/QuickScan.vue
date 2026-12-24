@@ -2,6 +2,7 @@
 import { Head, Link, router, usePage } from '@inertiajs/vue3'
 import {
   DEFAULT_OCR_PREFIX,
+  OcrApiError,
   isAbortError,
   joinOcrUrl,
   ocrFetch,
@@ -168,6 +169,11 @@ const ocr = useOcr({
   profile: (inertiaCapabilities.value.defaultProfile || 'balanced') as OcrProfile,
 })
 
+const regionBrowserOcr = useOcr({
+  prefix: DEFAULT_OCR_PREFIX,
+  driver: 'browser_wasm',
+})
+
 const ocrCapabilities = shallowRef<CapabilitiesPayload | null>(null)
 const selectedFiles = ref<File[]>([])
 const activeScan = shallowRef<ScanResponse | null>(null)
@@ -182,14 +188,19 @@ const localError = shallowRef<string | null>(null)
 const statusMessage = shallowRef<string | null>(null)
 const exportingFormat = shallowRef<ExportFormat | null>(null)
 const localPreviewUrl = shallowRef<string | null>(null)
-const isReocringRegion = shallowRef(false)
-const reocrResultSummary = shallowRef<{
+interface ReocrResultSummary {
   page: number
   text: string
   confidence: number
   durationMs: number
   driver: string
-} | null>(null)
+  note: string | null
+}
+
+const isReocringRegion = shallowRef(false)
+const reocrResultSummary = shallowRef<ReocrResultSummary | null>(null)
+const reocrCopyState = shallowRef<'idle' | 'copied' | 'failed'>('idle')
+const reocrActionFeedback = shallowRef<string | null>(null)
 
 const QUICK_FILL_LABELS: Readonly<Record<string, string>> = {
   name: 'Name',
@@ -235,6 +246,8 @@ const handoffCopyFailed = shallowRef(false)
 
 let sampleAbortController: AbortController | null = null
 let reocrAbortController: AbortController | null = null
+let reocrRequestSeq = 0
+let reocrCopyTimer: ReturnType<typeof setTimeout> | null = null
 let handoffAbortController: AbortController | null = null
 let exportAbortController: AbortController | null = null
 let revokeDownloadTimer: ReturnType<typeof setTimeout> | null = null
@@ -346,6 +359,8 @@ const quickFillEntries = computed(() =>
 
 const quickFillProvenanceCount = computed(() => Object.keys(quickFillProvenance.value).length)
 
+const reocrHasText = computed(() => (reocrResultSummary.value?.text.trim().length ?? 0) > 0)
+
 const hasSamples = computed(() => demoState.value.samples.length > 0)
 
 function setSampleButtonRef(id: string, el: unknown): void {
@@ -425,11 +440,221 @@ watch(
   },
 )
 
+function clearReocrCopyFeedback(): void {
+  if (reocrCopyTimer !== null) {
+    clearTimeout(reocrCopyTimer)
+    reocrCopyTimer = null
+  }
+  reocrCopyState.value = 'idle'
+  reocrActionFeedback.value = null
+}
+
 function resetReocrState(): void {
+  reocrRequestSeq += 1
   reocrAbortController?.abort()
   reocrAbortController = null
+  regionBrowserOcr.cancel()
+  clearReocrCopyFeedback()
   isReocringRegion.value = false
   reocrResultSummary.value = null
+}
+
+function resolveRegionPreviewUrl(scan: ScanResponse, pageNumber: number): string | null {
+  const serverUrl = scan.preview_urls[String(pageNumber)]
+  if (typeof serverUrl === 'string' && serverUrl.length > 0) {
+    return serverUrl
+  }
+  if (pageNumber === 1) {
+    return localPreviewUrl.value
+  }
+  return null
+}
+
+function cropPreviewRegionToFile(
+  previewUrl: string,
+  bbox: BoundingBox,
+  pageNumber: number,
+  signal?: AbortSignal,
+): Promise<File> {
+  return new Promise<File>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Region crop aborted.', 'AbortError'))
+      return
+    }
+
+    const img = new Image()
+    img.crossOrigin = 'anonymous'
+    let settled = false
+
+    const cleanup = (): void => {
+      signal?.removeEventListener('abort', onAbort)
+      img.onload = null
+      img.onerror = null
+    }
+
+    const onAbort = (): void => {
+      if (settled) {
+        return
+      }
+      settled = true
+      cleanup()
+      img.src = ''
+      reject(new DOMException('Region crop aborted.', 'AbortError'))
+    }
+
+    img.onload = () => {
+      if (settled) {
+        return
+      }
+      if (signal?.aborted) {
+        onAbort()
+        return
+      }
+      settled = true
+      cleanup()
+
+      const naturalWidth = img.naturalWidth
+      const naturalHeight = img.naturalHeight
+      if (naturalWidth <= 0 || naturalHeight <= 0) {
+        reject(new Error('Preview image has invalid dimensions for region crop.'))
+        return
+      }
+
+      const clampedX = Math.min(1, Math.max(0, Number.isFinite(bbox.x) ? bbox.x : 0))
+      const clampedY = Math.min(1, Math.max(0, Number.isFinite(bbox.y) ? bbox.y : 0))
+      const clampedW = Math.min(1 - clampedX, Math.max(0, Number.isFinite(bbox.w) ? bbox.w : 0))
+      const clampedH = Math.min(1 - clampedY, Math.max(0, Number.isFinite(bbox.h) ? bbox.h : 0))
+
+      const sx = Math.min(naturalWidth - 1, Math.max(0, Math.round(clampedX * naturalWidth)))
+      const sy = Math.min(naturalHeight - 1, Math.max(0, Math.round(clampedY * naturalHeight)))
+      const sw = Math.max(1, Math.min(naturalWidth - sx, Math.round(clampedW * naturalWidth)))
+      const sh = Math.max(1, Math.min(naturalHeight - sy, Math.round(clampedH * naturalHeight)))
+
+      let scale = sw < 150 ? 3 : sw < 300 ? 2 : 1
+      if (sh * scale > 4096) {
+        scale = Math.max(1, 4096 / sh)
+      }
+      const targetWidth = Math.max(1, Math.round(sw * scale))
+      const targetHeight = Math.max(1, Math.round(sh * scale))
+
+      const canvas = document.createElement('canvas')
+      const releaseCanvas = (): void => {
+        canvas.width = 0
+        canvas.height = 0
+      }
+
+      try {
+        canvas.width = targetWidth
+        canvas.height = targetHeight
+        const ctx = canvas.getContext('2d')
+        if (ctx === null) {
+          releaseCanvas()
+          reject(new Error('Could not initialize 2D canvas for region crop.'))
+          return
+        }
+
+        ctx.fillStyle = '#ffffff'
+        ctx.fillRect(0, 0, targetWidth, targetHeight)
+        ctx.imageSmoothingEnabled = true
+        ctx.imageSmoothingQuality = 'high'
+        ctx.drawImage(img, sx, sy, sw, sh, 0, 0, targetWidth, targetHeight)
+
+        canvas.toBlob((blob) => {
+          releaseCanvas()
+          if (signal?.aborted) {
+            reject(new DOMException('Region crop aborted.', 'AbortError'))
+            return
+          }
+          if (blob === null) {
+            reject(new Error('Could not encode cropped region as PNG.'))
+            return
+          }
+          resolve(new File([blob], `region-p${pageNumber}.png`, { type: 'image/png' }))
+        }, 'image/png')
+      } catch (cause) {
+        releaseCanvas()
+        reject(cause instanceof Error ? cause : new Error('Region crop failed.'))
+      }
+    }
+
+    img.onerror = () => {
+      if (settled) {
+        return
+      }
+      settled = true
+      cleanup()
+      reject(new Error('Could not load document preview image for region crop.'))
+    }
+
+    signal?.addEventListener('abort', onAbort, { once: true })
+    img.src = previewUrl
+  })
+}
+
+async function runBrowserRegionOcr(
+  previewUrl: string,
+  pageNumber: number,
+  bbox: BoundingBox,
+  seq: number,
+  controller: AbortController,
+  requestScanId: string,
+  note: string | null,
+): Promise<void> {
+  const startedAt = performance.now()
+  const croppedFile = await cropPreviewRegionToFile(
+    previewUrl,
+    bbox,
+    pageNumber,
+    controller.signal,
+  )
+  if (
+    seq !== reocrRequestSeq ||
+    controller.signal.aborted ||
+    activeScan.value?.scan_id !== requestScanId
+  ) {
+    return
+  }
+
+  const result = await regionBrowserOcr.scanWithBrowserWasm(croppedFile, {
+    profile: 'balanced',
+    syncToServer: false,
+    zeroServerImage: true,
+  })
+  if (
+    seq !== reocrRequestSeq ||
+    controller.signal.aborted ||
+    activeScan.value?.scan_id !== requestScanId
+  ) {
+    return
+  }
+
+  if (result === null) {
+    if (regionBrowserOcr.status.value === 'cancelled') {
+      return
+    }
+    throw new Error(
+      regionBrowserOcr.error.value ?? 'Client-side browser_wasm region OCR failed.',
+    )
+  }
+
+  const durationMs = Math.max(0, Math.round(performance.now() - startedAt))
+  const text = result.text
+  const confidence = result.average_confidence
+  reocrResultSummary.value = {
+    page: pageNumber,
+    text,
+    confidence,
+    durationMs,
+    driver: result.trace.driver || 'browser_wasm',
+    note,
+  }
+
+  const snippet = text.trim()
+  const notePrefix = note !== null ? `${note} — ` : ''
+  statusMessage.value =
+    snippet.length > 0
+      ? `${notePrefix}Region re-OCR (${Math.round(confidence * 100)}%, ${durationMs} ms): "${snippet.slice(0, 80)}"`
+      : `${notePrefix}Region re-OCR returned empty text (${durationMs} ms).`
 }
 
 async function handleReocrRegion(payload: { page: number; bbox: BoundingBox }): Promise<void> {
@@ -438,17 +663,56 @@ async function handleReocrRegion(payload: { page: number; bbox: BoundingBox }): 
     return
   }
 
+  reocrRequestSeq += 1
+  const seq = reocrRequestSeq
   reocrAbortController?.abort()
+  regionBrowserOcr.cancel()
   const controller = new AbortController()
   reocrAbortController = controller
   const requestScanId = scan.scan_id
 
+  clearReocrCopyFeedback()
   isReocringRegion.value = true
   reocrResultSummary.value = null
   localError.value = null
-  statusMessage.value = `Re-running OCR on selected region (page ${payload.page})...`
+
+  const driver = demoState.value.ocrDriver
+  const serverPreviewUrl = scan.preview_urls[String(payload.page)]
+  const hasServerPreview = typeof serverPreviewUrl === 'string' && serverPreviewUrl.length > 0
+  const previewUrl = resolveRegionPreviewUrl(scan, payload.page)
+  const isCustomFixtureUpload = driver === 'fixture' && activeSampleId.value === null
+  const isBrowserWasmScan =
+    driver === 'browser_wasm' || scan.result?.trace.driver === 'browser_wasm'
+  const shouldUseBrowserWasm = isBrowserWasmScan || isCustomFixtureUpload || !hasServerPreview
 
   try {
+    if (shouldUseBrowserWasm) {
+      if (previewUrl === null) {
+        throw new Error(
+          `No image preview available for client-side region OCR on page ${payload.page}.`,
+        )
+      }
+      const note =
+        isCustomFixtureUpload && !isBrowserWasmScan
+          ? 'Custom upload in fixture mode — ran client-side browser_wasm OCR'
+          : null
+      statusMessage.value =
+        note !== null
+          ? `${note} (page ${payload.page})...`
+          : `Running client-side browser_wasm OCR on selected region (page ${payload.page})...`
+      await runBrowserRegionOcr(
+        previewUrl,
+        payload.page,
+        payload.bbox,
+        seq,
+        controller,
+        requestScanId,
+        note,
+      )
+      return
+    }
+
+    statusMessage.value = `Re-running OCR on selected region (page ${payload.page})...`
     const { data } = await ocrFetchJson<{
       page: number
       text: string
@@ -461,12 +725,16 @@ async function handleReocrRegion(payload: { page: number; bbox: BoundingBox }): 
       body: JSON.stringify({
         page: payload.page,
         bbox: payload.bbox,
-        driver: demoState.value.ocrDriver,
+        driver,
         fixture_key: activeSampleId.value ?? undefined,
       }),
     })
 
-    if (controller.signal.aborted || activeScan.value?.scan_id !== requestScanId) {
+    if (
+      seq !== reocrRequestSeq ||
+      controller.signal.aborted ||
+      activeScan.value?.scan_id !== requestScanId
+    ) {
       return
     }
 
@@ -476,24 +744,124 @@ async function handleReocrRegion(payload: { page: number; bbox: BoundingBox }): 
       confidence: data.confidence,
       durationMs: data.duration_ms,
       driver: data.driver,
+      note: null,
     }
     const snippet = data.text.trim()
     statusMessage.value = snippet.length > 0
       ? `Region re-OCR (${Math.round(data.confidence * 100)}%, ${Math.round(data.duration_ms)} ms): "${snippet.slice(0, 80)}"`
       : `Region re-OCR returned empty text (${Math.round(data.duration_ms)} ms).`
   } catch (cause) {
-    if (isAbortError(cause) || activeScan.value?.scan_id !== requestScanId) {
+    if (
+      isAbortError(cause) ||
+      seq !== reocrRequestSeq ||
+      activeScan.value?.scan_id !== requestScanId
+    ) {
       return
     }
+
+    const isReocrUnavailable =
+      cause instanceof OcrApiError &&
+      (cause.status === 503 || cause.code === 'reocr_unavailable')
+    if (isReocrUnavailable && previewUrl !== null) {
+      statusMessage.value = 'tesseract unavailable — running client-side browser_wasm OCR...'
+      try {
+        await runBrowserRegionOcr(
+          previewUrl,
+          payload.page,
+          payload.bbox,
+          seq,
+          controller,
+          requestScanId,
+          'tesseract unavailable — ran client-side browser_wasm OCR',
+        )
+        return
+      } catch (fallbackCause) {
+        if (
+          isAbortError(fallbackCause) ||
+          seq !== reocrRequestSeq ||
+          activeScan.value?.scan_id !== requestScanId
+        ) {
+          return
+        }
+        localError.value =
+          fallbackCause instanceof Error
+            ? fallbackCause.message
+            : 'Client-side browser_wasm region OCR fallback failed.'
+        statusMessage.value = null
+        return
+      }
+    }
+
     localError.value =
       cause instanceof Error ? cause.message : 'Region re-OCR failed.'
     statusMessage.value = null
   } finally {
-    if (reocrAbortController === controller) {
+    if (seq === reocrRequestSeq) {
       reocrAbortController = null
       isReocringRegion.value = false
     }
   }
+}
+
+function appendReocrText(): void {
+  const summary = reocrResultSummary.value
+  const scan = activeScan.value
+  if (summary === null || scan === null || scan.result === null) {
+    return
+  }
+  const snippet = summary.text.trim()
+  if (snippet.length === 0) {
+    return
+  }
+  const existing = scan.result.text
+  const separator = existing.trim().length > 0 ? (existing.endsWith('\n') ? '' : '\n') : ''
+  handleTextUpdate(`${existing}${separator}${snippet}`)
+  if (reocrCopyState.value === 'failed') {
+    reocrCopyState.value = 'idle'
+  }
+  reocrActionFeedback.value = `Appended region text from page ${summary.page} to extracted text.`
+  statusMessage.value = reocrActionFeedback.value
+}
+
+async function copyReocrText(): Promise<void> {
+  const summary = reocrResultSummary.value
+  if (summary === null) {
+    return
+  }
+  const snippet = summary.text.trim()
+  if (snippet.length === 0) {
+    return
+  }
+
+  if (reocrCopyTimer !== null) {
+    clearTimeout(reocrCopyTimer)
+    reocrCopyTimer = null
+  }
+
+  const copySeq = reocrRequestSeq
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(snippet)
+      if (copySeq !== reocrRequestSeq || reocrResultSummary.value === null) {
+        return
+      }
+      reocrCopyState.value = 'copied'
+      reocrActionFeedback.value = 'Copied region text to clipboard.'
+    } else {
+      throw new Error('Clipboard API unavailable.')
+    }
+  } catch {
+    if (copySeq !== reocrRequestSeq || reocrResultSummary.value === null) {
+      return
+    }
+    reocrCopyState.value = 'failed'
+    reocrActionFeedback.value = 'Clipboard unavailable. Select and copy the snippet text manually.'
+  }
+
+  reocrCopyTimer = setTimeout(() => {
+    reocrCopyState.value = 'idle'
+    reocrCopyTimer = null
+  }, 3000)
 }
 
 watch(
@@ -568,6 +936,7 @@ async function loadSample(sample: DemoSampleItem): Promise<void> {
   if (sampleAbortController !== null) {
     sampleAbortController.abort()
   }
+  resetReocrState()
   ocr.cancel()
   pdfPassword.value = ''
   samplePasswordError.value = null
@@ -706,10 +1075,17 @@ function handleScanned(scan: ScanResponse): void {
   sampleAbortController?.abort()
   sampleAbortController = null
   loadingSampleId.value = null
+  activeSampleId.value = null
   pdfPassword.value = ''
   samplePasswordError.value = null
   passwordTriggerSampleId = null
+  resetReocrState()
   ocr.cancel()
+  if (Object.keys(scan.preview_urls).length === 0) {
+    updateLocalPreviewFromFile(selectedFiles.value[0])
+  } else {
+    revokeLocalPreview()
+  }
   activeScan.value = scan
   activePage.value = 1
   localError.value = null
@@ -1542,34 +1918,73 @@ onBeforeUnmount(() => {
         </Link>
       </div>
 
-      <div
-        v-if="reocrResultSummary"
-        role="status"
-        class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-teal-300 bg-teal-50 px-3.5 py-2 text-xs text-teal-950 dark:border-teal-700 dark:bg-teal-950/60 dark:text-teal-100"
-      >
-        <span class="min-w-0 truncate">
-          <strong>Region re-OCR (p{{ reocrResultSummary.page }}):</strong>
-          {{ reocrResultSummary.text.trim() || '(no text detected)' }}
-          <span class="ml-1 font-mono tabular-nums opacity-85">
-            {{ Math.round(reocrResultSummary.confidence * 100) }}% · {{ Math.round(reocrResultSummary.durationMs) }} ms · {{ reocrResultSummary.driver }}
-          </span>
-        </span>
-        <button
-          type="button"
-          class="ocr-focus-ring rounded border border-(--demo-control-border) bg-(--demo-surface) px-2 py-0.5 font-medium text-slate-800 dark:text-slate-100"
-          @click="reocrResultSummary = null"
+      <div aria-live="polite" class="flex flex-col gap-2">
+        <div
+          v-if="reocrResultSummary"
+          role="status"
+          class="flex flex-col gap-2 rounded-lg border border-teal-300 bg-teal-50 px-3.5 py-2.5 text-xs text-teal-950 dark:border-teal-700 dark:bg-teal-950/60 dark:text-teal-100"
         >
-          Dismiss
-        </button>
-      </div>
+          <div class="flex flex-wrap items-start justify-between gap-2.5">
+            <div class="min-w-0 flex-1">
+              <p class="leading-relaxed break-words">
+                <strong>Region re-OCR (p{{ reocrResultSummary.page }}):</strong>
+                <span class="ml-1 select-text">{{ reocrResultSummary.text.trim() || '(no text detected)' }}</span>
+                <span class="ml-1.5 font-mono tabular-nums text-teal-900 dark:text-teal-200">
+                  {{ Math.round(reocrResultSummary.confidence * 100) }}% · {{ Math.round(reocrResultSummary.durationMs) }} ms · {{ reocrResultSummary.driver }}
+                </span>
+              </p>
+              <p
+                v-if="reocrResultSummary.note"
+                class="mt-1 text-[11px] font-medium text-teal-900 dark:text-teal-200"
+              >
+                {{ reocrResultSummary.note }}
+              </p>
+            </div>
 
-      <p
-        v-else-if="isReocringRegion"
-        role="status"
-        class="rounded-lg border border-(--demo-border) bg-(--demo-surface-inset) px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200"
-      >
-        Running region re-OCR...
-      </p>
+            <div class="flex shrink-0 flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                :disabled="!reocrHasText || !activeScan?.result"
+                class="ocr-focus-ring inline-flex min-h-7 items-center rounded border border-teal-800 bg-teal-700 px-2.5 py-1 text-xs font-semibold text-white hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-60 dark:border-teal-300 dark:bg-teal-400 dark:text-slate-950 dark:hover:bg-teal-300"
+                @click="appendReocrText"
+              >
+                Append to text
+              </button>
+              <button
+                type="button"
+                :disabled="!reocrHasText"
+                class="ocr-focus-ring inline-flex min-h-7 items-center rounded border border-(--demo-control-border) bg-(--demo-surface) px-2.5 py-1 text-xs font-medium text-slate-900 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-60 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800"
+                @click="copyReocrText"
+              >
+                {{ reocrCopyState === 'copied' ? 'Copied' : 'Copy text' }}
+              </button>
+              <button
+                type="button"
+                class="ocr-focus-ring inline-flex min-h-7 items-center rounded border border-(--demo-control-border) bg-(--demo-surface) px-2.5 py-1 text-xs font-medium text-slate-900 hover:bg-slate-100 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800"
+                @click="resetReocrState"
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+
+          <p
+            v-if="reocrActionFeedback"
+            class="text-[11px] font-medium"
+            :class="reocrCopyState === 'failed' ? 'text-amber-950 dark:text-amber-200' : 'text-teal-900 dark:text-teal-200'"
+          >
+            {{ reocrActionFeedback }}
+          </p>
+        </div>
+
+        <p
+          v-else-if="isReocringRegion"
+          role="status"
+          class="rounded-lg border border-(--demo-border) bg-(--demo-surface-inset) px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200"
+        >
+          Running region re-OCR...
+        </p>
+      </div>
 
       <OcrResultSplitView
         :scan="activeScan"

@@ -222,6 +222,11 @@ export const DEFAULT_OCR_TRANSLATIONS: ResolvedOcrTranslations = {
     reocr_region: 'Re-OCR region',
     reocr_active_word: 'Re-OCR selected word',
     reocr_hint: 'Drag on the page to re-OCR a region, or select a word and press Re-OCR selected word.',
+    reocr_draw_banner: 'Draw a box on the document preview to extract text. Press Esc to cancel.',
+    reocr_drawn_badge: 'Drawn region',
+    reocr_drawn_status: 'Drawn region highlighted on page :page.',
+    reocr_cancel_drawing: 'Cancel drawing',
+    reocr_clear_box: 'Clear box',
   },
   mapper: {
     open_sheet: 'Open mapper',
