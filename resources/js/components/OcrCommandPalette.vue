@@ -165,7 +165,13 @@ function onModalKeydown(event: KeyboardEvent): void {
         !dialogRef.value?.contains(active)
       ) {
         event.preventDefault();
-        last?.focus();
+        // Wrap reverse-Tab back to the combobox input (not the scrollable results region)
+        // so Shift+Tab from open/Close lands on the primary control; Tab forward still reaches it.
+        const wrapTarget =
+          inputRef.value !== null && focusables.includes(inputRef.value)
+            ? inputRef.value
+            : last;
+        wrapTarget?.focus();
       }
       return;
     }
@@ -376,7 +382,12 @@ onBeforeUnmount(() => {
             />
           </div>
 
-          <div class="ocr-cmd-body">
+          <div
+            role="region"
+            aria-label="Command results"
+            tabindex="0"
+            class="ocr-cmd-body ocr-focus-ring"
+          >
             <p v-if="filteredCommands.length === 0" class="ocr-cmd-empty ocr-muted">
               {{ t.palette.empty }}
             </p>
@@ -475,6 +486,11 @@ onBeforeUnmount(() => {
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 0.5rem;
+}
+
+.ocr-cmd-body:focus-visible {
+  outline-offset: -2px;
+  box-shadow: none;
 }
 
 .ocr-cmd-empty {

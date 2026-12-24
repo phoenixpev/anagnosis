@@ -109,7 +109,7 @@ test.describe('Workspace A — Quick scan', () => {
         await expect(aiPanel).toContainText('External AI')
 
         // Trigger AI assist via freeform prompt
-        await aiPanel.getByLabel('Prompt').fill('Summarize the receipt items and total.')
+        await aiPanel.getByRole('textbox', { name: 'Prompt', exact: true }).fill('Summarize the receipt items and total.')
         await aiPanel.getByRole('button', { name: 'Run prompt' }).click()
 
         // Consent modal blocks confirm until checkbox is checked
