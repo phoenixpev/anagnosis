@@ -14,6 +14,12 @@ use Phoenixpev\Anagnosis\Data\BoundingBox;
  */
 final class SevenSegmentDetector
 {
+    private const int MAX_PIXELS = 50_000_000;
+
+    private const int MAX_ROI_WIDTH = 600;
+
+    private const int MAX_ROI_HEIGHT = 200;
+
     /**
      * Bit order: a=top(1), b=top-right(2), c=bottom-right(4), d=bottom(8),
      * e=bottom-left(16), f=top-left(32), g=middle(64).
@@ -60,6 +66,11 @@ final class SevenSegmentDetector
             return $empty;
         }
 
+        $info = @getimagesize($imagePath);
+        if (is_array($info) && $info[0] > 0 && $info[1] > 0 && ($info[0] * $info[1]) > self::MAX_PIXELS) {
+            return $empty;
+        }
+
         $bytes = @file_get_contents($imagePath);
         if (! is_string($bytes) || $bytes === '') {
             return $empty;
@@ -74,6 +85,11 @@ final class SevenSegmentDetector
         try {
             $imgW = imagesx($image);
             $imgH = imagesy($image);
+            if (($imgW * $imgH) > self::MAX_PIXELS) {
+                return $empty;
+            }
+
+            imagepalettetotruecolor($image);
             $px = $bbox->clamp()->toPixels($imgW, $imgH);
 
             $x1 = max(0, min($imgW - 1, $px['x']));
@@ -87,24 +103,60 @@ final class SevenSegmentDetector
                 return $empty;
             }
 
+            $scale = min(1.0, self::MAX_ROI_WIDTH / $roiW, self::MAX_ROI_HEIGHT / $roiH);
+            $gridW = max(1, (int) round($roiW * $scale));
+            $gridH = max(1, (int) round($roiH * $scale));
+            if ($gridW < 5 || $gridH < 7) {
+                return $empty;
+            }
+
             $borderSum = 0.0;
             $borderCount = 0;
             $grid = [];
 
-            for ($y = 0; $y < $roiH; $y++) {
-                $row = [];
-                for ($x = 0; $x < $roiW; $x++) {
-                    $rgb = imagecolorat($image, $x1 + $x, $y1 + $y);
-                    $luma = is_int($rgb)
-                        ? (0.299 * (($rgb >> 16) & 0xFF)) + (0.587 * (($rgb >> 8) & 0xFF)) + (0.114 * ($rgb & 0xFF))
-                        : 255.0;
-                    $row[] = $luma;
-                    if ($y === 0 || $y === $roiH - 1 || $x === 0 || $x === $roiW - 1) {
-                        $borderSum += $luma;
-                        $borderCount++;
-                    }
+            if ($scale < 1.0) {
+                $canvas = imagecreatetruecolor($gridW, $gridH);
+                if (! $canvas instanceof \GdImage) {
+                    return $empty;
                 }
-                $grid[] = $row;
+
+                try {
+                    imagecopyresampled($canvas, $image, 0, 0, $x1, $y1, $gridW, $gridH, $roiW, $roiH);
+
+                    for ($y = 0; $y < $gridH; $y++) {
+                        $row = [];
+                        for ($x = 0; $x < $gridW; $x++) {
+                            $rgb = imagecolorat($canvas, $x, $y);
+                            $luma = is_int($rgb)
+                                ? (0.299 * (($rgb >> 16) & 0xFF)) + (0.587 * (($rgb >> 8) & 0xFF)) + (0.114 * ($rgb & 0xFF))
+                                : 255.0;
+                            $row[] = $luma;
+                            if ($y === 0 || $y === $gridH - 1 || $x === 0 || $x === $gridW - 1) {
+                                $borderSum += $luma;
+                                $borderCount++;
+                            }
+                        }
+                        $grid[] = $row;
+                    }
+                } finally {
+                    unset($canvas);
+                }
+            } else {
+                for ($y = 0; $y < $gridH; $y++) {
+                    $row = [];
+                    for ($x = 0; $x < $gridW; $x++) {
+                        $rgb = imagecolorat($image, $x1 + $x, $y1 + $y);
+                        $luma = is_int($rgb)
+                            ? (0.299 * (($rgb >> 16) & 0xFF)) + (0.587 * (($rgb >> 8) & 0xFF)) + (0.114 * ($rgb & 0xFF))
+                            : 255.0;
+                        $row[] = $luma;
+                        if ($y === 0 || $y === $gridH - 1 || $x === 0 || $x === $gridW - 1) {
+                            $borderSum += $luma;
+                            $borderCount++;
+                        }
+                    }
+                    $grid[] = $row;
+                }
             }
         } finally {
             unset($image);
@@ -114,11 +166,11 @@ final class SevenSegmentDetector
         $polarity = $bgMean < 128.0 ? 'light_on_dark' : 'dark_on_light';
 
         $binary = [];
-        $colCounts = array_fill(0, $roiW, 0);
+        $colCounts = array_fill(0, $gridW, 0);
 
-        for ($y = 0; $y < $roiH; $y++) {
+        for ($y = 0; $y < $gridH; $y++) {
             $binaryRow = [];
-            for ($x = 0; $x < $roiW; $x++) {
+            for ($x = 0; $x < $gridW; $x++) {
                 $active = $polarity === 'light_on_dark'
                     ? $grid[$y][$x] > ($bgMean + 40.0)
                     : $grid[$y][$x] < ($bgMean - 40.0);
@@ -131,7 +183,7 @@ final class SevenSegmentDetector
         }
         unset($grid);
 
-        $spans = $this->findHorizontalSpans(array_values($colCounts), $roiW);
+        $spans = $this->findHorizontalSpans(array_values($colCounts), $gridW);
         if ($spans === []) {
             return [
                 'text' => '',
@@ -141,6 +193,8 @@ final class SevenSegmentDetector
             ];
         }
 
+        $scaleX = $roiW / $gridW;
+        $scaleY = $roiH / $gridH;
         $chars = [];
         $segments = [];
         $confSum = 0.0;
@@ -149,9 +203,9 @@ final class SevenSegmentDetector
             $cellW = $sx2 - $sx1 + 1;
 
             // Detect tight vertical bounds inside this column span.
-            $sy1 = $roiH;
+            $sy1 = $gridH;
             $sy2 = -1;
-            for ($y = 0; $y < $roiH; $y++) {
+            for ($y = 0; $y < $gridH; $y++) {
                 for ($x = $sx1; $x <= $sx2; $x++) {
                     if ($binary[$y][$x]) {
                         if ($y < $sy1) {
@@ -171,16 +225,16 @@ final class SevenSegmentDetector
 
             $cellH = $sy2 - $sy1 + 1;
             $normBbox = BoundingBox::fromPixels(
-                (float) ($x1 + $sx1),
-                (float) ($y1 + $sy1),
-                (float) $cellW,
-                (float) $cellH,
+                (float) $x1 + ($sx1 * $scaleX),
+                (float) $y1 + ($sy1 * $scaleY),
+                (float) ($cellW * $scaleX),
+                (float) ($cellH * $scaleY),
                 $imgW,
                 $imgH,
             );
 
             // Detect small decimal point near the bottom baseline.
-            if ($cellH <= max(3, (int) ceil($roiH * 0.28)) && $cellW <= max(3, (int) ceil($roiH * 0.28)) && $sy1 >= (int) floor($roiH * 0.65)) {
+            if ($cellH <= max(3, (int) ceil($gridH * 0.28)) && $cellW <= max(3, (int) ceil($gridH * 0.28)) && $sy1 >= (int) floor($gridH * 0.65)) {
                 $chars[] = '.';
                 $segments[] = [
                     'char' => '.',
@@ -194,7 +248,7 @@ final class SevenSegmentDetector
             }
 
             // Detect narrow '1' glyph rendered purely on the right edge (b+c).
-            if (($cellW / max(1, $roiH)) < 0.26 && $cellH >= (int) floor($roiH * 0.50)) {
+            if (($cellW / max(1, $gridH)) < 0.26 && $cellH >= (int) floor($gridH * 0.50)) {
                 $mask = 0b0000110;
                 $chars[] = '1';
                 $segments[] = [
@@ -209,7 +263,7 @@ final class SevenSegmentDetector
             }
 
             // Detect horizontal minus bar spanning mid-height.
-            if ($cellH <= max(3, (int) ceil($roiH * 0.25)) && $sy1 >= (int) floor($roiH * 0.30) && $sy2 <= (int) ceil($roiH * 0.70)) {
+            if ($cellH <= max(3, (int) ceil($gridH * 0.25)) && $sy1 >= (int) floor($gridH * 0.30) && $sy2 <= (int) ceil($gridH * 0.70)) {
                 $chars[] = '-';
                 $segments[] = [
                     'char' => '-',

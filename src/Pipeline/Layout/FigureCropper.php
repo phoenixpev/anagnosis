@@ -28,9 +28,18 @@ final class FigureCropper
         float $minAreaRatio = 0.015,
         float $minDensity = 0.08,
     ): array {
-        $boxes = $this->findFigureBoxes($imagePath, $page, $minAreaRatio, $minDensity);
-        $figures = [];
+        $src = $this->decodeImage($imagePath);
+        if (! $src instanceof \GdImage) {
+            return [];
+        }
 
+        try {
+            $boxes = $this->findFigureBoxesFromImage($src, $page, $minAreaRatio, $minDensity);
+        } finally {
+            unset($src);
+        }
+
+        $figures = [];
         foreach ($boxes as $index => $bbox) {
             $figures[] = new CroppedFigure(
                 id: sprintf('p%d_fig_%d', $page->pageNumber, $index + 1),
@@ -59,31 +68,7 @@ final class FigureCropper
             throw new SecurityViolationException('Invalid figure output directory.', 'figure_invalid_directory');
         }
 
-        if (! extension_loaded('gd') || ! is_file($imagePath)) {
-            return [];
-        }
-
-        $boxes = $this->findFigureBoxes($imagePath, $page, $minAreaRatio, $minDensity);
-        if ($boxes === []) {
-            return [];
-        }
-
-        if (! is_dir($outputDirectory) && ! @mkdir($outputDirectory, 0700, true) && ! is_dir($outputDirectory)) {
-            throw new SecurityViolationException('Unable to create figure output directory.', 'figure_dir_unavailable');
-        }
-
-        $resolvedDir = realpath($outputDirectory);
-        if ($resolvedDir === false) {
-            throw new SecurityViolationException('Unable to resolve figure output directory.', 'figure_dir_unavailable');
-        }
-
-        $bytes = @file_get_contents($imagePath);
-        if (! is_string($bytes) || $bytes === '') {
-            return [];
-        }
-
-        $src = @imagecreatefromstring($bytes);
-        unset($bytes);
+        $src = $this->decodeImage($imagePath);
         if (! $src instanceof \GdImage) {
             return [];
         }
@@ -91,6 +76,20 @@ final class FigureCropper
         $results = [];
 
         try {
+            $boxes = $this->findFigureBoxesFromImage($src, $page, $minAreaRatio, $minDensity);
+            if ($boxes === []) {
+                return [];
+            }
+
+            if (! is_dir($outputDirectory) && ! @mkdir($outputDirectory, 0700, true) && ! is_dir($outputDirectory)) {
+                throw new SecurityViolationException('Unable to create figure output directory.', 'figure_dir_unavailable');
+            }
+
+            $resolvedDir = realpath($outputDirectory);
+            if ($resolvedDir === false) {
+                throw new SecurityViolationException('Unable to resolve figure output directory.', 'figure_dir_unavailable');
+            }
+
             $imgW = imagesx($src);
             $imgH = imagesy($src);
 
@@ -135,70 +134,68 @@ final class FigureCropper
         return $results;
     }
 
-    /**
-     * @return list<BoundingBox>
-     */
-    private function findFigureBoxes(
-        string $imagePath,
-        OcrPageResult $page,
-        float $minAreaRatio,
-        float $minDensity,
-    ): array {
+    private function decodeImage(string $imagePath): ?\GdImage
+    {
         if (! extension_loaded('gd') || ! is_file($imagePath)) {
-            return [];
+            return null;
         }
 
         $bytes = @file_get_contents($imagePath);
         if (! is_string($bytes) || $bytes === '') {
-            return [];
+            return null;
         }
 
         $src = @imagecreatefromstring($bytes);
         unset($bytes);
-        if (! $src instanceof \GdImage) {
+
+        return $src instanceof \GdImage ? $src : null;
+    }
+
+    /**
+     * @return list<BoundingBox>
+     */
+    private function findFigureBoxesFromImage(
+        \GdImage $src,
+        OcrPageResult $page,
+        float $minAreaRatio,
+        float $minDensity,
+    ): array {
+        $srcW = imagesx($src);
+        $srcH = imagesy($src);
+        if ($srcW < 40 || $srcH < 40) {
             return [];
         }
 
+        $scale = min(1.0, 240 / max($srcW, $srcH));
+        $gridW = max(1, (int) round($srcW * $scale));
+        $gridH = max(1, (int) round($srcH * $scale));
+
+        $thumb = imagecreatetruecolor($gridW, $gridH);
+        if (! $thumb instanceof \GdImage) {
+            return [];
+        }
+
+        $mask = array_fill(0, $gridH, array_fill(0, $gridW, false));
         try {
-            $srcW = imagesx($src);
-            $srcH = imagesy($src);
-            if ($srcW < 40 || $srcH < 40) {
-                return [];
-            }
+            imagecopyresampled($thumb, $src, 0, 0, 0, 0, $gridW, $gridH, $srcW, $srcH);
 
-            $gridW = min(240, $srcW);
-            $scale = $gridW / $srcW;
-            $gridH = max(32, (int) round($srcH * $scale));
-
-            $thumb = imagecreatetruecolor($gridW, $gridH);
-            if (! $thumb instanceof \GdImage) {
-                return [];
-            }
-
-            $mask = array_fill(0, $gridH, array_fill(0, $gridW, false));
-            try {
-                imagecopyresampled($thumb, $src, 0, 0, 0, 0, $gridW, $gridH, $srcW, $srcH);
-
-                for ($y = 0; $y < $gridH; $y++) {
-                    for ($x = 0; $x < $gridW; $x++) {
-                        $rgb = imagecolorat($thumb, $x, $y);
-                        if (! is_int($rgb)) {
-                            continue;
-                        }
-                        $r = ($rgb >> 16) & 0xFF;
-                        $g = ($rgb >> 8) & 0xFF;
-                        $b = $rgb & 0xFF;
-                        $luma = (0.299 * $r) + (0.587 * $g) + (0.114 * $b);
-                        $spread = max($r, $g, $b) - min($r, $g, $b);
-                        // Capture both dark graphic strokes and saturated non-white imagery.
-                        $mask[$y][$x] = $luma < 195.0 || $spread > 32;
+            for ($y = 0; $y < $gridH; $y++) {
+                for ($x = 0; $x < $gridW; $x++) {
+                    $rgb = imagecolorat($thumb, $x, $y);
+                    if (! is_int($rgb)) {
+                        continue;
                     }
+                    $r = ($rgb >> 16) & 0xFF;
+                    $g = ($rgb >> 8) & 0xFF;
+                    $b = $rgb & 0xFF;
+                    $luma = (0.299 * $r) + (0.587 * $g) + (0.114 * $b);
+                    $spread = max($r, $g, $b) - min($r, $g, $b);
+                    // Capture both dark graphic strokes and saturated non-white imagery.
+                    $mask[$y][$x] = $luma < 195.0 || $spread > 32;
                 }
-            } finally {
-                unset($thumb);
             }
         } finally {
-            unset($src);
+            unset($thumb);
         }
 
         // Mask out recognized word bboxes (with slight padding) so prose blocks are excluded.

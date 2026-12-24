@@ -28,6 +28,7 @@ use Phoenixpev\Anagnosis\Storage\ScratchFileManager;
 use Phoenixpev\Anagnosis\Support\LogRedactor;
 use Symfony\Component\Process\Exception\ProcessFailedException;
 use Symfony\Component\Process\Exception\ProcessTimedOutException;
+use Symfony\Component\Process\Exception\RuntimeException as ProcessRuntimeException;
 use Symfony\Component\Process\Process;
 
 /**
@@ -223,13 +224,16 @@ final class AppleVisionDriver implements OcrDriver
                 } catch (ProcessTimedOutException) {
                     throw new OcrException('Apple Vision OCR execution timed out.', 'apple_vision_timeout', 504);
                 } catch (ProcessFailedException $exception) {
-                    $stderr = mb_substr(trim($exception->getProcess()->getErrorOutput()), 0, 1000, 'UTF-8');
+                    $rawStderr = mb_substr(trim($exception->getProcess()->getErrorOutput()), 0, 4096, 'UTF-8');
                     $context = ['exit_code' => $exception->getProcess()->getExitCode()];
-                    if ($stderr !== '') {
-                        $context['stderr'] = (new LogRedactor)->redactString($stderr);
+                    if ($rawStderr !== '') {
+                        $scrubbedStderr = mb_substr(str_replace($workingPath, '[SCRATCH_PATH]', $rawStderr), 0, 1000, 'UTF-8');
+                        $context['stderr'] = (new LogRedactor)->redactString($scrubbedStderr);
                     }
 
                     throw new OcrException('Apple Vision OCR execution failed.', 'apple_vision_failed', 500, $context);
+                } catch (ProcessRuntimeException) {
+                    throw new OcrException('Apple Vision OCR execution failed.', 'apple_vision_failed', 500);
                 }
 
                 $stdout = $process->getOutput();
@@ -237,7 +241,7 @@ final class AppleVisionDriver implements OcrDriver
                 $widthPx = is_array($info) ? max(1, $info[0]) : 1;
                 $heightPx = is_array($info) ? max(1, $info[1]) : 1;
 
-                return $this->parseOutput($stdout, $widthPx, $heightPx, $input->mimeType, $warnings);
+                return $this->parseOutput($stdout, $widthPx, $heightPx, $warnings);
             },
         );
     }
@@ -250,7 +254,6 @@ final class AppleVisionDriver implements OcrDriver
         string $stdout,
         int $fallbackWidthPx,
         int $fallbackHeightPx,
-        string $mimeType,
         array &$warnings,
     ): array {
         $trimmed = trim($stdout);
@@ -260,7 +263,7 @@ final class AppleVisionDriver implements OcrDriver
                     pageNumber: 1,
                     widthPx: $fallbackWidthPx,
                     heightPx: $fallbackHeightPx,
-                    sourceType: $mimeType === 'application/pdf' ? PageSourceType::NativePdfText : PageSourceType::OcrImage,
+                    sourceType: PageSourceType::OcrImage,
                     isBlankCandidate: true,
                 ),
             ];
@@ -279,7 +282,6 @@ final class AppleVisionDriver implements OcrDriver
                     $index + 1,
                     $fallbackWidthPx,
                     $fallbackHeightPx,
-                    $mimeType,
                 );
             }
 
@@ -295,7 +297,7 @@ final class AppleVisionDriver implements OcrDriver
             page: 1,
         );
 
-        return [$this->plainTextToPage($trimmed, $fallbackWidthPx, $fallbackHeightPx, $mimeType)];
+        return [$this->plainTextToPage($trimmed, $fallbackWidthPx, $fallbackHeightPx)];
     }
 
     /**
@@ -306,7 +308,6 @@ final class AppleVisionDriver implements OcrDriver
         int $defaultPageNumber,
         int $fallbackWidthPx,
         int $fallbackHeightPx,
-        string $mimeType,
     ): OcrPageResult {
         $pageNumber = is_int($rawPage['page_number'] ?? null) && $rawPage['page_number'] >= 1
             ? $rawPage['page_number']
@@ -398,7 +399,7 @@ final class AppleVisionDriver implements OcrDriver
             pageNumber: $pageNumber,
             widthPx: $widthPx,
             heightPx: $heightPx,
-            sourceType: $mimeType === 'application/pdf' ? PageSourceType::NativePdfText : PageSourceType::OcrImage,
+            sourceType: PageSourceType::OcrImage,
             isBlankCandidate: $words === [] && $lines === [],
             inkCoverageRatio: 0.0,
             orientationDegrees: is_int($rawPage['orientation_degrees'] ?? null) ? $rawPage['orientation_degrees'] : 0,
@@ -409,7 +410,7 @@ final class AppleVisionDriver implements OcrDriver
         );
     }
 
-    private function plainTextToPage(string $text, int $widthPx, int $heightPx, string $mimeType): OcrPageResult
+    private function plainTextToPage(string $text, int $widthPx, int $heightPx): OcrPageResult
     {
         $rawLines = preg_split('/\R/', $text) ?: [];
         $nonEmpty = array_values(array_filter(array_map('trim', $rawLines), static fn (string $line): bool => $line !== ''));
@@ -458,7 +459,7 @@ final class AppleVisionDriver implements OcrDriver
             pageNumber: 1,
             widthPx: $widthPx,
             heightPx: $heightPx,
-            sourceType: $mimeType === 'application/pdf' ? PageSourceType::NativePdfText : PageSourceType::OcrImage,
+            sourceType: PageSourceType::OcrImage,
             isBlankCandidate: $lines === [],
             averageConfidence: $lines !== [] ? 0.9 : 0.0,
             blocks: $blocks,
