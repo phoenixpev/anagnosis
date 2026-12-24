@@ -26,6 +26,8 @@ import type {
   TemplatePack,
   TemplatePackTemplate,
   TemplateSimulationReport,
+  TransformType,
+  ZoneDirection,
   ZoneType,
 } from '../types';
 import { bboxIntersection, clampBbox } from '../utils/geometry';
@@ -125,6 +127,56 @@ const VALID_PROFILES = new Set<OcrProfile>([
 
 const VALID_MODES = new Set<TemplateMode>(['standard', 'per_page', 'classification_only']);
 
+const VALID_DIRECTIONS: ReadonlySet<string> = new Set<ZoneDirection>([
+  'right_of',
+  'below',
+  'left_of',
+  'above',
+]);
+
+const VALID_TRANSFORM_TYPES: ReadonlySet<string> = new Set<TransformType>([
+  'trim',
+  'uppercase',
+  'lowercase',
+  'strip_whitespace',
+  'digits_only',
+  'collapse_spaces',
+  'replace',
+  'regex_extract',
+  'strip_prefix',
+  'strip_suffix',
+  'split_take',
+]);
+
+const ALLOWED_ZONE_KEYS = new Set([
+  'id',
+  'type',
+  'key',
+  'label',
+  'page_target',
+  'bbox',
+  'text',
+  'weight',
+  'required',
+  'fuzzy_tolerance',
+  'strategy',
+  'anchor_text',
+  'direction',
+  'pattern',
+  'capture_group',
+  'target_field_path',
+  'transforms',
+  'fallbacks',
+  'zonal_reocr',
+  'dual_profile_check',
+  'when',
+  'columns',
+  'skip_header_rows',
+  'stop_pattern',
+  'max_distance',
+  'options',
+]);
+
 const FORBIDDEN_PACK_KEYS = new Set([
   'image',
   'image_data',
@@ -186,8 +238,19 @@ function cloneTemplate(data: OcrTemplateData): OcrTemplateData {
         ...zone,
         bbox: { ...zone.bbox },
         transforms: zone.transforms?.map((t) => ({ ...t })),
-        fallbacks: zone.fallbacks?.map((f) => ({ ...f })),
-        columns: zone.columns?.map((c) => ({ ...c })),
+        fallbacks: zone.fallbacks?.map((f) => ({
+          ...f,
+          bbox: f.bbox != null ? { ...f.bbox } : f.bbox,
+          transforms: f.transforms?.map((t) => ({ ...t })),
+        })),
+        columns:
+          zone.columns == null
+            ? zone.columns
+            : zone.columns.map((c) => ({
+                ...c,
+                bbox: c.bbox != null ? { ...c.bbox } : c.bbox,
+                transforms: c.transforms?.map((t) => ({ ...t })),
+              })),
       })),
     },
   };
@@ -365,17 +428,88 @@ function findForbiddenKeys(value: unknown, path: string, errors: string[]): void
   }
 }
 
+function isUnitIntervalNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1;
+}
+
+function validateTransformsList(transforms: unknown, path: string, errors: string[]): void {
+  if (!Array.isArray(transforms)) {
+    errors.push(`${path} must be a list of transform objects.`);
+    return;
+  }
+
+  transforms.forEach((transform, index) => {
+    if (!isPlainRecord(transform)) {
+      errors.push(`${path}[${index}] must be an object.`);
+      return;
+    }
+
+    const type = transform['type'];
+    if (typeof type !== 'string' || !VALID_TRANSFORM_TYPES.has(type)) {
+      errors.push(`${path}[${index}].type must be an allowlisted transform type.`);
+      return;
+    }
+
+    if (type === 'regex_extract') {
+      const pattern = transform['pattern'];
+      if (typeof pattern !== 'string') {
+        errors.push(`${path}[${index}].pattern must be a string.`);
+      } else {
+        const safety = checkRegexSafety(pattern);
+        if (!safety.safe) {
+          errors.push(`${path}[${index}].pattern is unsafe: ${safety.reason}`);
+        }
+      }
+    }
+  });
+}
+
+function validateColumnsList(columns: unknown, path: string, errors: string[]): void {
+  if (!Array.isArray(columns)) {
+    errors.push(`${path} must be a list of column objects.`);
+    return;
+  }
+
+  columns.forEach((column, index) => {
+    if (!isPlainRecord(column)) {
+      errors.push(`${path}[${index}] must be an object.`);
+      return;
+    }
+
+    const key = column['key'];
+    if (typeof key !== 'string' || key.trim().length === 0) {
+      errors.push(`${path}[${index}].key must be a non-empty string.`);
+    }
+
+    if ('bbox' in column && column['bbox'] !== null && column['bbox'] !== undefined) {
+      if (!isNormalizedBbox(column['bbox'])) {
+        errors.push(`${path}[${index}].bbox must be normalized within [0, 1].`);
+      }
+    } else {
+      const x = column['x'];
+      const w = column['w'];
+      if (!isUnitIntervalNumber(x)) {
+        errors.push(`${path}[${index}].x must be a finite number in [0.0, 1.0].`);
+      }
+      if (!isUnitIntervalNumber(w)) {
+        errors.push(`${path}[${index}].w must be a finite number in [0.0, 1.0].`);
+      }
+      if (isUnitIntervalNumber(x) && isUnitIntervalNumber(w) && x + w > 1.0001) {
+        errors.push(`${path}[${index}] horizontal span x + w must not exceed 1.0.`);
+      }
+    }
+
+    if ('transforms' in column && column['transforms'] !== undefined) {
+      validateTransformsList(column['transforms'], `${path}[${index}].transforms`, errors);
+    }
+  });
+}
+
 function zoneMatchesPage(zone: OcrTemplateZone, pageNumber: number): boolean {
-  if (zone.page_target === 'all') {
+  if (zone.page_target === null || zone.page_target === undefined) {
     return true;
   }
-  if (zone.page_target === 'first') {
-    return pageNumber === 1;
-  }
-  if (typeof zone.page_target === 'number') {
-    return zone.page_target === pageNumber;
-  }
-  return true;
+  return zone.page_target === pageNumber;
 }
 
 export function useOcrTemplateBuilder(
@@ -532,7 +666,7 @@ export function useOcrTemplateBuilder(
       return { matches: [], matchedWords: [], error: `Zone "${zoneId}" not found.` };
     }
 
-    const pattern = zone.regex ?? '';
+    const pattern = zone.pattern ?? '';
     const safety = checkRegexSafety(pattern);
     if (!safety.safe) {
       return { matches: [], matchedWords: [], error: safety.reason };
@@ -779,8 +913,27 @@ export function useOcrTemplateBuilder(
           return;
         }
 
+        for (const key of Object.keys(zone)) {
+          if (!ALLOWED_ZONE_KEYS.has(key)) {
+            errors.push(
+              `templates[${tplIndex}].definition.zones[${zoneIndex}] contains unexpected key "${key}".`,
+            );
+          }
+        }
+
         if (typeof zone['type'] !== 'string' || !VALID_ZONE_TYPES.has(zone['type'] as ZoneType)) {
           errors.push(`templates[${tplIndex}].definition.zones[${zoneIndex}].type is invalid.`);
+        }
+
+        const pageTarget = zone['page_target'];
+        if (
+          pageTarget !== undefined &&
+          pageTarget !== null &&
+          (typeof pageTarget !== 'number' || !Number.isInteger(pageTarget) || pageTarget < 1)
+        ) {
+          errors.push(
+            `templates[${tplIndex}].definition.zones[${zoneIndex}].page_target must be a positive integer or null.`,
+          );
         }
 
         if (!isNormalizedBbox(zone['bbox'])) {
@@ -789,13 +942,61 @@ export function useOcrTemplateBuilder(
           );
         }
 
-        if (typeof zone['regex'] === 'string' && zone['regex'].length > 0) {
-          const safety = checkRegexSafety(zone['regex']);
-          if (!safety.safe) {
+        const direction = zone['direction'];
+        if (direction !== undefined && direction !== null) {
+          if (typeof direction !== 'string' || !VALID_DIRECTIONS.has(direction)) {
             errors.push(
-              `templates[${tplIndex}].definition.zones[${zoneIndex}].regex is unsafe: ${safety.reason}`,
+              `templates[${tplIndex}].definition.zones[${zoneIndex}].direction must be one of: right_of, below, left_of, above.`,
             );
           }
+        }
+
+        const pattern = zone['pattern'];
+        if (pattern !== undefined && pattern !== null) {
+          if (typeof pattern !== 'string') {
+            errors.push(
+              `templates[${tplIndex}].definition.zones[${zoneIndex}].pattern must be a string.`,
+            );
+          } else {
+            const safety = checkRegexSafety(pattern);
+            if (!safety.safe) {
+              errors.push(
+                `templates[${tplIndex}].definition.zones[${zoneIndex}].pattern is unsafe: ${safety.reason}`,
+              );
+            }
+          }
+        }
+
+        const stopPattern = zone['stop_pattern'];
+        if (stopPattern !== undefined && stopPattern !== null) {
+          if (typeof stopPattern !== 'string') {
+            errors.push(
+              `templates[${tplIndex}].definition.zones[${zoneIndex}].stop_pattern must be a string.`,
+            );
+          } else {
+            const safety = checkRegexSafety(stopPattern);
+            if (!safety.safe) {
+              errors.push(
+                `templates[${tplIndex}].definition.zones[${zoneIndex}].stop_pattern is unsafe: ${safety.reason}`,
+              );
+            }
+          }
+        }
+
+        if ('transforms' in zone && zone['transforms'] !== undefined) {
+          validateTransformsList(
+            zone['transforms'],
+            `templates[${tplIndex}].definition.zones[${zoneIndex}].transforms`,
+            errors,
+          );
+        }
+
+        if (zone['columns'] !== undefined && zone['columns'] !== null) {
+          validateColumnsList(
+            zone['columns'],
+            `templates[${tplIndex}].definition.zones[${zoneIndex}].columns`,
+            errors,
+          );
         }
       });
     });
