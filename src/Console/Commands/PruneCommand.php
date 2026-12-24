@@ -57,7 +57,7 @@ final class PruneCommand extends Command
                 continue;
             }
 
-            $fullPath = rtrim($base, "\\/").DIRECTORY_SEPARATOR.$entry;
+            $fullPath = rtrim($base, '\\/').DIRECTORY_SEPARATOR.$entry;
             if (! is_dir($fullPath)) {
                 continue;
             }

@@ -10,6 +10,7 @@ use Illuminate\Http\UploadedFile;
 use Illuminate\Routing\Controller;
 use Phoenixpev\Anagnosis\Actions\TemplateCrudActions;
 use Phoenixpev\Anagnosis\Data\OcrTemplateData;
+use Phoenixpev\Anagnosis\Data\OcrWarning;
 use Phoenixpev\Anagnosis\Exceptions\OcrException;
 use Phoenixpev\Anagnosis\Http\Requests\ImportTemplateRequest;
 use Phoenixpev\Anagnosis\Http\Requests\StoreTemplateRequest;
@@ -117,7 +118,7 @@ final class TemplateController extends Controller
                 $outcome['imported'],
             ),
             'warnings' => array_map(
-                static fn (\Phoenixpev\Anagnosis\Data\OcrWarning $warning): array => $warning->toArray(),
+                static fn (OcrWarning $warning): array => $warning->toArray(),
                 $outcome['warnings'],
             ),
         ], 201);

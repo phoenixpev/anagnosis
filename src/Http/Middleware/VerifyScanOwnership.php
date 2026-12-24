@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Phoenixpev\Anagnosis\Http\Middleware;
 
 use Closure;
+use Illuminate\Contracts\Auth\Authenticatable;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Request;
 use Phoenixpev\Anagnosis\Contracts\WorkspaceStore;
@@ -77,12 +78,7 @@ final class VerifyScanOwnership
             $expectedId = (string) $ownerId;
             $expectedType = is_string($ownerType) && $ownerType !== '' ? $ownerType : null;
 
-            $userIdentifier = $user->getAuthIdentifier();
-            $matchesUser = (is_string($userIdentifier) || is_int($userIdentifier))
-                && hash_equals($expectedId, (string) $userIdentifier)
-                && ($expectedType === null || ! ($user instanceof Model) || hash_equals($expectedType, $user->getMorphClass()));
-
-            if ($matchesUser) {
+            if ($this->matchesAuthenticatedUser($user, $expectedId, $expectedType)) {
                 return true;
             }
 
@@ -113,5 +109,14 @@ final class VerifyScanOwnership
         }
 
         return false;
+    }
+
+    private function matchesAuthenticatedUser(Authenticatable $user, string $expectedId, ?string $expectedType): bool
+    {
+        $userIdentifier = $user->getAuthIdentifier();
+
+        return (is_string($userIdentifier) || is_int($userIdentifier))
+            && hash_equals($expectedId, (string) $userIdentifier)
+            && ($expectedType === null || ! ($user instanceof Model) || hash_equals($expectedType, $user->getMorphClass()));
     }
 }

@@ -8,8 +8,6 @@ use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Contracts\Auth\Authenticatable;
 use Illuminate\Contracts\Cache\Factory as CacheFactory;
 use Illuminate\Contracts\Container\Container;
-use Illuminate\Contracts\Events\Dispatcher;
-use Illuminate\Routing\Router;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Facades\Route;
@@ -48,6 +46,7 @@ use Phoenixpev\Anagnosis\Storage\ScratchFileManager;
 use Phoenixpev\Anagnosis\Support\LogRedactor;
 use Phoenixpev\Anagnosis\Support\PiiDetector;
 use Phoenixpev\Anagnosis\Targets\FieldTypeRegistry;
+use Phoenixpev\Anagnosis\Targets\OcrTarget;
 use Phoenixpev\Anagnosis\Targets\OcrTargetRegistry;
 use Phoenixpev\Anagnosis\Targets\TargetPersister;
 use Phoenixpev\Anagnosis\Targets\TargetValidator;
@@ -182,12 +181,12 @@ class OcrServiceProvider extends PackageServiceProvider
 
         $this->app->singleton(OcrTargetRegistry::class, static function (): OcrTargetRegistry {
             $rawRegistry = config('ocr.targets.registry', []);
-            /** @var array<string, \Phoenixpev\Anagnosis\Targets\OcrTarget|class-string<\Phoenixpev\Anagnosis\Targets\OcrTarget>> $targets */
+            /** @var array<string, OcrTarget|class-string<OcrTarget>> $targets */
             $targets = [];
 
             if (is_array($rawRegistry)) {
                 foreach ($rawRegistry as $key => $target) {
-                    if (is_string($key) && is_string($target) && $target !== '' && is_subclass_of($target, \Phoenixpev\Anagnosis\Targets\OcrTarget::class)) {
+                    if (is_string($key) && is_string($target) && $target !== '' && is_subclass_of($target, OcrTarget::class)) {
                         $targets[$key] = $target;
                     }
                 }
@@ -328,10 +327,8 @@ class OcrServiceProvider extends PackageServiceProvider
         }
 
         $router = $this->app->make('router');
-        if ($router instanceof Router) {
-            $router->aliasMiddleware('ocr.ai.active', EnsureAiProviderActive::class);
-            $router->aliasMiddleware('ocr.scan.owner', VerifyScanOwnership::class);
-        }
+        $router->aliasMiddleware('ocr.ai.active', EnsureAiProviderActive::class);
+        $router->aliasMiddleware('ocr.scan.owner', VerifyScanOwnership::class);
     }
 
     private function registerRateLimiters(): void
@@ -359,9 +356,6 @@ class OcrServiceProvider extends PackageServiceProvider
         }
 
         $events = $this->app->make('events');
-        if (! $events instanceof Dispatcher) {
-            return;
-        }
 
         $flush = function (): void {
             if ($this->app->resolved(OcrManager::class)) {

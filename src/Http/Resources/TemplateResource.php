@@ -7,6 +7,7 @@ namespace Phoenixpev\Anagnosis\Http\Resources;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
 use Phoenixpev\Anagnosis\Data\OcrTemplateData;
+use Phoenixpev\Anagnosis\Data\OcrWarning;
 
 /**
  * Formats OcrTemplateData payloads cleanly without envelope wrapping.
@@ -16,7 +17,7 @@ final class TemplateResource extends JsonResource
     public static $wrap = null;
 
     /**
-     * @param  list<\Phoenixpev\Anagnosis\Data\OcrWarning>  $warnings
+     * @param  list<OcrWarning>  $warnings
      */
     public function __construct(
         OcrTemplateData $resource,
@@ -36,7 +37,7 @@ final class TemplateResource extends JsonResource
 
         if ($this->warnings !== []) {
             $payload['warnings'] = array_map(
-                static fn (\Phoenixpev\Anagnosis\Data\OcrWarning $warning): array => $warning->toArray(),
+                static fn (OcrWarning $warning): array => $warning->toArray(),
                 $this->warnings,
             );
         }
