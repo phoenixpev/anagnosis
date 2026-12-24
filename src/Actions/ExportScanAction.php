@@ -7,6 +7,7 @@ namespace Phoenixpev\Anagnosis\Actions;
 use Illuminate\Support\Facades\Storage;
 use Phoenixpev\Anagnosis\Contracts\WorkspaceStore;
 use Phoenixpev\Anagnosis\Data\ExportArtifact;
+use Phoenixpev\Anagnosis\Data\OcrResult;
 use Phoenixpev\Anagnosis\Enums\ExportFormat;
 use Phoenixpev\Anagnosis\Exceptions\OcrException;
 use Phoenixpev\Anagnosis\Exceptions\UnsupportedFormatException;
@@ -68,7 +69,7 @@ final class ExportScanAction
     /**
      * @param  array<string, mixed>  $meta
      */
-    private function resolveSearchablePdfBytes(string $scanId, array $meta, \Phoenixpev\Anagnosis\Data\OcrResult $result): ?string
+    private function resolveSearchablePdfBytes(string $scanId, array $meta, OcrResult $result): ?string
     {
         $diskName = is_string($meta['disk'] ?? null) && $meta['disk'] !== ''
             ? $meta['disk']

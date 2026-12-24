@@ -55,7 +55,7 @@ final class RedactScanAction
             );
         }
 
-        /** @var array<int, list<array{bbox: BoundingBox, color: array{int, int, int}}>> $boxesByPage */
+        /** @var array<int, list<array{bbox: BoundingBox, color: array{int<0, 255>, int<0, 255>, int<0, 255>}}>> $boxesByPage */
         $boxesByPage = [];
         $validCount = 0;
 
@@ -234,7 +234,7 @@ final class RedactScanAction
     }
 
     /**
-     * @return array{int, int, int}
+     * @return array{int<0, 255>, int<0, 255>, int<0, 255>}
      */
     private function parseHexColor(string $hex): array
     {
@@ -242,9 +242,9 @@ final class RedactScanAction
             $rgb = $matches[1];
 
             return [
-                (int) hexdec(substr($rgb, 0, 2)),
-                (int) hexdec(substr($rgb, 2, 2)),
-                (int) hexdec(substr($rgb, 4, 2)),
+                max(0, min(255, (int) hexdec(substr($rgb, 0, 2)))),
+                max(0, min(255, (int) hexdec(substr($rgb, 2, 2)))),
+                max(0, min(255, (int) hexdec(substr($rgb, 4, 2)))),
             ];
         }
 
