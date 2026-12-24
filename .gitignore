@@ -39,6 +39,7 @@ coverage/
 # Storage, scratch & generated demo samples
 /demo/storage/app/ocr-scratch/
 /demo/storage/samples/
+/demo/resources/ocr-templates/owners/
 /demo/storage/framework/cache/*
 /demo/storage/framework/sessions/*
 /demo/storage/framework/views/*
