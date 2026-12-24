@@ -9,6 +9,8 @@ const ROUTES: ReadonlyArray<{ path: string; label: string }> = [
     { path: '/vault', label: 'Vault' },
     { path: '/importer', label: 'Importer' },
     { path: '/records', label: 'Records' },
+    { path: '/batch', label: 'Batch' },
+    { path: '/playground', label: 'Playground' },
     { path: '/audit-logs', label: 'Audit logs' },
 ]
 
@@ -337,5 +339,30 @@ test.describe('Accessibility (axe-core WCAG 2.2 AA)', () => {
         await page.keyboard.press('Escape')
         await expect(dialog).not.toBeVisible()
         await expect(tourTrigger).toBeFocused()
+    })
+
+    test('opened <OcrCommandPalette> has 0 critical/serious/moderate violations, traps Shift+Tab, and restores focus on Escape', async ({ page }) => {
+        await page.emulateMedia({ colorScheme: 'light' })
+        await page.goto('/quick-scan')
+        await page.waitForLoadState('networkidle')
+
+        const trigger = page.getByRole('button', { name: /Search commands/i })
+        await trigger.click()
+
+        const dialog = page.getByRole('dialog', { name: 'Command palette' })
+        await expect(dialog).toBeVisible()
+        await expect(dialog.getByRole('combobox')).toBeFocused()
+
+        await assertNoBlockingViolations(page, 'opened <OcrCommandPalette> (light)')
+
+        // First Shift+Tab moves to Close button (inside dialog); second Shift+Tab wraps to combobox (inside dialog).
+        await page.keyboard.press('Shift+Tab')
+        await expect(dialog.getByRole('button', { name: /Close Command palette/i })).toBeFocused()
+        await page.keyboard.press('Shift+Tab')
+        await expect(dialog.getByRole('combobox')).toBeFocused()
+
+        await page.keyboard.press('Escape')
+        await expect(dialog).not.toBeVisible()
+        await expect(trigger).toBeFocused()
     })
 })
