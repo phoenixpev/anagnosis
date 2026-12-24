@@ -385,6 +385,7 @@ final class PatternLearner
     private function suggestAnchor(array $zone, array $samples): ?string
     {
         $existingAnchor = is_string($zone['anchor_text'] ?? null) ? trim($zone['anchor_text']) : '';
+        /** @var array<string, array{text: non-empty-string, count: int}> $votes */
         $votes = [];
 
         foreach ($samples as $sample) {
@@ -400,20 +401,29 @@ final class PatternLearner
                 continue;
             }
 
-            $votes[$candidate] = ($votes[$candidate] ?? 0) + 1;
+            $key = 'k:'.$candidate;
+            if (! isset($votes[$key])) {
+                $votes[$key] = ['text' => $candidate, 'count' => 0];
+            }
+            $votes[$key]['count']++;
         }
 
         if ($votes === []) {
             return null;
         }
 
-        arsort($votes, SORT_NUMERIC);
-        $bestAnchor = array_key_first($votes);
-        if (! is_string($bestAnchor) || strcasecmp($bestAnchor, $existingAnchor) === 0) {
+        $best = null;
+        foreach ($votes as $entry) {
+            if ($best === null || $entry['count'] > $best['count']) {
+                $best = $entry;
+            }
+        }
+
+        if (strcasecmp($best['text'], $existingAnchor) === 0) {
             return null;
         }
 
-        return $bestAnchor;
+        return $best['text'];
     }
 
     /**
@@ -468,6 +478,10 @@ final class PatternLearner
      */
     private function deriveSafePattern(array $values): ?string
     {
+        if ($values === []) {
+            return null;
+        }
+
         $lengths = array_map(static fn (string $v): int => strlen($v), $values);
         $minLen = min($lengths);
         $maxLen = max($lengths);

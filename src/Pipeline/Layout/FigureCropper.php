@@ -215,8 +215,14 @@ final class FigureCropper
             }
         }
 
-        $closed = $this->dilateOnce($mask, $gridW, $gridH);
+        $normalizedMask = [];
+        foreach ($mask as $row) {
+            $normalizedMask[] = array_values($row);
+        }
         unset($mask);
+
+        $closed = $this->dilateOnce($normalizedMask, $gridW, $gridH);
+        unset($normalizedMask);
 
         $visited = array_fill(0, $gridH, array_fill(0, $gridW, false));
         $totalCells = max(1, $gridW * $gridH);
@@ -324,6 +330,11 @@ final class FigureCropper
             }
         }
 
-        return $out;
+        $normalized = [];
+        foreach ($out as $row) {
+            $normalized[] = array_values($row);
+        }
+
+        return $normalized;
     }
 }
