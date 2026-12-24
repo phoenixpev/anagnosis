@@ -274,7 +274,9 @@ return [
         'template_drift_channels' => null, // null = inherit notifications.channels
         'batch_completed_channels' => null, // null = inherit notifications.channels
         'review_required_channels' => null, // null = inherit notifications.channels
+        'date_trigger_channels' => ['database'],
         'notifiable_resolver' => null, // ?callable(OcrTemplateDriftDetected): (object|iterable<object>|null)
+        'batch_notifiable_resolver' => null, // ?callable(OcrBatch): (object|iterable<object>|null)
     ],
 
     'features' => [

@@ -16,6 +16,7 @@ use Phoenixpev\Anagnosis\Ai\Actions\AiActionRegistry;
 use Phoenixpev\Anagnosis\Ai\ContextBudgetGuard;
 use Phoenixpev\Anagnosis\Ai\DiffHunkBuilder;
 use Phoenixpev\Anagnosis\Ai\Grounding\HallucinationGrounder;
+use Phoenixpev\Anagnosis\Ai\MultiProviderComparator;
 use Phoenixpev\Anagnosis\Ai\OcrAiManager;
 use Phoenixpev\Anagnosis\Ai\Privacy\AiConsentValidator;
 use Phoenixpev\Anagnosis\Ai\Privacy\AiQuotaGuard;
@@ -26,6 +27,7 @@ use Phoenixpev\Anagnosis\Ai\Privacy\SensitivePayloadStripper;
 use Phoenixpev\Anagnosis\Ai\StructuredOutputNegotiator;
 use Phoenixpev\Anagnosis\Ai\TemplateDrafter;
 use Phoenixpev\Anagnosis\Console\Commands\BenchmarkCommand;
+use Phoenixpev\Anagnosis\Console\Commands\CheckDateTriggersCommand;
 use Phoenixpev\Anagnosis\Console\Commands\DoctorCommand;
 use Phoenixpev\Anagnosis\Console\Commands\ExportTemplatesCommand;
 use Phoenixpev\Anagnosis\Console\Commands\ImportTemplatesCommand;
@@ -49,6 +51,7 @@ use Phoenixpev\Anagnosis\Events\OcrTemplateDriftDetected;
 use Phoenixpev\Anagnosis\Exporters\ExporterRegistry;
 use Phoenixpev\Anagnosis\Http\Middleware\EnsureAiProviderActive;
 use Phoenixpev\Anagnosis\Http\Middleware\VerifyScanOwnership;
+use Phoenixpev\Anagnosis\Jobs\DispatchOcrWebhook;
 use Phoenixpev\Anagnosis\Jobs\GenerateSearchablePdf;
 use Phoenixpev\Anagnosis\Jobs\ProcessOcrBatch;
 use Phoenixpev\Anagnosis\Jobs\ProcessOcrDocument;
@@ -59,19 +62,29 @@ use Phoenixpev\Anagnosis\Pdf\PdfRedactor;
 use Phoenixpev\Anagnosis\Pdf\PdfUtility;
 use Phoenixpev\Anagnosis\Pdf\PurePhpPdfInspector;
 use Phoenixpev\Anagnosis\Pdf\PurePhpSearchablePdfBuilder;
+use Phoenixpev\Anagnosis\Pipeline\Layout\FigureCropper;
 use Phoenixpev\Anagnosis\Pipeline\Layout\HeaderFooterMask;
 use Phoenixpev\Anagnosis\Pipeline\Layout\MarkdownFormatter;
 use Phoenixpev\Anagnosis\Pipeline\Layout\SidebarFootnoteSplitter;
 use Phoenixpev\Anagnosis\Pipeline\Layout\TableInferencer;
+use Phoenixpev\Anagnosis\Pipeline\Layout\VerticalBlockRecovery;
 use Phoenixpev\Anagnosis\Pipeline\Layout\XyCutColumnSegmenter;
 use Phoenixpev\Anagnosis\Pipeline\PostProcessPipeline;
 use Phoenixpev\Anagnosis\Pipeline\PreProcessPipeline;
 use Phoenixpev\Anagnosis\Pipeline\Profiles\ProfileRegistry;
 use Phoenixpev\Anagnosis\Pipeline\QualityAdvisor;
 use Phoenixpev\Anagnosis\Pipeline\Specialized\BarcodeDecoder;
+use Phoenixpev\Anagnosis\Pipeline\Specialized\ColorBadgeDetector;
+use Phoenixpev\Anagnosis\Pipeline\Specialized\FormulaLatexHandoff;
+use Phoenixpev\Anagnosis\Pipeline\Specialized\MicrLineParser;
+use Phoenixpev\Anagnosis\Pipeline\Specialized\MonospaceDetector;
+use Phoenixpev\Anagnosis\Pipeline\Specialized\OcrAMrzParser;
+use Phoenixpev\Anagnosis\Pipeline\Specialized\SevenSegmentDetector;
+use Phoenixpev\Anagnosis\Pipeline\Specialized\StrikethroughDetector;
 use Phoenixpev\Anagnosis\Storage\BinaryLocator;
 use Phoenixpev\Anagnosis\Storage\CacheWorkspaceStore;
 use Phoenixpev\Anagnosis\Storage\ChunkedUploadManager;
+use Phoenixpev\Anagnosis\Storage\ContainerExtractor;
 use Phoenixpev\Anagnosis\Storage\DatabaseWorkspaceStore;
 use Phoenixpev\Anagnosis\Storage\DuplicateDetector;
 use Phoenixpev\Anagnosis\Storage\FileSecurityValidator;
@@ -79,9 +92,18 @@ use Phoenixpev\Anagnosis\Storage\RetentionPruner;
 use Phoenixpev\Anagnosis\Storage\ScratchFileManager;
 use Phoenixpev\Anagnosis\Support\LogRedactor;
 use Phoenixpev\Anagnosis\Support\PiiDetector;
+use Phoenixpev\Anagnosis\Support\WebhookSigner;
+use Phoenixpev\Anagnosis\Targets\ChainOfCustodyHasher;
+use Phoenixpev\Anagnosis\Targets\Enrichment\ChecksumEnrichmentResolver;
+use Phoenixpev\Anagnosis\Targets\Enrichment\EanEnrichmentResolver;
+use Phoenixpev\Anagnosis\Targets\Enrichment\IsbnEnrichmentResolver;
+use Phoenixpev\Anagnosis\Targets\Enrichment\PostcodeEnrichmentResolver;
 use Phoenixpev\Anagnosis\Targets\FieldTypeRegistry;
+use Phoenixpev\Anagnosis\Targets\FourEyesApprovalService;
+use Phoenixpev\Anagnosis\Targets\ModelTargetScaffolder;
 use Phoenixpev\Anagnosis\Targets\OcrTarget;
 use Phoenixpev\Anagnosis\Targets\OcrTargetRegistry;
+use Phoenixpev\Anagnosis\Targets\QaSampler;
 use Phoenixpev\Anagnosis\Targets\TargetPersister;
 use Phoenixpev\Anagnosis\Targets\TargetValidator;
 use Phoenixpev\Anagnosis\Targets\UndoTokenStore;
@@ -91,6 +113,7 @@ use Phoenixpev\Anagnosis\Templates\FallbackChainExtractor;
 use Phoenixpev\Anagnosis\Templates\FilenamePatternFormatter;
 use Phoenixpev\Anagnosis\Templates\ImpactSimulator;
 use Phoenixpev\Anagnosis\Templates\JsonFileTemplateStore;
+use Phoenixpev\Anagnosis\Templates\PatternLearner;
 use Phoenixpev\Anagnosis\Templates\PerPageSplitter;
 use Phoenixpev\Anagnosis\Templates\PiiAnchorGuard;
 use Phoenixpev\Anagnosis\Templates\ShiftAligner;
@@ -194,10 +217,20 @@ class OcrServiceProvider extends PackageServiceProvider
                 securityValidator: $app->make(FileSecurityValidator::class),
             ),
         );
+        $this->app->singleton(
+            ContainerExtractor::class,
+            static fn (Container $app): ContainerExtractor => new ContainerExtractor(
+                scratchFiles: $app->make(ScratchFileManager::class),
+                securityValidator: $app->make(FileSecurityValidator::class),
+            ),
+        );
+        $this->app->singleton(WebhookSigner::class, static fn (): WebhookSigner => new WebhookSigner);
         $this->app->singleton(HeaderFooterMask::class, static fn (): HeaderFooterMask => new HeaderFooterMask);
         $this->app->singleton(XyCutColumnSegmenter::class, static fn (): XyCutColumnSegmenter => new XyCutColumnSegmenter);
         $this->app->singleton(TableInferencer::class, static fn (): TableInferencer => new TableInferencer);
         $this->app->singleton(SidebarFootnoteSplitter::class, static fn (): SidebarFootnoteSplitter => new SidebarFootnoteSplitter);
+        $this->app->singleton(VerticalBlockRecovery::class, static fn (): VerticalBlockRecovery => new VerticalBlockRecovery);
+        $this->app->singleton(FigureCropper::class, static fn (): FigureCropper => new FigureCropper);
         $this->app->singleton(
             MarkdownFormatter::class,
             static fn (Container $app): MarkdownFormatter => new MarkdownFormatter(
@@ -212,6 +245,13 @@ class OcrServiceProvider extends PackageServiceProvider
                 binaryLocator: $app->make(BinaryLocator::class),
             ),
         );
+        $this->app->singleton(StrikethroughDetector::class, static fn (): StrikethroughDetector => new StrikethroughDetector);
+        $this->app->singleton(ColorBadgeDetector::class, static fn (): ColorBadgeDetector => new ColorBadgeDetector);
+        $this->app->singleton(OcrAMrzParser::class, static fn (): OcrAMrzParser => new OcrAMrzParser);
+        $this->app->singleton(MicrLineParser::class, static fn (): MicrLineParser => new MicrLineParser);
+        $this->app->singleton(SevenSegmentDetector::class, static fn (): SevenSegmentDetector => new SevenSegmentDetector);
+        $this->app->singleton(MonospaceDetector::class, static fn (): MonospaceDetector => new MonospaceDetector);
+        $this->app->singleton(FormulaLatexHandoff::class, static fn (): FormulaLatexHandoff => new FormulaLatexHandoff);
         $this->app->singleton(ProfileRegistry::class, static fn (): ProfileRegistry => new ProfileRegistry);
         $this->app->singleton(
             PreProcessPipeline::class,
@@ -346,6 +386,16 @@ class OcrServiceProvider extends PackageServiceProvider
             logRedactor: $app->make(LogRedactor::class),
         ));
         $this->app->alias(OcrAiManager::class, 'ocr.ai');
+
+        $this->app->singleton(
+            MultiProviderComparator::class,
+            static fn (Container $app): MultiProviderComparator => new MultiProviderComparator(
+                aiManager: $app->make(OcrAiManager::class),
+                consentValidator: $app->make(AiConsentValidator::class),
+                payloadStripper: $app->make(SensitivePayloadStripper::class),
+                logRedactor: $app->make(LogRedactor::class),
+            ),
+        );
     }
 
     private function registerTemplateServices(): void
@@ -396,11 +446,30 @@ class OcrServiceProvider extends PackageServiceProvider
             ),
         );
         $this->app->singleton(FilenamePatternFormatter::class, static fn (): FilenamePatternFormatter => new FilenamePatternFormatter);
+        $this->app->singleton(
+            PatternLearner::class,
+            static fn (Container $app): PatternLearner => new PatternLearner(
+                piiAnchorGuard: $app->make(PiiAnchorGuard::class),
+            ),
+        );
     }
 
     private function registerTargetServices(): void
     {
         $this->app->singleton(UndoTokenStore::class, static fn (): UndoTokenStore => new UndoTokenStore);
+        $this->app->singleton(ModelTargetScaffolder::class, static fn (): ModelTargetScaffolder => new ModelTargetScaffolder);
+        $this->app->singleton(ChainOfCustodyHasher::class, static fn (): ChainOfCustodyHasher => new ChainOfCustodyHasher);
+        $this->app->singleton(FourEyesApprovalService::class, static fn (): FourEyesApprovalService => new FourEyesApprovalService);
+        $this->app->singleton(QaSampler::class, static fn (): QaSampler => new QaSampler);
+        $this->app->singleton(
+            ChecksumEnrichmentResolver::class,
+            static fn (Container $app): ChecksumEnrichmentResolver => new ChecksumEnrichmentResolver(
+                piiDetector: $app->make(PiiDetector::class),
+            ),
+        );
+        $this->app->singleton(EanEnrichmentResolver::class, static fn (): EanEnrichmentResolver => new EanEnrichmentResolver);
+        $this->app->singleton(IsbnEnrichmentResolver::class, static fn (): IsbnEnrichmentResolver => new IsbnEnrichmentResolver);
+        $this->app->singleton(PostcodeEnrichmentResolver::class, static fn (): PostcodeEnrichmentResolver => new PostcodeEnrichmentResolver);
         $this->app->singleton(
             TargetValidator::class,
             static fn (Container $app): TargetValidator => new TargetValidator(
@@ -472,6 +541,7 @@ class OcrServiceProvider extends PackageServiceProvider
             BenchmarkCommand::class,
             StateExportCommand::class,
             StateImportCommand::class,
+            CheckDateTriggersCommand::class,
         ]);
     }
 
@@ -512,6 +582,12 @@ class OcrServiceProvider extends PackageServiceProvider
                 $key = $userId !== ''
                     ? 'user:'.$userId
                     : 'job:watch:'.$subject->driver;
+            } elseif ($subject instanceof DispatchOcrWebhook) {
+                $host = parse_url($subject->url, PHP_URL_HOST);
+                $target = is_string($host) && $host !== ''
+                    ? strtolower($host)
+                    : ($subject->deliveryId !== null && $subject->deliveryId !== '' ? $subject->deliveryId : $subject->event);
+                $key = 'webhook:'.hash('sha256', $target);
             } else {
                 $key = 'global';
             }

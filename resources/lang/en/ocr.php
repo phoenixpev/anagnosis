@@ -76,6 +76,16 @@ return [
         'reocr_unavailable' => 'Region re-OCR is unavailable because no compatible OCR driver binary is installed.',
         'template_inheritance_error' => 'The template inheritance chain could not be resolved.',
         'not_a_pdf' => 'This operation requires a PDF document.',
+        'figure_not_found' => 'The requested figure image could not be found.',
+        'handoff_not_found' => 'The requested handoff link could not be found.',
+        'handoff_expired' => 'This handoff link has expired.',
+        'handoff_quota_exceeded' => 'This handoff link has reached its maximum number of uploads.',
+        'drop_link_not_found' => 'The requested drop link could not be found.',
+        'drop_link_expired' => 'This drop link has expired.',
+        'drop_link_quota_exceeded' => 'This drop link has reached its maximum number of uploads.',
+        'four_eyes_self_approval_forbidden' => 'Self-approval is forbidden under dual-control review.',
+        'four_eyes_approver_required' => 'An authenticated approver is required for dual-control approval.',
+        'invalid_date_filter' => 'The supplied date value is invalid.',
     ],
 
     'quality' => [
