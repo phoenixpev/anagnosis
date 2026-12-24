@@ -143,6 +143,14 @@ final class OcrTargetRegistry
     }
 
     /**
+     * Clear explicit runtime target instances while preserving class-string and factory definitions.
+     */
+    public function flush(): void
+    {
+        $this->instances = [];
+    }
+
+    /**
      * Return allowlisted capability summaries for GET /ocr/capabilities.
      *
      * @return list<array{key: string, label: string, can_create: bool}>

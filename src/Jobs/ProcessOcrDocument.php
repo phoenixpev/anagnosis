@@ -273,14 +273,12 @@ final class ProcessOcrDocument implements ShouldQueue
 
         try {
             $workspaceStore = Container::getInstance()->make(WorkspaceStore::class);
-            if ($workspaceStore instanceof WorkspaceStore) {
-                $meta = $workspaceStore->getMeta($this->scanId);
-                if ($meta !== null) {
-                    $alreadyFailed = ($meta['status'] ?? null) === 'failed';
-                    $meta['status'] = 'failed';
-                    $meta['lastError'] = $redactedMessage;
-                    $workspaceStore->putScan($this->scanId, $meta);
-                }
+            $meta = $workspaceStore->getMeta($this->scanId);
+            if ($meta !== null) {
+                $alreadyFailed = ($meta['status'] ?? null) === 'failed';
+                $meta['status'] = 'failed';
+                $meta['lastError'] = $redactedMessage;
+                $workspaceStore->putScan($this->scanId, $meta);
             }
         } catch (\Throwable) {
             // Preserve the original failure flow if the workspace store is unavailable.

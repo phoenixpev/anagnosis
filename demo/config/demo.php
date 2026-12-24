@@ -5,6 +5,8 @@ declare(strict_types=1);
 return [
     'sandbox_mode' => (bool) env('DEMO_SANDBOX_MODE', true),
 
+    'auto_auth_enabled' => (bool) env('DEMO_AUTO_AUTH_ENABLED', false),
+
     'auto_auth_email' => env('DEMO_AUTO_AUTH_EMAIL', 'demo@anagnosis.test'),
 
     'samples' => [

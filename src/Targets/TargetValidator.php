@@ -8,6 +8,7 @@ use BackedEnum;
 use DateTimeInterface;
 use Illuminate\Container\Container;
 use Illuminate\Contracts\Auth\Authenticatable;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Foundation\Http\FormRequest;
@@ -574,20 +575,18 @@ final class TargetValidator
                 $seeded[$key] = $existingModel->getAttribute($fkName);
             } elseif ($existingModel->relationLoaded($key)) {
                 $loaded = $existingModel->getRelation($key);
-                if ($relation->kind() === OcrRelation::KIND_BELONGS_TO_MANY && $loaded instanceof \Illuminate\Database\Eloquent\Collection) {
+                if ($relation->kind() === OcrRelation::KIND_BELONGS_TO_MANY && $loaded instanceof Collection) {
                     $ids = [];
                     foreach ($loaded as $item) {
-                        if ($item instanceof Model) {
-                            $itemKey = $item->getKey();
-                            if (is_int($itemKey) || is_string($itemKey)) {
-                                $ids[] = $itemKey;
-                            }
+                        $itemKey = $item->getKey();
+                        if (is_int($itemKey) || is_string($itemKey)) {
+                            $ids[] = $itemKey;
                         }
                     }
                     $seeded[$key] = $ids;
                 } elseif ($loaded instanceof Model) {
                     $seeded[$key] = $loaded->toArray();
-                } elseif ($loaded instanceof \Illuminate\Database\Eloquent\Collection) {
+                } elseif ($loaded instanceof Collection) {
                     $seeded[$key] = $loaded->toArray();
                 }
             }

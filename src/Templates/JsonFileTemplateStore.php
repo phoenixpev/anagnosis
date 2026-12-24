@@ -99,7 +99,7 @@ final class JsonFileTemplateStore implements TemplateStore
         $targetPath = $this->safeTargetPath($directory, $template->slug);
 
         $existing = $this->readTemplateAtPath($targetPath, $ownerScopeKey);
-        $maxExistingVersion = $existing?->version ?? 0;
+        $maxExistingVersion = $existing->version ?? 0;
         $oldPathsToDelete = [];
 
         if ($template->id !== null && $template->id !== '') {

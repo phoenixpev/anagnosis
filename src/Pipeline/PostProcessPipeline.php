@@ -17,9 +17,13 @@ use Phoenixpev\Anagnosis\Data\OcrPageResult;
  */
 final class PostProcessPipeline
 {
+    private readonly ?Container $container;
+
     public function __construct(
         ?Container $container = null,
-    ) {}
+    ) {
+        $this->container = ($container === null || $container === ActiveContainer::getInstance()) ? null : $container;
+    }
 
     /**
      * @param  list<PostProcessStage|class-string<PostProcessStage>>|null  $stages
@@ -32,7 +36,7 @@ final class PostProcessPipeline
             return $page;
         }
 
-        $pipeline = new Pipeline(ActiveContainer::getInstance());
+        $pipeline = new Pipeline($this->container ?? ActiveContainer::getInstance());
 
         /** @var OcrPageResult $result */
         $result = $pipeline

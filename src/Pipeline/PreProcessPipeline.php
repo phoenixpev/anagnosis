@@ -18,10 +18,14 @@ use Phoenixpev\Anagnosis\Pipeline\Profiles\ProfileRegistry;
  */
 final class PreProcessPipeline
 {
+    private readonly ?Container $container;
+
     public function __construct(
         ?Container $container = null,
         private readonly ProfileRegistry $profiles = new ProfileRegistry,
-    ) {}
+    ) {
+        $this->container = ($container === null || $container === ActiveContainer::getInstance()) ? null : $container;
+    }
 
     /**
      * @param  list<PreProcessStage|class-string<PreProcessStage>>|null  $stages
@@ -34,7 +38,7 @@ final class PreProcessPipeline
             return $context;
         }
 
-        $pipeline = new Pipeline(ActiveContainer::getInstance());
+        $pipeline = new Pipeline($this->container ?? ActiveContainer::getInstance());
 
         /** @var PageImageContext $result */
         $result = $pipeline
