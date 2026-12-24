@@ -91,9 +91,57 @@ function preserveRelativeWorkerEntry(): Plugin {
     }
 }
 
+const PDF_WORKER_SPECIFIER = 'pdfjs-dist/build/pdf.worker.min.mjs'
+const PDF_WORKER_URL_SENTINEL = '__ANAGNOSIS_PDF_WORKER_URL__'
+const PDF_WORKER_SOURCE_URL_RE =
+    /new\s+URL\(\s*(['"])pdfjs-dist\/build\/pdf\.worker\.min\.mjs\1\s*,\s*import\.meta\.url\s*\)/g
+const PDF_WORKER_DYNAMIC_IMPORT_RE = /\bimport\(\s*PDF_WORKER_SPECIFIER\s*\)/g
+
+// Keep pdf.worker.min.mjs external in dist/ instead of letting Vite lib mode inline it or leave an unanalyzable import.
+function preserveExternalPdfWorker(): Plugin {
+    return {
+        name: 'anagnosis-preserve-external-pdf-worker',
+        apply: 'build',
+        enforce: 'pre',
+        transform(code, id) {
+            const normalizedId = (id.split('?', 1)[0] ?? '').replaceAll('\\', '/')
+            if (!normalizedId.endsWith('/resources/js/utils/pdfPreview.ts')) {
+                return null
+            }
+
+            const nextCode = code
+                .replace(PDF_WORKER_SOURCE_URL_RE, `new URL(${PDF_WORKER_URL_SENTINEL}, import.meta.url)`)
+                .replace(PDF_WORKER_DYNAMIC_IMPORT_RE, `import(${JSON.stringify(PDF_WORKER_SPECIFIER)})`)
+
+            if (nextCode === code) {
+                return null
+            }
+
+            return {
+                code: nextCode,
+                map: { mappings: '' },
+            }
+        },
+        renderChunk: {
+            order: 'post',
+            handler(code) {
+                if (!code.includes(PDF_WORKER_URL_SENTINEL)) {
+                    return null
+                }
+
+                return {
+                    code: code.replaceAll(PDF_WORKER_URL_SENTINEL, JSON.stringify(PDF_WORKER_SPECIFIER)),
+                    map: { mappings: '' },
+                }
+            },
+        },
+    }
+}
+
 export default defineConfig({
     plugins: [
         preserveRelativeWorkerEntry(),
+        preserveExternalPdfWorker(),
         vue(),
         tailwindcss(),
         dts({
