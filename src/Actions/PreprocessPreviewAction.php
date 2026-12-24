@@ -99,8 +99,8 @@ final class PreprocessPreviewAction
             $manualStages = $this->applyManualTransforms($afterPath, $overrides);
 
             $dimensions = @getimagesize($afterPath);
-            $width = is_array($dimensions) && is_int($dimensions[0] ?? null) ? $dimensions[0] : $preview['widthPx'];
-            $height = is_array($dimensions) && is_int($dimensions[1] ?? null) ? $dimensions[1] : $preview['heightPx'];
+            $width = is_array($dimensions) ? $dimensions[0] : $preview['widthPx'];
+            $height = is_array($dimensions) ? $dimensions[1] : $preview['heightPx'];
 
             $context = new PageImageContext(
                 pageNumber: $safePage,

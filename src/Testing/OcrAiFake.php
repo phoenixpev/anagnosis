@@ -85,10 +85,7 @@ final class OcrAiFake implements AiProvider
 
         $app = Facade::getFacadeApplication();
         if ($app !== null && $app->bound(OcrAiManager::class)) {
-            $resolved = $app->make(OcrAiManager::class);
-            if ($resolved instanceof OcrAiManager) {
-                $resolved->extend($providerKey, static fn (): AiProvider => $fake);
-            }
+            $app->make(OcrAiManager::class)->extend($providerKey, static fn (): AiProvider => $fake);
         }
 
         return $fake;

@@ -328,6 +328,7 @@ final class CreateScanAction
     /**
      * Execute OCR synchronously for an already-persisted scan (reused by ProcessOcrDocument job).
      *
+     * @param  array<string, mixed>  $meta
      * @param  list<array{path: string, originalFilename: string}>  $localFiles
      * @param  list<string>  $languages
      * @param  array<string, mixed>  $preprocessOverrides
@@ -723,8 +724,8 @@ final class CreateScanAction
                     $diskName,
                     $previewPath,
                     'image/png',
-                    is_int($info[0] ?? null) ? $info[0] : 0,
-                    is_int($info[1] ?? null) ? $info[1] : 0,
+                    $info[0],
+                    $info[1],
                     false,
                 );
                 $nextPage++;
