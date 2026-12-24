@@ -73,17 +73,11 @@ function buildGrayscaleGrid(
   return { grid, width, height };
 }
 
-/**
- * Computes the variance of a discrete 4-neighbor Laplacian kernel using Welford's
- * single-pass online algorithm for numerical stability. Higher values indicate sharper edges.
- */
-export function estimateLaplacianVariance(
-  imageData: ImageData,
-  options: { stride?: number } = {},
+function computeLaplacianVarianceFromGrid(
+  grid: Float32Array,
+  width: number,
+  height: number,
 ): number {
-  const stride = normalizeStride(options.stride);
-  const { grid, width, height } = buildGrayscaleGrid(imageData, stride);
-
   if (width < 3 || height < 3) {
     return 0;
   }
@@ -116,6 +110,19 @@ export function estimateLaplacianVariance(
   }
 
   return Number((m2 / count).toFixed(2));
+}
+
+/**
+ * Computes the variance of a discrete 4-neighbor Laplacian kernel using Welford's
+ * single-pass online algorithm for numerical stability. Higher values indicate sharper edges.
+ */
+export function estimateLaplacianVariance(
+  imageData: ImageData,
+  options: { stride?: number } = {},
+): number {
+  const stride = normalizeStride(options.stride);
+  const { grid, width, height } = buildGrayscaleGrid(imageData, stride);
+  return computeLaplacianVarianceFromGrid(grid, width, height);
 }
 
 /**
@@ -195,14 +202,50 @@ export function evaluateCameraQuality(
   options: CameraQualityOptions = {},
 ): CameraQualityMetrics {
   const blurThreshold = options.blurThreshold ?? DEFAULT_BLUR_VARIANCE_THRESHOLD;
-  const glareLumThreshold = options.glareLuminanceThreshold ?? DEFAULT_GLARE_LUMINANCE_THRESHOLD;
+  const glareLumThreshold = clampValue(
+    options.glareLuminanceThreshold ?? DEFAULT_GLARE_LUMINANCE_THRESHOLD,
+    0,
+    255,
+  );
   const glareRatioThreshold = options.glareRatioThreshold ?? DEFAULT_GLARE_RATIO_THRESHOLD;
   const lowLightThreshold = options.lowLightThreshold ?? DEFAULT_LOW_LIGHT_THRESHOLD;
   const stride = normalizeStride(options.stride);
 
-  const laplacianVariance = estimateLaplacianVariance(imageData, { stride });
-  const glareRatio = estimateGlareRatio(imageData, glareLumThreshold, stride);
-  const meanLuminance = estimateMeanLuminance(imageData, stride);
+  const srcWidth = Math.max(0, Math.floor(imageData.width));
+  const srcHeight = Math.max(0, Math.floor(imageData.height));
+  const width = Math.ceil(srcWidth / stride);
+  const height = Math.ceil(srcHeight / stride);
+  const grid = new Float32Array(width * height);
+  const pixels = imageData.data;
+
+  // Single BT.601 luminance pass computing glare ratio, mean luminance, and grayscale grid together.
+  let brightCount = 0;
+  let luminanceSum = 0;
+  let totalCount = 0;
+
+  for (let gy = 0; gy < height; gy += 1) {
+    const sy = gy * stride;
+    const rowOffset = sy * srcWidth;
+    const dstRow = gy * width;
+
+    for (let gx = 0; gx < width; gx += 1) {
+      const sx = gx * stride;
+      const byteOffset = (rowOffset + sx) * 4;
+      const lum = luminanceAt(pixels, byteOffset);
+      grid[dstRow + gx] = lum;
+      luminanceSum += lum;
+      if (lum >= glareLumThreshold) {
+        brightCount += 1;
+      }
+      totalCount += 1;
+    }
+  }
+
+  const laplacianVariance = computeLaplacianVarianceFromGrid(grid, width, height);
+  const glareRatio =
+    totalCount > 0 ? Number(clampValue(brightCount / totalCount, 0, 1).toFixed(4)) : 0;
+  const meanLuminance =
+    totalCount > 0 ? Number(clampValue(luminanceSum / totalCount, 0, 255).toFixed(2)) : 0;
 
   const isBlurry = laplacianVariance < blurThreshold;
   const hasGlare = glareRatio >= glareRatioThreshold;

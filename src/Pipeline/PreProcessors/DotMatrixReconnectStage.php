@@ -34,6 +34,11 @@ final class DotMatrixReconnectStage implements PreProcessStage
             return $next($context->withStage('dot_matrix_reconnect', ['skipped' => true, 'reason' => 'gd_unavailable']));
         }
 
+        $info = @getimagesize($context->imagePath);
+        if (is_array($info) && $info[0] > 0 && $info[1] > 0 && ($info[0] * $info[1]) > $this->maxPixels) {
+            return $next($context->withStage('dot_matrix_reconnect', ['applied' => false, 'reason' => 'exceeds_pixel_budget']));
+        }
+
         $bytes = @file_get_contents($context->imagePath);
         if (! is_string($bytes) || $bytes === '') {
             return $next($context->withStage('dot_matrix_reconnect', ['applied' => false, 'reason' => 'unreadable']));
@@ -58,6 +63,8 @@ final class DotMatrixReconnectStage implements PreProcessStage
             if (($width * $height) > $this->maxPixels) {
                 return $next($context->withStage('dot_matrix_reconnect', ['applied' => false, 'reason' => 'exceeds_pixel_budget']));
             }
+
+            imagepalettetotruecolor($src);
 
             $aggressive = ($context->overrides['dot_matrix_aggressive'] ?? false) === true;
             $neighborThreshold = $aggressive ? 1 : max(1, min(8, $this->minDarkNeighbors));

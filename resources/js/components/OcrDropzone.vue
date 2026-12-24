@@ -45,6 +45,7 @@ const emit = defineEmits<{
   scanned: [scan: ScanResponse];
   error: [message: string];
   'password-required': [scanId: string];
+  /** @deprecated Alias for `create-handoff` kept for backwards compatibility. */
   'qr-handoff': [];
   'create-handoff': [];
 }>();
@@ -57,6 +58,7 @@ const profileSelectId = useId();
 const passwordInputId = useId();
 const fileInputId = useId();
 const zeroServerImageId = useId();
+const zeroServerImageHintId = useId();
 const statusLiveId = useId();
 
 const t = computed(() => resolveTranslations(translations));
@@ -213,6 +215,18 @@ const activeDriverEntry = computed<DriverOptionEntry | null>(
   () => driverOptions.value.find((opt) => opt.key === resolvedDriver.value) ?? null,
 );
 
+const effectiveScanDriver = computed<string>(() =>
+  zeroServerImage.value ? 'browser_wasm' : resolvedDriver.value,
+);
+
+const effectiveLocality = computed<DataLocality>(() =>
+  zeroServerImage.value ? 'browser' : (activeDriverEntry.value?.locality ?? 'local_server'),
+);
+
+const showZeroServerDriverNotice = computed<boolean>(
+  () => zeroServerImage.value && resolvedDriver.value !== 'browser_wasm',
+);
+
 const progressPercent = computed<number | null>(() => {
   const raw = ocr.progress.value?.percent;
   if (raw === undefined || !Number.isFinite(raw)) {
@@ -333,12 +347,13 @@ async function runScan(files: File[]): Promise<void> {
     return;
   }
 
+  const targetDriver = effectiveScanDriver.value;
   const response = await ocr.upload(files, {
-    driver: resolvedDriver.value,
+    driver: targetDriver,
     profile: selectedProfile.value,
     targetKey,
     zeroServerImage: zeroServerImageDefault !== undefined ? zeroServerImage.value : undefined,
-    syncToServer: resolvedDriver.value === 'browser_wasm' ? false : undefined,
+    syncToServer: targetDriver === 'browser_wasm' ? false : undefined,
   });
 
   if (response !== null && response.status === 'completed' && !response.requires_password) {
@@ -487,7 +502,7 @@ function onZeroServerImageChange(event: Event): void {
 
       <div class="ocr-dropzone-badge-slot">
         <OcrPrivacyBadge
-          :driver-locality="activeDriverEntry?.locality ?? 'local_server'"
+          :driver-locality="effectiveLocality"
           :translations="translations"
         />
       </div>
@@ -501,15 +516,24 @@ function onZeroServerImageChange(event: Event): void {
           type="checkbox"
           class="ocr-dropzone-checkbox ocr-focus-ring"
           :checked="zeroServerImage"
+          :aria-describedby="zeroServerImageHintId"
           :disabled="ocr.isScanning.value"
           @change="onZeroServerImageChange"
         />
         <span>{{ t.capture.zero_server_image }}</span>
       </label>
-      <span class="ocr-subtle ocr-dropzone-toggle-hint">
+      <span :id="zeroServerImageHintId" class="ocr-subtle ocr-dropzone-toggle-hint">
         {{ t.capture.zero_server_image_hint }}
       </span>
     </div>
+
+    <p
+      v-if="showZeroServerDriverNotice"
+      class="ocr-banner ocr-banner-info ocr-dropzone-zero-server-notice"
+      role="status"
+    >
+      {{ t.capture.zero_server_image_browser_notice }}
+    </p>
 
     <!-- Unavailable driver hints (accessible equivalent of option tooltips) -->
     <ul v-if="unavailableDrivers.length > 0" class="ocr-dropzone-hints ocr-subtle">
@@ -907,5 +931,10 @@ function onZeroServerImageChange(event: Event): void {
 
 .ocr-dropzone-toggle-hint {
   font-size: 0.75rem;
+}
+
+.ocr-dropzone-zero-server-notice {
+  margin: 0;
+  font-size: 0.8125rem;
 }
 </style>

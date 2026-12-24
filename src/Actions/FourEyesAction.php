@@ -7,10 +7,14 @@ namespace Phoenixpev\Anagnosis\Actions;
 use Illuminate\Contracts\Auth\Authenticatable;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Facades\Facade;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Str;
 use Phoenixpev\Anagnosis\Exceptions\OcrException;
+use Phoenixpev\Anagnosis\Exceptions\OptimisticLockConflictException;
 use Phoenixpev\Anagnosis\Models\OcrExtraction;
 use Phoenixpev\Anagnosis\Targets\FourEyesApprovalService;
+use Phoenixpev\Anagnosis\Targets\OcrTargetRegistry;
 
 /**
  * Dual-control (four-eyes) extraction approval workflow actions.
@@ -22,6 +26,7 @@ final class FourEyesAction
 {
     public function __construct(
         private readonly FourEyesApprovalService $fourEyesService = new FourEyesApprovalService,
+        private readonly ?OcrTargetRegistry $targetRegistry = null,
     ) {}
 
     public function requestApproval(
@@ -64,6 +69,15 @@ final class FourEyesAction
 
         $extraction = $this->findForReview($extractionId, $user);
 
+        if ($expectedVersion === null || $expectedVersion < 1) {
+            throw new OptimisticLockConflictException(
+                message: (string) __('anagnosis::ocr.errors.optimistic_lock_conflict'),
+                lockedBy: $extraction->locked_by_user_id !== null ? (string) $extraction->locked_by_user_id : null,
+                expectedVersion: null,
+                currentVersion: $extraction->version_lock,
+            );
+        }
+
         return $this->fourEyesService->approve(
             extraction: $extraction,
             approver: $user,
@@ -87,6 +101,15 @@ final class FourEyesAction
         }
 
         $extraction = $this->findForReview($extractionId, $user);
+
+        if ($expectedVersion === null || $expectedVersion < 1) {
+            throw new OptimisticLockConflictException(
+                message: (string) __('anagnosis::ocr.errors.optimistic_lock_conflict'),
+                lockedBy: $extraction->locked_by_user_id !== null ? (string) $extraction->locked_by_user_id : null,
+                expectedVersion: null,
+                currentVersion: $extraction->version_lock,
+            );
+        }
 
         return $this->fourEyesService->reject(
             extraction: $extraction,
@@ -126,7 +149,41 @@ final class FourEyesAction
             throw $this->notFoundException();
         }
 
+        if (! Gate::forUser($user)->allows('reviewOcrExtractions', $extraction)) {
+            throw new OcrException(
+                message: (string) __('anagnosis::ocr.errors.forbidden'),
+                errorCode: 'forbidden',
+                httpStatus: 403,
+            );
+        }
+
+        $targetKey = is_string($extraction->target_key) ? trim($extraction->target_key) : '';
+        if ($targetKey !== '') {
+            $target = $this->resolveTargetRegistry()?->get($targetKey);
+            if ($target !== null && ! $target->isAuthorized($user, null, 'create')) {
+                throw new OcrException(
+                    message: (string) __('anagnosis::ocr.errors.forbidden'),
+                    errorCode: 'forbidden',
+                    httpStatus: 403,
+                );
+            }
+        }
+
         return $extraction;
+    }
+
+    private function resolveTargetRegistry(): ?OcrTargetRegistry
+    {
+        if ($this->targetRegistry !== null) {
+            return $this->targetRegistry;
+        }
+
+        $app = Facade::getFacadeApplication();
+        if ($app !== null && $app->bound(OcrTargetRegistry::class)) {
+            return $app->make(OcrTargetRegistry::class);
+        }
+
+        return null;
     }
 
     private function assertUuid(string $extractionId): void

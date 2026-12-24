@@ -8,6 +8,8 @@ use Phoenixpev\Anagnosis\Contracts\OcrExporter;
 use Phoenixpev\Anagnosis\Data\ExportArtifact;
 use Phoenixpev\Anagnosis\Data\OcrResult;
 use Phoenixpev\Anagnosis\Enums\ExportFormat;
+use Phoenixpev\Anagnosis\Support\LogRedactor;
+use Phoenixpev\Anagnosis\Targets\ChainOfCustodyHasher;
 
 /**
  * Pure-PHP printable chain-of-custody and extraction audit summary PDF exporter.
@@ -67,6 +69,8 @@ final class AuditPdfExporter implements OcrExporter
     private function buildReportRows(OcrResult $result, array $options): array
     {
         $includeValues = ($options['include_field_values'] ?? false) === true;
+        $redactor = $includeValues ? null : new LogRedactor;
+        $payloadHash = (new ChainOfCustodyHasher)->hashPayload($result->extractedFields);
 
         $rows = [
             ['text' => 'OCR Chain-of-Custody & Extraction Audit Report', 'style' => 'title'],
@@ -75,14 +79,26 @@ final class AuditPdfExporter implements OcrExporter
             ['text' => 'Document Summary', 'style' => 'heading'],
             ['text' => 'Document ID: '.($result->id !== '' ? $result->id : 'N/A'), 'style' => 'body'],
             ['text' => 'SHA-256 Hash: '.($result->fileHash !== '' ? $result->fileHash : 'N/A'), 'style' => 'mono'],
-            ['text' => 'Pages: '.count($result->pages).' | Average Confidence: '.sprintf('%.2f%%', $result->averageConfidence * 100), 'style' => 'body'],
-            ['text' => 'Barcodes: '.count($result->barcodes).' | Figures: '.count($result->figures).' | Warnings: '.count($result->warnings), 'style' => 'body'],
-            ['text' => 'Quality Score: '.$result->qualityReport->overallScore.' / 100 (Ink Coverage: '.sprintf('%.2f%%', $result->qualityReport->inkCoverageRatio * 100).')', 'style' => 'body'],
-            ['text' => '', 'style' => 'rule'],
-            ['text' => 'Execution Trace', 'style' => 'heading'],
-            ['text' => 'Driver: '.$result->trace->driver.' | Engine: '.$result->trace->engine, 'style' => 'body'],
-            ['text' => 'Data Locality: '.$result->trace->dataLocality->value.' | Cache Hit: '.($result->trace->cacheHit ? 'yes' : 'no').' | Retries: '.$result->trace->retryCount, 'style' => 'body'],
+            ['text' => 'Extracted Payload SHA-256: '.$payloadHash, 'style' => 'mono'],
         ];
+
+        $previousHash = $options['previous_hash'] ?? null;
+        if (is_string($previousHash) && trim($previousHash) !== '') {
+            $rows[] = ['text' => 'Previous Chain Hash: '.trim($previousHash), 'style' => 'mono'];
+        }
+
+        $chainHash = $options['chain_hash'] ?? null;
+        if (is_string($chainHash) && trim($chainHash) !== '') {
+            $rows[] = ['text' => 'Chain Hash: '.trim($chainHash), 'style' => 'mono'];
+        }
+
+        $rows[] = ['text' => 'Pages: '.count($result->pages).' | Average Confidence: '.sprintf('%.2f%%', $result->averageConfidence * 100), 'style' => 'body'];
+        $rows[] = ['text' => 'Barcodes: '.count($result->barcodes).' | Figures: '.count($result->figures).' | Warnings: '.count($result->warnings), 'style' => 'body'];
+        $rows[] = ['text' => 'Quality Score: '.$result->qualityReport->overallScore.' / 100 (Ink Coverage: '.sprintf('%.2f%%', $result->qualityReport->inkCoverageRatio * 100).')', 'style' => 'body'];
+        $rows[] = ['text' => '', 'style' => 'rule'];
+        $rows[] = ['text' => 'Execution Trace', 'style' => 'heading'];
+        $rows[] = ['text' => 'Driver: '.$result->trace->driver.' | Engine: '.$result->trace->engine, 'style' => 'body'];
+        $rows[] = ['text' => 'Data Locality: '.$result->trace->dataLocality->value.' | Cache Hit: '.($result->trace->cacheHit ? 'yes' : 'no').' | Retries: '.$result->trace->retryCount, 'style' => 'body'];
 
         if ($result->trace->stageTimingsMs !== []) {
             $timingParts = [];
@@ -119,7 +135,8 @@ final class AuditPdfExporter implements OcrExporter
             $rows[] = ['text' => 'Warnings ('.count($result->warnings).')', 'style' => 'heading'];
             foreach ($result->warnings as $warning) {
                 $pageLabel = $warning->page !== null ? "p{$warning->page}" : 'doc';
-                $rows[] = ['text' => "[{$warning->severity}] ({$pageLabel}) {$warning->code}: {$warning->message}", 'style' => 'body'];
+                $message = $redactor !== null ? $redactor->redactString($warning->message) : $warning->message;
+                $rows[] = ['text' => "[{$warning->severity}] ({$pageLabel}) {$warning->code}: {$message}", 'style' => 'body'];
             }
         }
 
@@ -129,11 +146,13 @@ final class AuditPdfExporter implements OcrExporter
             $rows[] = ['text' => 'Chain-of-Custody Events', 'style' => 'heading'];
             foreach ($auditEvents as $event) {
                 if (is_string($event)) {
-                    $rows[] = ['text' => '* '.$event, 'style' => 'mono'];
+                    $eventText = $redactor !== null ? $redactor->redactString($event) : $event;
+                    $rows[] = ['text' => '* '.$eventText, 'style' => 'mono'];
                 } elseif (is_array($event)) {
                     $time = is_string($event['created_at'] ?? null) ? $event['created_at'] : '';
                     $action = is_string($event['action'] ?? null) ? $event['action'] : 'event';
-                    $actor = is_string($event['actor'] ?? null) ? $event['actor'] : 'system';
+                    $rawActor = is_string($event['actor'] ?? null) ? $event['actor'] : 'system';
+                    $actor = $redactor !== null ? $redactor->redactString($rawActor) : $rawActor;
                     $rows[] = ['text' => trim("{$time} | {$action} | {$actor}"), 'style' => 'mono'];
                 }
             }
@@ -180,9 +199,11 @@ final class AuditPdfExporter implements OcrExporter
                 default => ['/F1', 9.5, 13.5, 92],
             };
 
-            $wrapped = $row['text'] === ''
+            // Transcode UTF-8 to single-byte Windows-1252 before wordwrap so multibyte chars are never split.
+            $normalized = $this->normalizePdfText($row['text']);
+            $wrapped = $normalized === ''
                 ? ['']
-                : explode("\n", wordwrap($row['text'], $maxChars, "\n", true));
+                : explode("\n", wordwrap($normalized, $maxChars, "\n", true));
 
             foreach ($wrapped as $line) {
                 if ($y - $leading < self::BOTTOM_Y) {
@@ -197,7 +218,7 @@ final class AuditPdfExporter implements OcrExporter
                         $fontSize,
                         self::MARGIN_X,
                         $y,
-                        $this->escapePdfText($line),
+                        $this->escapePdfLiteral($line),
                     );
                 }
                 $y -= $leading;
@@ -225,7 +246,7 @@ final class AuditPdfExporter implements OcrExporter
             $commands[] = sprintf(
                 'BT /F1 8.00 Tf 0.40 0.40 0.40 rg 1 0 0 1 %.2F 30.00 Tm (%s) Tj 0 0 0 rg ET',
                 self::MARGIN_X,
-                $this->escapePdfText("anagnosis audit summary | {$shortId} | Page {$pageNum} / {$totalPages}"),
+                $this->escapePdfLiteral($this->normalizePdfText("anagnosis audit summary | {$shortId} | Page {$pageNum} / {$totalPages}")),
             );
 
             $stream = implode("\n", $commands)."\n";
@@ -267,7 +288,7 @@ final class AuditPdfExporter implements OcrExporter
         return $pdf;
     }
 
-    private function escapePdfText(string $text): string
+    private function normalizePdfText(string $text): string
     {
         $encoded = function_exists('iconv')
             ? @iconv('UTF-8', 'Windows-1252//TRANSLIT//IGNORE', $text)
@@ -277,8 +298,11 @@ final class AuditPdfExporter implements OcrExporter
             $encoded = $text;
         }
 
-        $encoded = (string) preg_replace('/[\x00-\x1F\x7F]/', ' ', $encoded);
+        return (string) preg_replace('/[\x00-\x1F\x7F]/', ' ', $encoded);
+    }
 
+    private function escapePdfLiteral(string $encoded): string
+    {
         return str_replace(['\\', '(', ')'], ['\\\\', '\\(', '\\)'], $encoded);
     }
 }

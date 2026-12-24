@@ -71,9 +71,9 @@ final class MultiItemSegmenterStage implements PreProcessStage
             return [];
         }
 
-        $gridW = min(240, $srcW);
-        $scale = $gridW / $srcW;
-        $gridH = max(24, (int) round($srcH * $scale));
+        $scale = min(1.0, 240 / max($srcW, $srcH));
+        $gridW = max(1, (int) round($srcW * $scale));
+        $gridH = max(1, (int) round($srcH * $scale));
 
         $thumb = imagecreatetruecolor($gridW, $gridH);
         if (! $thumb instanceof \GdImage) {

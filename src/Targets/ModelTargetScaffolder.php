@@ -49,6 +49,8 @@ final class ModelTargetScaffolder
         'privilege',
         'privileges',
         'tenant_id',
+        'company_id',
+        'customer_id',
         'organization_id',
         'org_id',
         'team_id',
@@ -57,13 +59,22 @@ final class ModelTargetScaffolder
         'workspace_id',
         'account_id',
         'user_id',
+        'created_by',
+        'created_by_user_id',
+        'approved_by_user_id',
+        'role_id',
+        'is_owner',
+        'super_admin',
+        'signing_key',
+        'encryption_key',
+        'ssh_key',
         'email_verified_at',
         'created_at',
         'updated_at',
         'deleted_at',
     ];
 
-    private const string SENSITIVE_COLUMN_PATTERN = '/(^|_)(password|passwd|secret|token|api_key|private_key|is_admin|tenant_id)(_|$)/i';
+    private const string SENSITIVE_COLUMN_PATTERN = '/(^|_)(password|passwd|secret|token|api_key|private_key|signing_key|encryption_key|ssh_key|is_admin|is_owner|super_admin|tenant_id|company_id|customer_id|role_id|created_by|created_by_user_id|approved_by_user_id)(_|$)/i';
 
     /**
      * @param  class-string<Model>  $modelClass
@@ -108,12 +119,25 @@ final class ModelTargetScaffolder
         $fillable = $model->getFillable();
         $hidden = $this->normalizeKeys($model->getHidden());
         $casts = $model->getCasts();
+        if ($reflection->hasMethod('casts')) {
+            $castsMethod = $reflection->getMethod('casts');
+            if ($castsMethod->getNumberOfRequiredParameters() === 0) {
+                $methodCasts = $castsMethod->invoke($castsMethod->isStatic() ? null : $model);
+                if (is_array($methodCasts)) {
+                    foreach ($methodCasts as $castColumn => $castDefinition) {
+                        if (is_string($castColumn)) {
+                            $casts[$castColumn] = $castDefinition;
+                        }
+                    }
+                }
+            }
+        }
         $allowlist = $this->normalizeKeys($only);
         $hasAllowlist = $allowlist !== [];
 
         /** @var array<string, true> $selectedKeys */
         $selectedKeys = [];
-        $hiddenSet = array_fill_keys($hidden, true);
+        $hiddenSet = array_fill_keys(array_map('strtolower', $hidden), true);
         $deniedSet = array_fill_keys(self::DENIED_DEFAULT_COLUMNS, true);
 
         if ($hasAllowlist) {
@@ -122,7 +146,7 @@ final class ModelTargetScaffolder
             }
         } else {
             foreach ($this->normalizeKeys($fillable) as $column) {
-                if (isset($hiddenSet[$column]) || $this->isDeniedByDefault($column, $deniedSet)) {
+                if (isset($hiddenSet[strtolower($column)]) || $this->isDeniedByDefault($column, $deniedSet)) {
                     continue;
                 }
 

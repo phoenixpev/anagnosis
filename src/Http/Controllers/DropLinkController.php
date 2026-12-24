@@ -14,6 +14,12 @@ use Phoenixpev\Anagnosis\Http\Requests\StoreDropLinkRequest;
 
 final class DropLinkController extends Controller
 {
+    /** @var array<string, string> */
+    private const array PRIVATE_HEADERS = [
+        'Cache-Control' => 'private, no-store, max-age=0',
+        'Referrer-Policy' => 'no-referrer',
+    ];
+
     public function store(
         StoreDropLinkRequest $request,
         DropLinkAction $action,
@@ -24,10 +30,10 @@ final class DropLinkController extends Controller
                 user: $request->user(),
             );
         } catch (OcrException $e) {
-            return response()->json($e->toArray(), $e->httpStatus);
+            return $this->respondWithOcrException($e);
         }
 
-        return response()->json($payload, 201);
+        return response()->json($payload, 201)->withHeaders(self::PRIVATE_HEADERS);
     }
 
     public function show(
@@ -37,10 +43,10 @@ final class DropLinkController extends Controller
         try {
             $payload = $action->show($token);
         } catch (OcrException $e) {
-            return response()->json($e->toArray(), $e->httpStatus);
+            return $this->respondWithOcrException($e);
         }
 
-        return response()->json($payload);
+        return response()->json($payload)->withHeaders(self::PRIVATE_HEADERS);
     }
 
     public function upload(
@@ -53,15 +59,25 @@ final class DropLinkController extends Controller
             return response()->json([
                 'code' => 'missing_document',
                 'message' => 'A single uploaded file is required.',
-            ], 422);
+            ], 422)->withHeaders(self::PRIVATE_HEADERS);
         }
 
         try {
             $payload = $action->upload($token, $file);
         } catch (OcrException $e) {
-            return response()->json($e->toArray(), $e->httpStatus);
+            return $this->respondWithOcrException($e);
         }
 
-        return response()->json($payload, 202);
+        return response()->json($payload, 202)->withHeaders(self::PRIVATE_HEADERS);
+    }
+
+    private function respondWithOcrException(OcrException $e): JsonResponse
+    {
+        if ($e->httpStatus >= 500) {
+            report($e);
+        }
+
+        return response()->json($e->toArray(), $e->httpStatus)
+            ->withHeaders(self::PRIVATE_HEADERS);
     }
 }

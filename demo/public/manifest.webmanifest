@@ -17,8 +17,7 @@
           "name": "files",
           "accept": [
             "image/*",
-            "application/pdf",
-            "text/plain"
+            "application/pdf"
           ]
         }
       ]

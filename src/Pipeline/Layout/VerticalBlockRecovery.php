@@ -16,6 +16,8 @@ use Phoenixpev\Anagnosis\Data\OcrWord;
  */
 final class VerticalBlockRecovery
 {
+    private const int MAX_IMAGE_CANDIDATES = 200;
+
     /**
      * @return list<array{bbox: BoundingBox, orientation_degrees: 90|270, source: 'ocr'|'image', text: string, confidence: float}>
      */
@@ -118,9 +120,9 @@ final class VerticalBlockRecovery
                 return [];
             }
 
-            $gridW = min(200, $srcW);
-            $scale = $gridW / $srcW;
-            $gridH = max(40, (int) round($srcH * $scale));
+            $scale = min(1.0, 240 / max($srcW, $srcH));
+            $gridW = max(1, (int) round($srcW * $scale));
+            $gridH = max(1, (int) round($srcH * $scale));
 
             $thumb = imagecreatetruecolor($gridW, $gridH);
             if (! $thumb instanceof \GdImage) {
@@ -236,6 +238,10 @@ final class VerticalBlockRecovery
                     'text' => '',
                     'confidence' => round(min(0.9, 0.4 + $density), 4),
                 ];
+
+                if (count($results) >= self::MAX_IMAGE_CANDIDATES) {
+                    break 2;
+                }
             }
         }
 
@@ -260,12 +266,11 @@ final class VerticalBlockRecovery
             return [];
         }
 
-        usort($shortWords, static function ($a, $b): int {
-            $cxDiff = $a->bbox->centerX() <=> $b->bbox->centerX();
+        usort($shortWords, static function (OcrWord $a, OcrWord $b): int {
+            $bucketA = (int) round($a->bbox->centerX() / 0.025);
+            $bucketB = (int) round($b->bbox->centerX() / 0.025);
 
-            return abs($a->bbox->centerX() - $b->bbox->centerX()) < 0.025
-                ? ($a->bbox->y <=> $b->bbox->y)
-                : $cxDiff;
+            return $bucketA <=> $bucketB ?: ($a->bbox->y <=> $b->bbox->y);
         });
 
         $clusters = [];

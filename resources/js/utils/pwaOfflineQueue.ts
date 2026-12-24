@@ -5,7 +5,7 @@
  */
 
 import type { OcrProfile, OfflineQueueFlushResult, OfflineQueueItem } from '../types';
-import { isAbortError } from './http';
+import { isAbortError, OcrApiError } from './http';
 
 export const DEFAULT_OFFLINE_QUEUE_DB_NAME = 'anagnosis_pwa_offline_queue' as const;
 export const DEFAULT_OFFLINE_QUEUE_STORE_NAME = 'uploads' as const;
@@ -103,7 +103,62 @@ function isQueueItem(value: unknown): value is OfflineQueueItem {
 }
 
 function sortOldestFirst(items: OfflineQueueItem[]): OfflineQueueItem[] {
-  return [...items].sort((a, b) => a.created_at.localeCompare(b.created_at));
+  return [...items].sort((a, b) => {
+    const cmp = a.created_at.localeCompare(b.created_at);
+    if (cmp !== 0) {
+      return cmp;
+    }
+    return (a.queue_seq ?? 0) - (b.queue_seq ?? 0);
+  });
+}
+
+function isQuotaExceededError(error: unknown): boolean {
+  if (error instanceof DOMException) {
+    return error.name === 'QuotaExceededError' || error.name === 'NS_ERROR_DOM_QUOTA_REACHED';
+  }
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'name' in error &&
+    ((error as { name?: unknown }).name === 'QuotaExceededError' ||
+      (error as { name?: unknown }).name === 'NS_ERROR_DOM_QUOTA_REACHED')
+  );
+}
+
+function isOfflineOrNetworkError(cause: unknown): boolean {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return true;
+  }
+  if (cause instanceof TypeError) {
+    return true;
+  }
+  return cause instanceof DOMException && cause.name === 'NetworkError';
+}
+
+function isTerminalClientError(cause: unknown): boolean {
+  return (
+    cause instanceof OcrApiError &&
+    cause.status >= 400 &&
+    cause.status < 500 &&
+    cause.status !== 408 &&
+    cause.status !== 429
+  );
+}
+
+function isRetryDeferred(item: OfflineQueueItem, nowMs = Date.now()): boolean {
+  if (!item.next_retry_at) {
+    return false;
+  }
+  const retryAtMs = Date.parse(item.next_retry_at);
+  return Number.isFinite(retryAtMs) && retryAtMs > nowMs;
+}
+
+function computeNextRetryAtIso(attempts: number, nowMs = Date.now()): string {
+  const baseMs = 2_000;
+  const maxMs = 5 * 60 * 1000;
+  const expMs = Math.min(maxMs, baseMs * Math.pow(2, Math.max(0, attempts - 1)));
+  const jitter = 0.8 + Math.random() * 0.4;
+  return new Date(nowMs + Math.round(expMs * jitter)).toISOString();
 }
 
 function sanitizeErrorMessage(cause: unknown): string {
@@ -140,6 +195,25 @@ export function createOfflineQueue(options: OfflineQueueOptions = {}): OfflineQu
   let dbInstance: IDBDatabase | null = null;
   let openPromise: Promise<IDBDatabase | null> | null = null;
   let closed = false;
+  let enqueueSeq = 0;
+  let clearEpoch = 0;
+  let activeFlush: Promise<OfflineQueueFlushResult> | null = null;
+  const deletedDuringFlush = new Set<string>();
+
+  const fallbackToMemory = (): void => {
+    if (dbInstance !== null) {
+      try {
+        dbInstance.close();
+      } catch {
+        // Ignore close errors while transitioning to in-memory fallback.
+      }
+      dbInstance = null;
+    }
+    openPromise = null;
+    if (!closed) {
+      usingFallback = true;
+    }
+  };
 
   const computeEvictions = (
     items: OfflineQueueItem[],
@@ -218,8 +292,7 @@ export function createOfflineQueue(options: OfflineQueueOptions = {}): OfflineQu
       try {
         request = indexedDB.open(dbName, version);
       } catch {
-        usingFallback = true;
-        openPromise = null;
+        fallbackToMemory();
         resolve(null);
         return;
       }
@@ -234,7 +307,7 @@ export function createOfflineQueue(options: OfflineQueueOptions = {}): OfflineQu
 
       request.onsuccess = () => {
         const db = request.result;
-        if (closed) {
+        if (closed || usingFallback) {
           db.close();
           openPromise = null;
           resolve(null);
@@ -252,18 +325,12 @@ export function createOfflineQueue(options: OfflineQueueOptions = {}): OfflineQu
       };
 
       request.onerror = () => {
-        if (!closed) {
-          usingFallback = true;
-        }
-        openPromise = null;
+        fallbackToMemory();
         resolve(null);
       };
 
       request.onblocked = () => {
-        if (!closed) {
-          usingFallback = true;
-        }
-        openPromise = null;
+        fallbackToMemory();
         resolve(null);
       };
     });
@@ -290,71 +357,261 @@ export function createOfflineQueue(options: OfflineQueueOptions = {}): OfflineQu
         };
 
         req.onerror = () => {
-          usingFallback = true;
+          fallbackToMemory();
           resolve(null);
         };
       } catch {
-        usingFallback = true;
+        fallbackToMemory();
         resolve(null);
       }
     });
   };
 
-  const putItem = async (item: OfflineQueueItem, deleteIds: readonly string[] = []): Promise<void> => {
+  const evictOldestInDb = (db: IDBDatabase, excludeId: string): Promise<boolean> => {
+    return new Promise<boolean>((resolve) => {
+      let deletedCount = 0;
+      try {
+        const tx = db.transaction(storeName, 'readwrite');
+        const store = tx.objectStore(storeName);
+        const req = store.getAll();
+
+        req.onsuccess = () => {
+          const rawList: unknown[] = Array.isArray(req.result) ? req.result : [];
+          const items: OfflineQueueItem[] = [];
+          for (const raw of rawList) {
+            if (isQueueItem(raw) && raw.id !== excludeId) {
+              items.push(raw);
+            }
+          }
+
+          const nowMs = Date.now();
+          const expiredIds: string[] = [];
+          const active: OfflineQueueItem[] = [];
+          for (const entry of items) {
+            if (isExpiredItem(entry, nowMs)) {
+              expiredIds.push(entry.id);
+            } else {
+              active.push(entry);
+            }
+          }
+
+          if (expiredIds.length > 0) {
+            for (const id of expiredIds) {
+              store.delete(id);
+            }
+            deletedCount = expiredIds.length;
+            return;
+          }
+
+          const oldest = sortOldestFirst(active)[0];
+          if (oldest !== undefined) {
+            store.delete(oldest.id);
+            deletedCount = 1;
+          }
+        };
+
+        tx.oncomplete = () => resolve(deletedCount > 0);
+        tx.onerror = () => resolve(false);
+        tx.onabort = () => resolve(false);
+      } catch {
+        resolve(false);
+      }
+    });
+  };
+
+  const enqueueAtomicInDb = (
+    db: IDBDatabase,
+    item: OfflineQueueItem,
+    allowQuotaRetry: boolean,
+  ): Promise<void> => {
+    return new Promise<void>((resolve, reject) => {
+      let txError: unknown = null;
+      let settled = false;
+
+      const handleFailure = (err: unknown): void => {
+        if (settled) {
+          return;
+        }
+        if (isQuotaExceededError(err)) {
+          settled = true;
+          if (!allowQuotaRetry) {
+            reject(err);
+            return;
+          }
+          void (async () => {
+            const evicted = await evictOldestInDb(db, item.id);
+            if (!evicted) {
+              reject(err);
+              return;
+            }
+            try {
+              await enqueueAtomicInDb(db, item, false);
+              resolve();
+            } catch (retryErr) {
+              reject(retryErr);
+            }
+          })();
+          return;
+        }
+        settled = true;
+        fallbackToMemory();
+        memoryFallback.set(item.id, item);
+        pruneMemory(0);
+        resolve();
+      };
+
+      try {
+        const tx = db.transaction(storeName, 'readwrite');
+        const store = tx.objectStore(storeName);
+        const getAllReq = store.getAll();
+
+        getAllReq.onsuccess = () => {
+          const rawList: unknown[] = Array.isArray(getAllReq.result) ? getAllReq.result : [];
+          const existing: OfflineQueueItem[] = [];
+          for (const raw of rawList) {
+            if (isQueueItem(raw) && raw.id !== item.id) {
+              existing.push(raw);
+            }
+          }
+          const { expiredIds, evictedIds } = computeEvictions(existing, item.size_bytes);
+          for (const id of expiredIds) {
+            store.delete(id);
+          }
+          for (const id of evictedIds) {
+            store.delete(id);
+          }
+          store.put(item);
+        };
+
+        getAllReq.onerror = () => {
+          txError = getAllReq.error ?? txError;
+        };
+
+        tx.oncomplete = () => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          resolve();
+        };
+
+        tx.onerror = () => {
+          txError = tx.error ?? txError;
+        };
+
+        tx.onabort = () => {
+          handleFailure(tx.error ?? txError);
+        };
+      } catch (cause) {
+        handleFailure(cause);
+      }
+    });
+  };
+
+  const putItem = async (
+    item: OfflineQueueItem,
+    deleteIds: readonly string[] = [],
+    onlyIfExists = false,
+    allowQuotaRetry = true,
+  ): Promise<boolean> => {
     const db = await openDb();
     if (db === null) {
+      if (onlyIfExists && !memoryFallback.has(item.id)) {
+        return false;
+      }
       for (const id of deleteIds) {
         memoryFallback.delete(id);
       }
       memoryFallback.set(item.id, item);
       pruneMemory(0);
-      return;
+      return true;
     }
 
-    await new Promise<void>((resolve) => {
-      try {
-        const tx = db.transaction(storeName, 'readwrite');
-        const store = tx.objectStore(storeName);
-        for (const id of deleteIds) {
-          store.delete(id);
+    return await new Promise<boolean>((resolve, reject) => {
+      let txError: unknown = null;
+      let existed = true;
+      let settled = false;
+
+      const handleFailure = (err: unknown): void => {
+        if (settled) {
+          return;
         }
-        store.put(item);
-
-        tx.oncomplete = () => {
-          for (const id of deleteIds) {
-            memoryFallback.delete(id);
+        if (isQuotaExceededError(err)) {
+          settled = true;
+          if (!allowQuotaRetry) {
+            reject(err);
+            return;
           }
-          memoryFallback.set(item.id, item);
-          resolve();
-        };
-
-        tx.onerror = () => {
-          usingFallback = true;
-          for (const id of deleteIds) {
-            memoryFallback.delete(id);
-          }
-          memoryFallback.set(item.id, item);
-          pruneMemory(0);
-          resolve();
-        };
-
-        tx.onabort = () => {
-          usingFallback = true;
-          for (const id of deleteIds) {
-            memoryFallback.delete(id);
-          }
-          memoryFallback.set(item.id, item);
-          pruneMemory(0);
-          resolve();
-        };
-      } catch {
-        usingFallback = true;
+          void (async () => {
+            const evicted = await evictOldestInDb(db, item.id);
+            if (!evicted) {
+              reject(err);
+              return;
+            }
+            try {
+              const saved = await putItem(item, deleteIds, onlyIfExists, false);
+              resolve(saved);
+            } catch (retryErr) {
+              reject(retryErr);
+            }
+          })();
+          return;
+        }
+        settled = true;
+        fallbackToMemory();
+        if (onlyIfExists && !memoryFallback.has(item.id)) {
+          resolve(false);
+          return;
+        }
         for (const id of deleteIds) {
           memoryFallback.delete(id);
         }
         memoryFallback.set(item.id, item);
         pruneMemory(0);
-        resolve();
+        resolve(true);
+      };
+
+      try {
+        const tx = db.transaction(storeName, 'readwrite');
+        const store = tx.objectStore(storeName);
+
+        for (const id of deleteIds) {
+          store.delete(id);
+        }
+
+        if (onlyIfExists) {
+          const checkReq = store.get(item.id);
+          checkReq.onsuccess = () => {
+            if (isQueueItem(checkReq.result)) {
+              store.put(item);
+            } else {
+              existed = false;
+            }
+          };
+          checkReq.onerror = () => {
+            txError = checkReq.error ?? txError;
+          };
+        } else {
+          store.put(item);
+        }
+
+        tx.oncomplete = () => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          resolve(existed);
+        };
+
+        tx.onerror = () => {
+          txError = tx.error ?? txError;
+        };
+
+        tx.onabort = () => {
+          handleFailure(tx.error ?? txError);
+        };
+      } catch (cause) {
+        handleFailure(cause);
       }
     });
   };
@@ -364,12 +621,11 @@ export function createOfflineQueue(options: OfflineQueueOptions = {}): OfflineQu
       return;
     }
 
-    for (const id of ids) {
-      memoryFallback.delete(id);
-    }
-
     const db = await openDb();
     if (db === null) {
+      for (const id of ids) {
+        memoryFallback.delete(id);
+      }
       return;
     }
 
@@ -383,15 +639,15 @@ export function createOfflineQueue(options: OfflineQueueOptions = {}): OfflineQu
 
         tx.oncomplete = () => resolve();
         tx.onerror = () => {
-          usingFallback = true;
+          fallbackToMemory();
           resolve();
         };
         tx.onabort = () => {
-          usingFallback = true;
+          fallbackToMemory();
           resolve();
         };
       } catch {
-        usingFallback = true;
+        fallbackToMemory();
         resolve();
       }
     });
@@ -453,6 +709,7 @@ export function createOfflineQueue(options: OfflineQueueOptions = {}): OfflineQu
     }
 
     const nowMs = Date.now();
+    enqueueSeq += 1;
     const item: OfflineQueueItem = {
       id: input.id && input.id.trim().length > 0 ? input.id.trim() : createItemId(),
       filename: input.filename.trim() || 'capture.jpg',
@@ -466,15 +723,28 @@ export function createOfflineQueue(options: OfflineQueueOptions = {}): OfflineQu
       status: 'pending',
       attempts: 0,
       last_error: null,
+      next_retry_at: null,
+      queue_seq: enqueueSeq,
       created_at: new Date(nowMs).toISOString(),
       expires_at: new Date(nowMs + ttlMs).toISOString(),
     };
 
-    const existing = await list();
-    const filteredExisting = existing.filter((entry) => entry.id !== item.id);
-    const { expiredIds, evictedIds } = computeEvictions(filteredExisting, item.size_bytes);
-    await putItem(item, [...expiredIds, ...evictedIds]);
+    const db = await openDb();
+    if (db === null) {
+      const existing = Array.from(memoryFallback.values()).filter((entry) => entry.id !== item.id);
+      const { expiredIds, evictedIds } = computeEvictions(existing, item.size_bytes);
+      for (const id of expiredIds) {
+        memoryFallback.delete(id);
+      }
+      for (const id of evictedIds) {
+        memoryFallback.delete(id);
+      }
+      memoryFallback.set(item.id, item);
+      pruneMemory(0);
+      return item;
+    }
 
+    await enqueueAtomicInDb(db, item, true);
     return item;
   };
 
@@ -490,13 +760,55 @@ export function createOfflineQueue(options: OfflineQueueOptions = {}): OfflineQu
       return found ?? null;
     }
 
-    const items = await list();
-    return items.find((entry) => entry.id === id) ?? null;
+    const found = await new Promise<OfflineQueueItem | null | undefined>((resolve) => {
+      try {
+        const tx = db.transaction(storeName, 'readonly');
+        const store = tx.objectStore(storeName);
+        const req = store.get(id);
+
+        req.onsuccess = () => {
+          const raw: unknown = req.result;
+          if (isQueueItem(raw)) {
+            resolve(raw);
+            return;
+          }
+          resolve(null);
+        };
+
+        req.onerror = () => {
+          fallbackToMemory();
+          resolve(undefined);
+        };
+      } catch {
+        fallbackToMemory();
+        resolve(undefined);
+      }
+    });
+
+    if (found === undefined) {
+      pruneMemory(0);
+      return memoryFallback.get(id) ?? null;
+    }
+
+    if (found === null) {
+      return null;
+    }
+
+    if (isExpiredItem(found)) {
+      await deleteByIds([id]);
+      return null;
+    }
+
+    return found;
   };
 
   const remove = async (id: string): Promise<boolean> => {
     if (!id) {
       return false;
+    }
+
+    if (activeFlush !== null) {
+      deletedDuringFlush.add(id);
     }
 
     const existing = await get(id);
@@ -505,6 +817,8 @@ export function createOfflineQueue(options: OfflineQueueOptions = {}): OfflineQu
   };
 
   const clear = async (): Promise<void> => {
+    clearEpoch += 1;
+    deletedDuringFlush.clear();
     memoryFallback.clear();
 
     const db = await openDb();
@@ -520,21 +834,21 @@ export function createOfflineQueue(options: OfflineQueueOptions = {}): OfflineQu
 
         tx.oncomplete = () => resolve();
         tx.onerror = () => {
-          usingFallback = true;
+          fallbackToMemory();
           resolve();
         };
         tx.onabort = () => {
-          usingFallback = true;
+          fallbackToMemory();
           resolve();
         };
       } catch {
-        usingFallback = true;
+        fallbackToMemory();
         resolve();
       }
     });
   };
 
-  const flush = async (
+  const runFlush = async (
     uploader: OfflineQueueUploader,
     flushOptions: OfflineQueueFlushOptions = {},
   ): Promise<OfflineQueueFlushResult> => {
@@ -545,8 +859,21 @@ export function createOfflineQueue(options: OfflineQueueOptions = {}): OfflineQu
     const callerSignal = flushOptions.signal;
     const flushedIds: string[] = [];
     const failedIds: string[] = [];
+    const startClearEpoch = clearEpoch;
+    deletedDuringFlush.clear();
+
+    const isItemInvalidated = (id: string): boolean =>
+      clearEpoch !== startClearEpoch || deletedDuringFlush.has(id);
 
     const snapshot = await list();
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return {
+        flushed_ids: [],
+        failed_ids: [],
+        remaining_count: snapshot.length,
+      };
+    }
+
     const internalController = new AbortController();
     const onCallerAbort = (): void => {
       internalController.abort(callerSignal?.reason);
@@ -565,41 +892,67 @@ export function createOfflineQueue(options: OfflineQueueOptions = {}): OfflineQu
 
     try {
       for (const item of snapshot) {
-        if (internalController.signal.aborted) {
+        if (internalController.signal.aborted || clearEpoch !== startClearEpoch) {
           break;
+        }
+        if (isItemInvalidated(item.id)) {
+          continue;
         }
         if (item.attempts >= maxAttempts) {
           continue;
         }
+        if (isRetryDeferred(item)) {
+          continue;
+        }
 
+        const nextAttempts = item.attempts + 1;
         const uploadingItem: OfflineQueueItem = {
           ...item,
           status: 'uploading',
-          attempts: item.attempts + 1,
+          attempts: nextAttempts,
           last_error: null,
         };
-        await putItem(uploadingItem);
+        const markedUploading = await putItem(uploadingItem, [], true);
+        if (!markedUploading || isItemInvalidated(item.id)) {
+          continue;
+        }
 
         try {
           await uploader(uploadingItem, internalController.signal);
+          if (isItemInvalidated(item.id)) {
+            continue;
+          }
           if (internalController.signal.aborted) {
-            await putItem({ ...item, status: 'pending' });
+            await putItem({ ...item, status: 'pending' }, [], true);
             break;
           }
           await deleteByIds([item.id]);
           flushedIds.push(item.id);
         } catch (cause) {
+          if (isItemInvalidated(item.id)) {
+            continue;
+          }
           if (internalController.signal.aborted || isAbortError(cause)) {
-            await putItem({ ...item, status: 'pending' });
+            await putItem({ ...item, status: 'pending' }, [], true);
             break;
           }
+          const terminal = isTerminalClientError(cause);
+          const networkError = isOfflineOrNetworkError(cause);
           const failedItem: OfflineQueueItem = {
             ...uploadingItem,
             status: 'failed',
+            attempts: terminal ? maxAttempts : nextAttempts,
+            next_retry_at:
+              terminal || nextAttempts >= maxAttempts
+                ? null
+                : computeNextRetryAtIso(nextAttempts),
             last_error: sanitizeErrorMessage(cause),
           };
-          await putItem(failedItem);
+          await putItem(failedItem, [], true);
           failedIds.push(item.id);
+          if (networkError) {
+            break;
+          }
         }
       }
     } finally {
@@ -612,6 +965,24 @@ export function createOfflineQueue(options: OfflineQueueOptions = {}): OfflineQu
       failed_ids: failedIds,
       remaining_count: remaining.length,
     };
+  };
+
+  const flush = async (
+    uploader: OfflineQueueUploader,
+    flushOptions: OfflineQueueFlushOptions = {},
+  ): Promise<OfflineQueueFlushResult> => {
+    if (activeFlush !== null) {
+      return await activeFlush;
+    }
+    const promise = runFlush(uploader, flushOptions);
+    activeFlush = promise;
+    try {
+      return await promise;
+    } finally {
+      if (activeFlush === promise) {
+        activeFlush = null;
+      }
+    }
   };
 
   const close = (): void => {

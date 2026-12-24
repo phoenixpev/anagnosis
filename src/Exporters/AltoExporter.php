@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Phoenixpev\Anagnosis\Exporters;
 
 use Phoenixpev\Anagnosis\Contracts\OcrExporter;
+use Phoenixpev\Anagnosis\Data\BoundingBox;
 use Phoenixpev\Anagnosis\Data\ExportArtifact;
 use Phoenixpev\Anagnosis\Data\OcrBlock;
 use Phoenixpev\Anagnosis\Data\OcrLine;
@@ -50,7 +51,7 @@ final class AltoExporter implements OcrExporter
         $xml->startElement('Description');
         $xml->writeElement('MeasurementUnit', 'pixel');
         $xml->startElement('sourceImageInformation');
-        $xml->writeElement('fileName', $result->id !== '' ? $result->id : 'document');
+        $xml->writeElement('fileName', $this->stripInvalidXmlChars($result->id !== '' ? $result->id : 'document'));
         $xml->endElement();
         $xml->startElement('Processing');
         $xml->writeAttribute('ID', 'proc_1');
@@ -88,14 +89,14 @@ final class AltoExporter implements OcrExporter
                 $blocks = [new OcrBlock(
                     text: $page->text(),
                     confidence: $page->averageConfidence,
-                    bbox: $page->lines[0]->bbox,
+                    bbox: $this->unionBboxes(array_map(static fn (OcrLine $l): BoundingBox => $l->bbox, $page->lines)),
                     lines: $page->lines,
                 )];
             } elseif ($blocks === [] && $page->words !== []) {
                 $line = new OcrLine(
                     text: implode(' ', array_map(static fn (OcrWord $w): string => $w->text, $page->words)),
                     confidence: $page->averageConfidence,
-                    bbox: $page->words[0]->bbox,
+                    bbox: $this->unionBboxes(array_map(static fn (OcrWord $w): BoundingBox => $w->bbox, $page->words)),
                     words: $page->words,
                 );
                 $blocks = [new OcrBlock(
@@ -167,7 +168,7 @@ final class AltoExporter implements OcrExporter
                     $wpx = $word->bbox->clamp()->toPixels($pageW, $pageH);
                     $xml->startElement('String');
                     $xml->writeAttribute('ID', 'str_'.$wordSeq++);
-                    $xml->writeAttribute('CONTENT', $word->text);
+                    $xml->writeAttribute('CONTENT', $this->stripInvalidXmlChars($word->text));
                     $xml->writeAttribute('HPOS', (string) $wpx['x']);
                     $xml->writeAttribute('VPOS', (string) $wpx['y']);
                     $xml->writeAttribute('WIDTH', (string) $wpx['w']);
@@ -189,7 +190,7 @@ final class AltoExporter implements OcrExporter
             } else {
                 $xml->startElement('String');
                 $xml->writeAttribute('ID', 'str_'.$wordSeq++);
-                $xml->writeAttribute('CONTENT', $line->text);
+                $xml->writeAttribute('CONTENT', $this->stripInvalidXmlChars($line->text));
                 $xml->writeAttribute('HPOS', (string) $lpx['x']);
                 $xml->writeAttribute('VPOS', (string) $lpx['y']);
                 $xml->writeAttribute('WIDTH', (string) $lpx['w']);
@@ -202,5 +203,28 @@ final class AltoExporter implements OcrExporter
         }
 
         $xml->endElement(); // TextBlock
+    }
+
+    /**
+     * @param  list<BoundingBox>  $bboxes
+     */
+    private function unionBboxes(array $bboxes): BoundingBox
+    {
+        if ($bboxes === []) {
+            return new BoundingBox(0.0, 0.0, 0.0, 0.0);
+        }
+
+        $result = $bboxes[0];
+        $count = count($bboxes);
+        for ($i = 1; $i < $count; $i++) {
+            $result = $result->union($bboxes[$i]);
+        }
+
+        return $result->clamp();
+    }
+
+    private function stripInvalidXmlChars(string $value): string
+    {
+        return (string) preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/', '', $value);
     }
 }

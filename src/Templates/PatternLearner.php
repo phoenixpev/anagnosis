@@ -98,10 +98,14 @@ final class PatternLearner
                 $reasons[] = 'anchor_text_learned_from_corrections';
             }
 
+            $hasExistingAnchor = ($zone['strategy'] ?? null) === ExtractionStrategy::AnchorRelative->value
+                && is_string($zone['anchor_text'] ?? null)
+                && trim($zone['anchor_text']) !== '';
+
             $suggestedPattern = $this->suggestRegexPattern($zone, $samples);
             if ($suggestedPattern !== null) {
                 $changes['pattern'] = $suggestedPattern;
-                if (! isset($changes['strategy'])) {
+                if (! isset($changes['strategy']) && ! $hasExistingAnchor) {
                     $changes['strategy'] = ExtractionStrategy::Regex->value;
                 }
                 $reasons[] = 'regex_pattern_inferred_from_values';
@@ -215,6 +219,13 @@ final class PatternLearner
                     $type = $transform['type'] ?? null;
                     if (! is_string($type) || ! in_array($type, TransformPipeline::ALLOWED_TYPES, true)) {
                         continue;
+                    }
+
+                    if ($type === 'regex_extract') {
+                        $transformPattern = $transform['pattern'] ?? null;
+                        if (! is_string($transformPattern) || TemplatePackValidator::validateRegex($transformPattern) !== null) {
+                            continue;
+                        }
                     }
 
                     $fingerprint = self::fingerprintTransform($transform);
@@ -687,6 +698,9 @@ final class PatternLearner
     {
         if ($zoneId !== null && $zoneId !== '') {
             foreach ($zones as $index => $zone) {
+                if (($zone['type'] ?? 'field') !== 'field') {
+                    continue;
+                }
                 if (($zone['id'] ?? null) === $zoneId) {
                     return $index;
                 }
@@ -694,6 +708,9 @@ final class PatternLearner
         }
 
         foreach ($zones as $index => $zone) {
+            if (($zone['type'] ?? 'field') !== 'field') {
+                continue;
+            }
             if (($zone['key'] ?? null) === $fieldKey || ($zone['target_field_path'] ?? null) === $fieldKey || ($zone['id'] ?? null) === $fieldKey) {
                 return $index;
             }

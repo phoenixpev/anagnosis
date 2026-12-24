@@ -108,6 +108,7 @@ export interface UseOcrAiReturn {
     providers: readonly string[],
     params?: AiAssistParams,
     consentByProvider?: Readonly<Record<string, AiConsentPayload>>,
+    compareOptions?: { merge?: boolean },
   ) => Promise<AiCompareResultRow[]>;
   clearComparison: () => void;
   setScope: (nextScope: ContextScope) => void;
@@ -256,6 +257,7 @@ export function useOcrAi(
 
   // Explicit consent is tracked strictly in memory per (provider, consent_policy_hash).
   const confirmedPolicyKeys = new Set<string>();
+  const confirmedHashByProvider = new Map<string, string>();
   let pendingParams: AiAssistParams | null = null;
   let activeController: AbortController | null = null;
   let capabilitiesController: AbortController | null = null;
@@ -500,6 +502,9 @@ export function useOcrAi(
             : consentPolicyHash.value;
 
         confirmedPolicyKeys.delete(buildPolicyConfirmationKey(requiredProvider, effectivePolicyHash));
+        if (requiredProvider !== null && confirmedHashByProvider.get(requiredProvider) === effectivePolicyHash) {
+          confirmedHashByProvider.delete(requiredProvider);
+        }
         if (freshHash !== null) {
           serverPolicyHashOverride.value = freshHash;
         }
@@ -563,6 +568,7 @@ export function useOcrAi(
     }
 
     confirmedPolicyKeys.add(buildPolicyConfirmationKey(effectiveProvider, policyHash));
+    confirmedHashByProvider.set(effectiveProvider, policyHash);
     consentModalOpen.value = false;
     pendingParams = null;
 
@@ -605,6 +611,7 @@ export function useOcrAi(
     providers: readonly string[],
     params: AiAssistParams = {},
     consentByProvider: Readonly<Record<string, AiConsentPayload>> = {},
+    compareOptions: { merge?: boolean } = {},
   ): Promise<AiCompareResultRow[]> => {
     const activeScanId = toValue(scanId);
     if (!activeScanId) {
@@ -622,9 +629,38 @@ export function useOcrAi(
       }
     }
 
-    if (normalizedProviders.length === 0) {
+    const cappedProviders = normalizedProviders.slice(0, 5);
+    if (cappedProviders.length === 0) {
       error.value = 'Select at least one AI provider to compare.';
       return [];
+    }
+
+    const effectiveConsents: Record<string, AiConsentPayload> = {};
+    for (const provider of cappedProviders) {
+      const explicit = consentByProvider[provider];
+      if (explicit !== undefined) {
+        effectiveConsents[provider] = explicit;
+        if (explicit.ai_consent_confirmed && explicit.ai_consent_policy_hash.length > 0) {
+          const consentProvider = explicit.ai_consent_provider || provider;
+          confirmedPolicyKeys.add(
+            buildPolicyConfirmationKey(consentProvider, explicit.ai_consent_policy_hash),
+          );
+          confirmedHashByProvider.set(consentProvider, explicit.ai_consent_policy_hash);
+        }
+        continue;
+      }
+
+      const cachedHash = confirmedHashByProvider.get(provider);
+      if (
+        cachedHash !== undefined &&
+        confirmedPolicyKeys.has(buildPolicyConfirmationKey(provider, cachedHash))
+      ) {
+        effectiveConsents[provider] = {
+          ai_consent_confirmed: true,
+          ai_consent_provider: provider,
+          ai_consent_policy_hash: cachedHash,
+        };
+      }
     }
 
     compareController?.abort();
@@ -647,7 +683,7 @@ export function useOcrAi(
         method: 'POST',
         signal: controller.signal,
         body: JSON.stringify({
-          providers: normalizedProviders,
+          providers: cappedProviders,
           action_key: params.action_key ?? null,
           prompt: params.prompt ?? null,
           scope: effectiveScope,
@@ -655,7 +691,7 @@ export function useOcrAi(
           page_numbers: params.page_numbers ?? [1],
           target_key: params.target_key ?? null,
           pseudonymize_pii: effectivePseudonymize,
-          consent_by_provider: consentByProvider,
+          consent_by_provider: effectiveConsents,
         }),
       });
 
@@ -673,64 +709,100 @@ export function useOcrAi(
 
       const enrichedRows: AiCompareResultRow[] = [];
       for (const row of rawRows) {
+        if (row.status === 'consent_required') {
+          const sentConsent = effectiveConsents[row.provider];
+          if (sentConsent !== undefined) {
+            confirmedPolicyKeys.delete(
+              buildPolicyConfirmationKey(row.provider, sentConsent.ai_consent_policy_hash),
+            );
+            if (confirmedHashByProvider.get(row.provider) === sentConsent.ai_consent_policy_hash) {
+              confirmedHashByProvider.delete(row.provider);
+            }
+          }
+        }
+
         if (
           row.provider === 'browser' &&
           row.status === 'client_only' &&
-          isBrowserPromptAiPresent() &&
-          browserAiAvailable.value
+          isBrowserPromptAiPresent()
         ) {
-          const contextText =
-            effectiveScope === 'selected_excerpt'
-              ? (selectedExcerpt ?? '')
-              : (params.ocr_text ?? (options.ocrText !== undefined ? toValue(options.ocrText) : ''));
-          const safeContext = effectivePseudonymize
-            ? pseudonymizeLocalText(contextText)
-            : contextText;
-          const composedPrompt = [params.prompt?.trim() ?? '', safeContext]
-            .filter((part) => part.length > 0)
-            .join('\n\n');
+          let isBrowserReady = browserAiAvailable.value;
+          if (!isBrowserReady) {
+            const descriptor = await checkBrowserAi();
+            if (disposed || seq !== compareSeq) {
+              return [];
+            }
+            isBrowserReady = descriptor.available;
+          }
 
-          if (composedPrompt.length > 0) {
-            try {
-              const localResult = await completePromptOnDevice(composedPrompt, {
-                signal: controller.signal,
-              });
-              if (disposed || seq !== compareSeq) {
-                return [];
+          if (isBrowserReady) {
+            const contextText =
+              effectiveScope === 'selected_excerpt'
+                ? (selectedExcerpt ?? '')
+                : (params.ocr_text ?? (options.ocrText !== undefined ? toValue(options.ocrText) : ''));
+            const safeContext = effectivePseudonymize
+              ? pseudonymizeLocalText(contextText)
+              : contextText;
+            const composedPrompt = [params.prompt?.trim() ?? '', safeContext]
+              .filter((part) => part.length > 0)
+              .join('\n\n');
+
+            if (composedPrompt.length > 0) {
+              try {
+                const localResult = await completePromptOnDevice(composedPrompt, {
+                  signal: controller.signal,
+                });
+                if (disposed || seq !== compareSeq) {
+                  return [];
+                }
+                const inputTokens = estimateUtf8Tokens(composedPrompt);
+                const outputTokens = estimateUtf8Tokens(localResult.content);
+                enrichedRows.push({
+                  ...row,
+                  locality: 'browser',
+                  content: localResult.content,
+                  input_tokens: inputTokens,
+                  output_tokens: outputTokens,
+                  latency_ms: localResult.latency_ms,
+                  error: null,
+                  error_code: null,
+                  http_status: 200,
+                  status: 'completed',
+                });
+                continue;
+              } catch (localCause) {
+                if (isAbortError(localCause) || disposed || seq !== compareSeq) {
+                  return [];
+                }
+                enrichedRows.push({
+                  ...row,
+                  status: 'error',
+                  error:
+                    localCause instanceof Error
+                      ? localCause.message
+                      : 'On-device browser prompt execution failed.',
+                });
+                continue;
               }
-              const inputTokens = estimateUtf8Tokens(composedPrompt);
-              const outputTokens = estimateUtf8Tokens(localResult.content);
-              enrichedRows.push({
-                ...row,
-                locality: 'browser',
-                content: localResult.content,
-                input_tokens: inputTokens,
-                output_tokens: outputTokens,
-                latency_ms: localResult.latency_ms,
-                error: null,
-                error_code: null,
-                http_status: 200,
-                status: 'completed',
-              });
-              continue;
-            } catch (localCause) {
-              if (isAbortError(localCause) || disposed || seq !== compareSeq) {
-                return [];
-              }
-              enrichedRows.push({
-                ...row,
-                status: 'error',
-                error:
-                  localCause instanceof Error
-                    ? localCause.message
-                    : 'On-device browser prompt execution failed.',
-              });
-              continue;
             }
           }
         }
 
         enrichedRows.push(row);
+      }
+
+      if (compareOptions.merge === true && comparisonResults.value.length > 0) {
+        const merged = [...comparisonResults.value];
+        for (const row of enrichedRows) {
+          const existingIndex = merged.findIndex((entry) => entry.provider === row.provider);
+          if (existingIndex === -1) {
+            merged.push(row);
+          } else {
+            merged[existingIndex] = row;
+          }
+        }
+        comparisonResults.value = merged;
+        return merged;
       }
 
       comparisonResults.value = enrichedRows;
