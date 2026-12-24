@@ -7,6 +7,7 @@ import {
   ocrFetch,
   ocrFetchJson,
   useOcr,
+  useOcrVoiceProofread,
 } from '@phoenixpev/anagnosis'
 import type {
   BoundingBox,
@@ -51,10 +52,44 @@ import {
 
 defineOptions({ layout: DemoLayout })
 
-const { targetKey = 'invoice', templates = [] } = defineProps<{
+interface ExportFormatOption {
+  format: ExportFormat
+  label: string
+  extension: string
+  tier: 'v1.0' | 'v2.0'
+  category: string
+}
+
+const ALL_EXPORT_FORMAT_OPTIONS: readonly ExportFormatOption[] = [
+  { format: 'txt', label: 'Plain Text', extension: 'txt', tier: 'v1.0', category: 'Text' },
+  { format: 'md', label: 'Markdown', extension: 'md', tier: 'v1.0', category: 'Text' },
+  { format: 'json', label: 'JSON', extension: 'json', tier: 'v1.0', category: 'Data' },
+  { format: 'csv', label: 'CSV', extension: 'csv', tier: 'v1.0', category: 'Table' },
+  { format: 'tsv', label: 'TSV', extension: 'tsv', tier: 'v1.0', category: 'Table' },
+  { format: 'pdf', label: 'Searchable PDF', extension: 'pdf', tier: 'v1.0', category: 'Document' },
+  { format: 'xlsx', label: 'Excel Workbook', extension: 'xlsx', tier: 'v2.0', category: 'Spreadsheet' },
+  { format: 'vcf', label: 'vCard Contact', extension: 'vcf', tier: 'v2.0', category: 'Contact' },
+  { format: 'ics', label: 'iCalendar Event', extension: 'ics', tier: 'v2.0', category: 'Calendar' },
+  { format: 'pdfa', label: 'Archival PDF/A', extension: 'pdf', tier: 'v2.0', category: 'Archival' },
+  { format: 'hocr', label: 'hOCR HTML', extension: 'hocr', tier: 'v2.0', category: 'Layout' },
+  { format: 'alto', label: 'ALTO XML', extension: 'alto.xml', tier: 'v2.0', category: 'XML' },
+  { format: 'page_xml', label: 'PAGE XML', extension: 'page.xml', tier: 'v2.0', category: 'XML' },
+  { format: 'audit_pdf', label: 'Audit Trail PDF', extension: 'audit.pdf', tier: 'v2.0', category: 'Compliance' },
+]
+
+const VOICE_RATE_OPTIONS: readonly number[] = [0.75, 1, 1.25, 1.5, 2]
+
+const {
+  targetKey = 'invoice',
+  templates = [],
+  availableExportFormats = undefined,
+} = defineProps<{
   targetKey?: string
   templates?: DemoTemplateItem[]
+  availableExportFormats?: readonly ExportFormat[]
 }>()
+
+const voice = useOcrVoiceProofread()
 
 const page = usePage<DemoPageProps>()
 const demoState = computed(() => page.props.demoState)
@@ -106,9 +141,13 @@ const localError = shallowRef<string | null>(null)
 const statusMessage = shallowRef<string | null>(null)
 const copiedHint = shallowRef(false)
 const copyAnnouncement = shallowRef('')
+const exportingFormat = shallowRef<ExportFormat | null>(null)
+const selectedExportFormat = shallowRef<ExportFormat>('xlsx')
 
 const templateNameId = useId()
 const readingFontSelectId = useId()
+const voiceRateSelectId = useId()
+const exportFormatSelectId = useId()
 const templateNameInputRef = useTemplateRef<HTMLInputElement>('templateNameInputEl')
 const mapperRef = useTemplateRef<InstanceType<typeof OcrModelMapper>>('mapperEl')
 
@@ -150,6 +189,113 @@ const effectiveMatch = computed<TemplateMatchResult | null>(() => {
   }
   return activeScan.value?.result?.template_match ?? null
 })
+
+const currentPageTokens = computed<readonly (string | OcrWord)[]>(() => {
+  const scan = activeScan.value
+  if (scan === null) {
+    return []
+  }
+  const pageObj = scan.result?.pages.find((pg) => pg.page_number === activePage.value)
+    ?? scan.result?.pages[0]
+    ?? null
+  if (pageObj !== null && pageObj.words.length > 0) {
+    return pageObj.words
+  }
+  const rawText = scan.result?.text.trim() ?? ''
+  return rawText.length > 0 ? rawText.split(/\s+/) : []
+})
+
+const activeSpokenWordText = computed<string | null>(() => {
+  const idx = voice.activeWordIndex.value
+  if (idx === null) {
+    return null
+  }
+  const entry = currentPageTokens.value[idx]
+  if (entry === undefined) {
+    return null
+  }
+  return typeof entry === 'string' ? entry : entry.text
+})
+
+const exportFormatOptions = computed<readonly ExportFormatOption[]>(() => {
+  if (availableExportFormats === undefined || availableExportFormats.length === 0) {
+    return ALL_EXPORT_FORMAT_OPTIONS
+  }
+  const allowed = new Set<ExportFormat>(availableExportFormats)
+  const filtered = ALL_EXPORT_FORMAT_OPTIONS.filter((opt) => allowed.has(opt.format))
+  return filtered.length > 0 ? filtered : ALL_EXPORT_FORMAT_OPTIONS
+})
+
+const standardExportOptions = computed<readonly ExportFormatOption[]>(() =>
+  exportFormatOptions.value.filter((opt) => opt.tier === 'v1.0'),
+)
+
+const extendedExportOptions = computed<readonly ExportFormatOption[]>(() =>
+  exportFormatOptions.value.filter((opt) => opt.tier === 'v2.0'),
+)
+
+const selectedExportOption = computed<ExportFormatOption | null>(
+  () =>
+    exportFormatOptions.value.find((opt) => opt.format === selectedExportFormat.value) ??
+    exportFormatOptions.value[0] ??
+    null,
+)
+
+watch(
+  exportFormatOptions,
+  (options) => {
+    if (
+      options.length > 0 &&
+      !options.some((opt) => opt.format === selectedExportFormat.value)
+    ) {
+      const first = options[0]
+      if (first !== undefined) {
+        selectedExportFormat.value = first.format
+      }
+    }
+  },
+  { immediate: true },
+)
+
+watch(
+  () => [activeScan.value?.scan_id, activePage.value] as const,
+  () => {
+    if (voice.isSpeaking.value) {
+      voice.stop()
+    }
+  },
+)
+
+function handleVoicePlay(): void {
+  if (currentPageTokens.value.length === 0) {
+    statusMessage.value = 'Load or scan a document before using read-aloud.'
+    return
+  }
+  voice.play(currentPageTokens.value, 0)
+}
+
+function handleVoicePauseResume(): void {
+  if (voice.isPaused.value) {
+    voice.resume()
+  } else {
+    voice.pause()
+  }
+}
+
+function handleVoiceStop(): void {
+  voice.stop()
+}
+
+function onVoiceRateChange(event: Event): void {
+  const target = event.target
+  if (!(target instanceof HTMLSelectElement)) {
+    return
+  }
+  const parsed = Number(target.value)
+  if (Number.isFinite(parsed)) {
+    voice.setRate(parsed)
+  }
+}
 
 const triagePages = computed<TriagePageItem[]>(() => {
   const scan = activeScan.value
@@ -616,6 +762,7 @@ async function handleExport(format: ExportFormat): Promise<void> {
     return
   }
   localError.value = null
+  exportingFormat.value = format
 
   try {
     const url = joinOcrUrl(
@@ -628,10 +775,12 @@ async function handleExport(format: ExportFormat): Promise<void> {
     const downloadUrl = URL.createObjectURL(blob)
     pendingDownloadUrl = downloadUrl
     const safeBase = scan.original_filename.replace(/\.[^.]+$/, '') || 'invoice-scan'
+    const matchedOpt = ALL_EXPORT_FORMAT_OPTIONS.find((item) => item.format === format)
+    const extension = matchedOpt?.extension ?? format
 
     const anchor = document.createElement('a')
     anchor.href = downloadUrl
-    anchor.download = `${safeBase}.${format}`
+    anchor.download = `${safeBase}.${extension}`
     anchor.rel = 'noopener'
     document.body.appendChild(anchor)
     anchor.click()
@@ -640,10 +789,22 @@ async function handleExport(format: ExportFormat): Promise<void> {
     revokeDownloadTimer = setTimeout(() => {
       revokeDownloadUrl()
     }, 1500)
+
+    statusMessage.value = `Exported ${format.toUpperCase()} artifact.`
   } catch (cause) {
     localError.value =
       cause instanceof Error ? cause.message : `Export to ${format.toUpperCase()} failed.`
+  } finally {
+    exportingFormat.value = null
   }
+}
+
+function handleSelectedExportSubmit(): void {
+  const option = selectedExportOption.value
+  if (option === null || activeScan.value === null || exportingFormat.value !== null) {
+    return
+  }
+  void handleExport(option.format)
 }
 
 async function copyBadDateSample(): Promise<void> {
@@ -666,6 +827,7 @@ async function copyBadDateSample(): Promise<void> {
 }
 
 onBeforeUnmount(() => {
+  voice.stop()
   sampleAbortController?.abort()
   sampleAbortController = null
   reocrAbortController?.abort()
@@ -1032,6 +1194,110 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
+        <!-- Voice Read-Aloud Proofreading Controls -->
+        <div
+          role="region"
+          aria-label="Voice read-aloud proofreading"
+          class="demo-workspace-surface flex flex-col gap-2 px-3.5 py-2.5"
+        >
+          <p
+            v-if="!voice.isSupported.value"
+            role="status"
+            class="text-xs font-medium text-slate-700 dark:text-slate-300"
+          >
+            Voice read-aloud is unavailable in this browser.
+          </p>
+
+          <template v-else>
+            <div class="flex flex-wrap items-center justify-between gap-2.5">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="text-xs font-semibold text-slate-900 dark:text-slate-50">
+                  Read aloud
+                </span>
+
+                <button
+                  type="button"
+                  :disabled="currentPageTokens.length === 0 || (voice.isSpeaking.value && !voice.isPaused.value)"
+                  class="ocr-focus-ring inline-flex min-h-8 items-center rounded-lg bg-teal-700 px-3 py-1 text-xs font-semibold text-white hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-60 dark:bg-teal-500 dark:text-slate-950 dark:hover:bg-teal-400"
+                  @click="handleVoicePlay"
+                >
+                  Play
+                </button>
+
+                <button
+                  type="button"
+                  :disabled="!voice.isSpeaking.value"
+                  class="ocr-focus-ring inline-flex min-h-8 items-center rounded-lg border border-(--demo-control-border) bg-(--demo-surface) px-3 py-1 text-xs font-medium text-slate-800 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-60 dark:text-slate-100 dark:hover:bg-slate-800"
+                  @click="handleVoicePauseResume"
+                >
+                  {{ voice.isPaused.value ? 'Resume' : 'Pause' }}
+                </button>
+
+                <button
+                  type="button"
+                  :disabled="!voice.isSpeaking.value"
+                  class="ocr-focus-ring inline-flex min-h-8 items-center rounded-lg border border-(--demo-control-border) bg-(--demo-surface) px-3 py-1 text-xs font-medium text-slate-800 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-60 dark:text-slate-100 dark:hover:bg-slate-800"
+                  @click="handleVoiceStop"
+                >
+                  Stop
+                </button>
+              </div>
+
+              <div class="flex items-center gap-1.5">
+                <label
+                  :for="voiceRateSelectId"
+                  class="text-xs font-medium text-slate-700 dark:text-slate-300"
+                >
+                  Rate
+                </label>
+                <select
+                  :id="voiceRateSelectId"
+                  :value="voice.rate.value"
+                  class="demo-control-input min-h-8 px-2 py-1 text-xs font-medium tabular-nums"
+                  @change="onVoiceRateChange"
+                >
+                  <option
+                    v-for="rateOption in VOICE_RATE_OPTIONS"
+                    :key="rateOption"
+                    :value="rateOption"
+                  >
+                    {{ rateOption }}×
+                  </option>
+                </select>
+              </div>
+            </div>
+
+            <div aria-live="polite" class="flex flex-wrap items-center gap-2 text-xs">
+              <span
+                v-if="voice.isSpeaking.value && activeSpokenWordText !== null"
+                class="inline-flex items-center gap-1.5 rounded border px-2 py-0.5 font-semibold"
+                :style="{
+                  backgroundColor: 'var(--ocr-voice-active-bg)',
+                  color: 'var(--ocr-voice-active-fg)',
+                  borderColor: 'var(--ocr-voice-active-border)',
+                }"
+              >
+                <span>{{ voice.isPaused.value ? 'Paused on:' : 'Now reading:' }}</span>
+                <span class="font-mono">{{ activeSpokenWordText }}</span>
+                <span class="tabular-nums opacity-85">
+                  ({{ (voice.activeWordIndex.value ?? 0) + 1 }} / {{ currentPageTokens.length }})
+                </span>
+              </span>
+              <span v-else class="text-slate-600 dark:text-slate-400">
+                {{
+                  currentPageTokens.length > 0
+                    ? `Ready to proofread ${currentPageTokens.length} words on page ${activePage}.`
+                    : 'Scan a document to enable word-by-word read-aloud.'
+                }}
+              </span>
+            </div>
+
+            <p v-if="voice.error.value" role="alert" class="ocr-severity-error rounded px-2.5 py-1.5 text-xs">
+              {{ voice.error.value }}
+            </p>
+          </template>
+        </div>
+
         <div
           v-if="reocrResultSummary"
           role="status"
@@ -1079,6 +1345,73 @@ onBeforeUnmount(() => {
           @save-as-template="handleSaveAsTemplateFromSplit"
           @export="handleExport"
         />
+
+        <!-- Extended Exports (all 14 ExportFormat options) -->
+        <section
+          aria-labelledby="importer-extended-exports-heading"
+          class="demo-workspace-surface flex flex-col gap-3 p-4"
+        >
+          <div class="flex flex-wrap items-end justify-between gap-3">
+            <div>
+              <h3
+                id="importer-extended-exports-heading"
+                class="text-sm font-semibold text-slate-900 dark:text-slate-50"
+              >
+                All export formats ({{ exportFormatOptions.length }})
+              </h3>
+              <p class="mt-0.5 text-xs text-slate-600 dark:text-slate-300">
+                Download standard v1.0 outputs or v2.0 archival, XML, spreadsheet, contact, calendar, and audit PDF exports.
+              </p>
+            </div>
+
+            <form
+              class="flex flex-wrap items-end gap-2"
+              @submit.prevent="handleSelectedExportSubmit"
+            >
+              <div class="flex flex-col gap-1">
+                <label
+                  :for="exportFormatSelectId"
+                  class="text-xs font-medium text-slate-700 dark:text-slate-300"
+                >
+                  Export format
+                </label>
+                <select
+                  :id="exportFormatSelectId"
+                  v-model="selectedExportFormat"
+                  class="demo-control-input min-h-8 min-w-52 px-2.5 py-1 text-xs font-medium"
+                >
+                  <optgroup v-if="standardExportOptions.length > 0" label="Standard (v1.0)">
+                    <option
+                      v-for="opt in standardExportOptions"
+                      :key="opt.format"
+                      :value="opt.format"
+                    >
+                      {{ opt.label }} (.{{ opt.extension }}) — {{ opt.category }}
+                    </option>
+                  </optgroup>
+                  <optgroup v-if="extendedExportOptions.length > 0" label="Extended (v2.0)">
+                    <option
+                      v-for="opt in extendedExportOptions"
+                      :key="opt.format"
+                      :value="opt.format"
+                    >
+                      {{ opt.label }} (.{{ opt.extension }}) — {{ opt.category }}
+                    </option>
+                  </optgroup>
+                </select>
+              </div>
+
+              <button
+                type="submit"
+                :disabled="!activeScan || exportingFormat !== null"
+                :aria-busy="exportingFormat !== null"
+                class="ocr-focus-ring inline-flex min-h-8 items-center rounded-lg bg-teal-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-60 dark:bg-teal-500 dark:text-slate-950 dark:hover:bg-teal-400"
+              >
+                {{ exportingFormat ? `Exporting ${exportingFormat.toUpperCase()}...` : 'Download export' }}
+              </button>
+            </form>
+          </div>
+        </section>
       </div>
 
       <div class="importer-mapper-shell min-w-0 xl:col-span-5">
