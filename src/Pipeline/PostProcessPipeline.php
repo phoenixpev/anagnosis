@@ -1,0 +1,68 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Phoenixpev\Anagnosis\Pipeline;
+
+use Illuminate\Contracts\Container\Container;
+use Illuminate\Pipeline\Pipeline;
+use Phoenixpev\Anagnosis\Contracts\PostProcessStage;
+use Phoenixpev\Anagnosis\Data\OcrPageResult;
+
+/**
+ * Executes ordered PostProcessStage chains via Laravel's Pipeline.
+ *
+ * @api
+ */
+final class PostProcessPipeline
+{
+    public function __construct(
+        private readonly ?Container $container = null,
+    ) {}
+
+    /**
+     * @param  list<PostProcessStage|class-string<PostProcessStage>>|null  $stages
+     */
+    public function process(OcrPageResult $page, ?array $stages = null): OcrPageResult
+    {
+        $resolvedStages = $stages ?? $this->resolveConfiguredStages();
+
+        if ($resolvedStages === []) {
+            return $page;
+        }
+
+        $pipeline = new Pipeline($this->container);
+
+        /** @var OcrPageResult $result */
+        $result = $pipeline
+            ->send($page)
+            ->through($resolvedStages)
+            ->thenReturn();
+
+        return $result;
+    }
+
+    /**
+     * @return list<PostProcessStage|class-string<PostProcessStage>>
+     */
+    private function resolveConfiguredStages(): array
+    {
+        if (! function_exists('config')) {
+            return [];
+        }
+
+        $configured = config('ocr.pipeline.post_processors', []);
+        if (! is_array($configured)) {
+            return [];
+        }
+
+        $stages = [];
+        foreach ($configured as $stage) {
+            if ($stage instanceof PostProcessStage || (is_string($stage) && is_a($stage, PostProcessStage::class, true))) {
+                $stages[] = $stage;
+            }
+        }
+
+        return $stages;
+    }
+}
