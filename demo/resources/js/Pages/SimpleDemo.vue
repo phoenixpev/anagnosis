@@ -1,0 +1,3394 @@
+<script setup lang="ts">
+import { Head, usePage } from '@inertiajs/vue3'
+import {
+  DEFAULT_OCR_PREFIX,
+  OcrApiError,
+  clampBbox,
+  isAbortError,
+  joinOcrUrl,
+  ocrFetchJson,
+  renderPdfToPreviewUrls,
+  useOcr,
+} from '@phoenixpev/anagnosis'
+import type {
+  BoundingBox,
+  OcrLine,
+  OcrPageResult,
+  OcrResult,
+  OcrTemplateData,
+  OcrTemplateZone,
+  OcrWord,
+  ScanResponse,
+} from '@phoenixpev/anagnosis'
+import {
+  computed,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+  shallowRef,
+  useId,
+  useTemplateRef,
+} from 'vue'
+import DemoLayout from '@/Layouts/DemoLayout.vue'
+import type { DemoPageProps, DemoSampleItem } from '@/types/demo'
+
+defineOptions({ layout: DemoLayout })
+
+type WorkflowStep = 'upload' | 'edit' | 'preview'
+type DocKind = 'invoice' | 'receipt'
+
+interface LineItemDraft {
+  id: string
+  description: string
+  qty: string
+  unitPrice: string
+  amount: string
+  bbox: BoundingBox | null
+  page: number
+}
+
+interface FieldBboxEntry {
+  page: number
+  bbox: BoundingBox
+  label: string
+}
+
+interface ActiveFieldTarget {
+  kind: 'header' | 'line'
+  key: string
+  label: string
+  lineId?: string
+  column?: 'description' | 'qty' | 'unitPrice' | 'amount'
+}
+
+interface ReocrResultData {
+  page: number
+  bbox: BoundingBox
+  text: string
+  confidence: number | null
+  durationMs: number | null
+  driver: string
+  note: string | null
+}
+
+interface MappedDocumentDraft {
+  docKind: DocKind
+  vendorName: string
+  invoiceNumber: string
+  issuedAt: string
+  dueAt: string
+  currency: string
+  taxAmount: string
+  totalAmount: string
+  detectedSubtotal: string
+  lineItems: LineItemDraft[]
+  fieldBboxes: Record<string, FieldBboxEntry>
+}
+
+interface ReocrApiResponse {
+  page: number
+  text: string
+  confidence?: number
+  average_confidence?: number
+  duration_ms?: number
+  driver?: string
+}
+
+const DEFAULT_INVOICE_SAMPLE: DemoSampleItem = {
+  id: '03-acme-invoice-1',
+  filename: '03-acme-invoice-1.pdf',
+  title: 'Acme Supplies Invoice #INV-2026-001',
+  category: 'invoice',
+  mimeType: 'application/pdf',
+  description: 'Structured single-page invoice PDF with vendor header, line-items table, and totals.',
+}
+
+const DEFAULT_RECEIPT_SAMPLE: DemoSampleItem = {
+  id: '01-clean-receipt',
+  filename: '01-clean-receipt.png',
+  title: 'Clean Retail Receipt',
+  category: 'receipt',
+  mimeType: 'image/png',
+  description: 'High-contrast retail receipt with itemized lines, subtotal, tax, and total.',
+}
+
+const SUMMARY_LINE_PATTERN =
+  /^(?:sub[\s-]?total|tax|vat|gst|hst|pst|sales\s+tax|total|grand\s+total|amount\s+due|balance\s+due|net\s+total|discount|shipping|delivery|tip|gratuity|payment|paid|change|tendered|card|cash|auth\s+code|thank\s+you)\b/i
+
+const TABLE_HEADER_PATTERN = /\b(?:description|item)\b.*\b(?:amount|price|total)\b/i
+
+const CURRENCY_CODE_PATTERN = /\b(USD|GBP|EUR|CAD|AUD|CHF|JPY|NZD)\b/i
+
+const MIN_DRAWN_BOX_RATIO = 0.015
+
+const page = usePage<DemoPageProps>()
+const demoState = computed(() => page.props.demoState)
+
+const fixtureOcr = useOcr({
+  prefix: DEFAULT_OCR_PREFIX,
+  driver: 'fixture',
+  profile: 'balanced',
+})
+
+const browserOcr = useOcr({
+  prefix: DEFAULT_OCR_PREFIX,
+  driver: 'browser_wasm',
+  profile: 'balanced',
+})
+
+const regionBrowserOcr = useOcr({
+  prefix: DEFAULT_OCR_PREFIX,
+  driver: 'browser_wasm',
+  profile: 'balanced',
+})
+
+const idPrefix = useId()
+const fileInputId = `${idPrefix}-file`
+const vendorId = `${idPrefix}-vendor`
+const referenceId = `${idPrefix}-reference`
+const issuedId = `${idPrefix}-issued`
+const dueId = `${idPrefix}-due`
+const currencyId = `${idPrefix}-currency`
+const taxId = `${idPrefix}-tax`
+const totalId = `${idPrefix}-total`
+const rawTextId = `${idPrefix}-raw-text`
+const templateNameId = `${idPrefix}-template-name`
+
+const fileInputRef = useTemplateRef<HTMLInputElement>('fileInput')
+const previewFrameRef = useTemplateRef<HTMLDivElement>('previewFrame')
+
+const step = shallowRef<WorkflowStep>('edit')
+const isInitializing = shallowRef(true)
+const isScanning = shallowRef(false)
+const scanningMessage = shallowRef('Loading example invoice...')
+const isDraggingFile = shallowRef(false)
+const scanError = shallowRef<string | null>(null)
+const lastFailedSampleId = shallowRef<string | null>(DEFAULT_INVOICE_SAMPLE.id)
+const statusAnnouncement = shallowRef('')
+
+const activeScan = shallowRef<ScanResponse | null>(null)
+const activeSourceKind = shallowRef<'sample' | 'upload'>('sample')
+const activeSampleId = shallowRef<string | null>(DEFAULT_INVOICE_SAMPLE.id)
+const activeFilename = shallowRef<string>(DEFAULT_INVOICE_SAMPLE.filename)
+const activePage = shallowRef(1)
+const pdfPreviewUrls = shallowRef<Record<string, string>>({})
+const localImagePreviewUrl = shallowRef<string | null>(null)
+const naturalImageSize = shallowRef<{ width: number; height: number } | null>(null)
+
+const docKind = shallowRef<DocKind>('invoice')
+const vendorName = shallowRef('')
+const invoiceNumber = shallowRef('')
+const issuedAt = shallowRef('')
+const dueAt = shallowRef('')
+const currency = shallowRef('USD')
+const taxAmount = shallowRef('')
+const totalAmount = shallowRef('')
+const detectedSubtotal = shallowRef('')
+const lineItems = ref<LineItemDraft[]>([])
+const fieldBboxes = shallowRef<Record<string, FieldBboxEntry>>({})
+
+const originalRawText = shallowRef('')
+const rawText = shallowRef('')
+const templateName = shallowRef('')
+const savedTemplate = shallowRef<OcrTemplateData | null>(null)
+const isSavingTemplate = shallowRef(false)
+const saveError = shallowRef<string | null>(null)
+
+const activeFieldTarget = shallowRef<ActiveFieldTarget | null>(null)
+const hoveredFieldKey = shallowRef<string | null>(null)
+
+const isDrawMode = shallowRef(false)
+const isPointerDragging = shallowRef(false)
+const dragStartPoint = shallowRef<{ x: number; y: number } | null>(null)
+const dragBox = shallowRef<BoundingBox | null>(null)
+const drawnBox = shallowRef<BoundingBox | null>(null)
+const drawnBoxPage = shallowRef<number | null>(null)
+const isReocringRegion = shallowRef(false)
+const reocrResult = shallowRef<ReocrResultData | null>(null)
+const reocrError = shallowRef<string | null>(null)
+const copyState = shallowRef<'idle' | 'copied' | 'failed'>('idle')
+
+let nextLineSeq = 1
+let scanSeq = 0
+let reocrSeq = 0
+let saveSeq = 0
+let scanAbortController: AbortController | null = null
+let reocrAbortController: AbortController | null = null
+let saveAbortController: AbortController | null = null
+let activePdfRevoke: (() => void) | null = null
+let copyResetTimer: ReturnType<typeof setTimeout> | null = null
+let activePointerId: number | null = null
+
+const isBusy = computed(() => isInitializing.value || isScanning.value)
+
+const invoiceSample = computed<DemoSampleItem>(
+  () =>
+    demoState.value.samples.find((s) => s.id === DEFAULT_INVOICE_SAMPLE.id) ??
+    DEFAULT_INVOICE_SAMPLE,
+)
+
+const receiptSample = computed<DemoSampleItem>(
+  () =>
+    demoState.value.samples.find((s) => s.id === DEFAULT_RECEIPT_SAMPLE.id) ??
+    DEFAULT_RECEIPT_SAMPLE,
+)
+
+const pageCount = computed(() => {
+  const resultPages = activeScan.value?.result?.pages.length ?? 0
+  const pdfKeys = Object.keys(pdfPreviewUrls.value).length
+  const serverKeys = Object.keys(activeScan.value?.preview_urls ?? {}).length
+  return Math.max(1, resultPages, pdfKeys, serverKeys)
+})
+
+const currentPageResult = computed<OcrPageResult | null>(() => {
+  const pages = activeScan.value?.result?.pages ?? []
+  return (
+    pages.find((p) => p.page_number === activePage.value) ??
+    pages[activePage.value - 1] ??
+    null
+  )
+})
+
+const activePreviewUrl = computed<string | null>(() => {
+  const pageKey = String(activePage.value)
+  const pdfUrl = pdfPreviewUrls.value[pageKey]
+  if (typeof pdfUrl === 'string' && pdfUrl.length > 0) {
+    return pdfUrl
+  }
+  const serverUrl = activeScan.value?.preview_urls[pageKey]
+  if (typeof serverUrl === 'string' && serverUrl.length > 0) {
+    return serverUrl
+  }
+  if (activePage.value === 1 && localImagePreviewUrl.value !== null) {
+    return localImagePreviewUrl.value
+  }
+  return null
+})
+
+const frameAspectRatio = computed(() => {
+  const nat = naturalImageSize.value
+  if (nat !== null && nat.width > 0 && nat.height > 0) {
+    return `${nat.width} / ${nat.height}`
+  }
+  const pageRes = currentPageResult.value
+  if (pageRes !== null && pageRes.width_px > 0 && pageRes.height_px > 0) {
+    return `${pageRes.width_px} / ${pageRes.height_px}`
+  }
+  return '1240 / 1754'
+})
+
+const confidencePercent = computed<number | null>(() => {
+  const conf = activeScan.value?.result?.average_confidence
+  if (typeof conf !== 'number' || !Number.isFinite(conf)) {
+    return null
+  }
+  const normalized = conf <= 1 ? conf * 100 : conf
+  return Math.round(Math.max(0, Math.min(100, normalized)))
+})
+
+const computedSubtotalNumber = computed<number>(() => {
+  let sum = 0
+  for (const item of lineItems.value) {
+    const parsed = parseLooseAmount(item.amount)
+    if (parsed !== null) {
+      sum += parsed
+    }
+  }
+  return roundMoney(sum)
+})
+
+const formattedSubtotal = computed(() => formatMoney(computedSubtotalNumber.value, currency.value))
+
+const formattedTax = computed(() => {
+  const parsed = parseLooseAmount(taxAmount.value)
+  return parsed !== null ? formatMoney(parsed, currency.value) : (taxAmount.value.trim() || '—')
+})
+
+const formattedTotal = computed(() => {
+  const parsed = parseLooseAmount(totalAmount.value)
+  return parsed !== null ? formatMoney(parsed, currency.value) : (totalAmount.value.trim() || '—')
+})
+
+const hasSubtotalMismatch = computed(() => {
+  const detected = parseLooseAmount(detectedSubtotal.value)
+  if (detected === null || lineItems.value.length === 0) {
+    return false
+  }
+  return Math.abs(detected - computedSubtotalNumber.value) > 0.01
+})
+
+const hasExpectedTotalMismatch = computed(() => {
+  const total = parseLooseAmount(totalAmount.value)
+  const tax = parseLooseAmount(taxAmount.value) ?? 0
+  if (total === null) {
+    return false
+  }
+  const expected = roundMoney(computedSubtotalNumber.value + tax)
+  return Math.abs(total - expected) > 0.01
+})
+
+const highlightedFieldKey = computed<string | null>(
+  () => hoveredFieldKey.value ?? activeFieldTarget.value?.key ?? null,
+)
+
+const visibleFieldOverlays = computed(() => {
+  const entries: Array<{
+    key: string
+    label: string
+    bbox: BoundingBox
+    isActive: boolean
+  }> = []
+  const currentPage = activePage.value
+  const activeKey = highlightedFieldKey.value
+
+  for (const [key, entry] of Object.entries(fieldBboxes.value)) {
+    if (entry.page !== currentPage) {
+      continue
+    }
+    const safe = clampNormalizedBbox(entry.bbox)
+    if (safe.w <= 0 || safe.h <= 0) {
+      continue
+    }
+    entries.push({
+      key,
+      label: entry.label,
+      bbox: safe,
+      isActive: key === activeKey,
+    })
+  }
+  return entries
+})
+
+const activeSelectionBox = computed<BoundingBox | null>(() => {
+  if (isPointerDragging.value && dragBox.value !== null) {
+    return dragBox.value
+  }
+  if (drawnBox.value !== null && drawnBoxPage.value === activePage.value) {
+    return drawnBox.value
+  }
+  return null
+})
+
+const sourceBadgeLabel = computed(() => {
+  if (activeSourceKind.value === 'upload') {
+    return 'Your upload · Browser OCR'
+  }
+  if (activeSampleId.value === DEFAULT_RECEIPT_SAMPLE.id) {
+    return 'Sample receipt (PNG)'
+  }
+  return 'Example invoice (PDF)'
+})
+
+const hasRawTextChanged = computed(() => rawText.value !== originalRawText.value)
+
+const canSaveTemplate = computed(
+  () => !isSavingTemplate.value && !isBusy.value && templateName.value.trim().length > 0,
+)
+
+const showPickedTextBar = computed(
+  () => isReocringRegion.value || reocrResult.value !== null || reocrError.value !== null,
+)
+
+const activeFieldPutLabel = computed(() => {
+  if (activeFieldTarget.value === null) {
+    return 'Focus a field to fill'
+  }
+  return `Put in ${activeFieldTarget.value.label}`
+})
+
+const canPutInActiveField = computed(
+  () =>
+    activeFieldTarget.value !== null &&
+    reocrResult.value !== null &&
+    reocrResult.value.text.trim().length > 0,
+)
+
+function createLineId(): string {
+  const id = `item_${nextLineSeq}`
+  nextLineSeq += 1
+  return id
+}
+
+function roundMoney(value: number): number {
+  return Math.round((value + Number.EPSILON) * 100) / 100
+}
+
+function roundCoord(value: number): number {
+  return Math.round(value * 10000) / 10000
+}
+
+function clampNormalizedBbox(bbox: BoundingBox): BoundingBox {
+  const clamped = clampBbox(bbox)
+  const x = roundCoord(Math.min(1, Math.max(0, Number.isFinite(clamped.x) ? clamped.x : 0)))
+  const y = roundCoord(Math.min(1, Math.max(0, Number.isFinite(clamped.y) ? clamped.y : 0)))
+  const w = roundCoord(Math.min(Math.max(0, 1 - x), Math.max(0, Number.isFinite(clamped.w) ? clamped.w : 0)))
+  const h = roundCoord(Math.min(Math.max(0, 1 - y), Math.max(0, Number.isFinite(clamped.h) ? clamped.h : 0)))
+  return { x, y, w, h }
+}
+
+function unionBboxes(boxes: readonly BoundingBox[]): BoundingBox | null {
+  if (boxes.length === 0) {
+    return null
+  }
+  let minX = Number.POSITIVE_INFINITY
+  let minY = Number.POSITIVE_INFINITY
+  let maxX = Number.NEGATIVE_INFINITY
+  let maxY = Number.NEGATIVE_INFINITY
+  for (const b of boxes) {
+    const c = clampBbox(b)
+    minX = Math.min(minX, c.x)
+    minY = Math.min(minY, c.y)
+    maxX = Math.max(maxX, c.x + c.w)
+    maxY = Math.max(maxY, c.y + c.h)
+  }
+  if (!Number.isFinite(minX) || !Number.isFinite(minY) || maxX <= minX || maxY <= minY) {
+    return null
+  }
+  return clampNormalizedBbox({
+    x: minX,
+    y: minY,
+    w: maxX - minX,
+    h: maxY - minY,
+  })
+}
+
+function bboxStyle(bbox: BoundingBox): Record<string, string> {
+  return {
+    left: `${bbox.x * 100}%`,
+    top: `${bbox.y * 100}%`,
+    width: `${bbox.w * 100}%`,
+    height: `${bbox.h * 100}%`,
+  }
+}
+
+function parseLooseAmount(raw: string | number | null | undefined): number | null {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) ? raw : null
+  }
+  if (typeof raw !== 'string') {
+    return null
+  }
+  const cleaned = raw.replace(/[^0-9.,-]/g, '').trim()
+  if (cleaned.length === 0 || cleaned === '-' || cleaned === '.') {
+    return null
+  }
+  let normalized = cleaned
+  const lastComma = cleaned.lastIndexOf(',')
+  const lastDot = cleaned.lastIndexOf('.')
+  if (lastComma !== -1 && lastDot !== -1) {
+    if (lastComma > lastDot) {
+      normalized = cleaned.replace(/\./g, '').replace(',', '.')
+    } else {
+      normalized = cleaned.replace(/,/g, '')
+    }
+  } else if (lastComma !== -1) {
+    const decimals = cleaned.length - lastComma - 1
+    normalized = decimals === 2 ? cleaned.replace(',', '.') : cleaned.replace(/,/g, '')
+  }
+  const value = Number.parseFloat(normalized)
+  return Number.isFinite(value) ? value : null
+}
+
+function normalizeMoneyString(raw: string | number | null | undefined): string {
+  const parsed = parseLooseAmount(raw)
+  return parsed === null ? '' : roundMoney(parsed).toFixed(2)
+}
+
+function formatMoney(value: number, currencyCode: string): string {
+  const safeCode = currencyCode.trim().toUpperCase() || 'USD'
+  try {
+    return new Intl.NumberFormat(undefined, {
+      style: 'currency',
+      currency: safeCode,
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    }).format(value)
+  } catch {
+    return `${safeCode} ${value.toFixed(2)}`
+  }
+}
+
+function formatLineAmount(raw: string): string {
+  const parsed = parseLooseAmount(raw)
+  if (parsed === null) {
+    return raw.trim() || '—'
+  }
+  return formatMoney(parsed, currency.value)
+}
+
+function detectCurrency(text: string): string {
+  if (text.includes('£')) return 'GBP'
+  if (text.includes('€')) return 'EUR'
+  if (text.includes('¥')) return 'JPY'
+  const isoMatch = CURRENCY_CODE_PATTERN.exec(text)
+  if (isoMatch?.[1] !== undefined) {
+    return isoMatch[1].toUpperCase()
+  }
+  return 'USD'
+}
+
+function normalizeDateToken(raw: string): string {
+  const trimmed = raw.trim()
+  const isoMatch = /\b(\d{4})-(\d{2})-(\d{2})\b/.exec(trimmed)
+  if (isoMatch !== null) {
+    return isoMatch[0]
+  }
+  return trimmed
+}
+
+function findValueBbox(line: OcrLine, valueText: string): BoundingBox {
+  const targetTokens = valueText
+    .toLowerCase()
+    .split(/\s+/)
+    .map((t) => t.replace(/^[^a-z0-9]+|[^a-z0-9]+$/gi, ''))
+    .filter((t) => t.length > 0)
+
+  if (targetTokens.length === 0 || line.words.length === 0) {
+    return clampNormalizedBbox(line.bbox)
+  }
+
+  const matched: BoundingBox[] = []
+  for (const word of line.words) {
+    const cleanWord = word.text
+      .toLowerCase()
+      .replace(/^[^a-z0-9]+|[^a-z0-9]+$/gi, '')
+    if (cleanWord.length === 0) {
+      continue
+    }
+    if (targetTokens.includes(cleanWord)) {
+      matched.push(word.bbox)
+    }
+  }
+
+  if (matched.length > 0) {
+    return unionBboxes(matched) ?? clampNormalizedBbox(line.bbox)
+  }
+  return clampNormalizedBbox(line.bbox)
+}
+
+function findLastCurrencyWordBbox(line: OcrLine): BoundingBox {
+  const words: readonly OcrWord[] = line.words
+  for (let i = words.length - 1; i >= 0; i -= 1) {
+    const word = words[i]
+    if (word !== undefined && /\d/.test(word.text)) {
+      return clampNormalizedBbox(word.bbox)
+    }
+  }
+  return clampNormalizedBbox(line.bbox)
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function readStringField(obj: Record<string, unknown>, keys: readonly string[]): string {
+  for (const key of keys) {
+    const val = obj[key]
+    if (typeof val === 'string' && val.trim().length > 0) {
+      return val.trim()
+    }
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      return String(val)
+    }
+  }
+  return ''
+}
+
+function titleCaseVendor(raw: string): string {
+  const trimmed = raw.trim()
+  if (trimmed.length === 0) {
+    return ''
+  }
+  if (trimmed !== trimmed.toUpperCase()) {
+    return trimmed
+  }
+  return trimmed
+    .toLowerCase()
+    .split(/\s+/)
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+    .join(' ')
+}
+
+function buildDefaultTemplateName(vendor: string, kind: DocKind): string {
+  const cleanVendor = titleCaseVendor(vendor)
+  const suffix = kind === 'receipt' ? 'Receipt' : 'Invoice'
+  if (cleanVendor.length === 0) {
+    return `Sample ${suffix}`
+  }
+  return `${cleanVendor} ${suffix}`.slice(0, 120)
+}
+
+function parseLineItemText(text: string): {
+  description: string
+  qty: string
+  unitPrice: string
+  amount: string
+} | null {
+  const trimmed = text.trim()
+  if (trimmed.length < 4 || SUMMARY_LINE_PATTERN.test(trimmed) || TABLE_HEADER_PATTERN.test(trimmed)) {
+    return null
+  }
+  if (/^(?:date|issued|due|receipt|invoice|bill\s+to|tax\s+ref|tel|phone|email|http)/i.test(trimmed)) {
+    return null
+  }
+
+  // Pattern 1: "Cloud Archival Storage (12 mo) 1 $600.00 $600.00"
+  const threeCol = /^(.+?)\s+(\d+(?:\.\d+)?)\s+(?:[$£€¥]|USD|GBP|EUR)?\s*([\d,]+[.,]\d{2})\s+(?:[$£€¥]|USD|GBP|EUR)?\s*([\d,]+[.,]\d{2})$/i.exec(
+    trimmed,
+  )
+  if (threeCol !== null) {
+    const desc = (threeCol[1] ?? '').trim()
+    const qty = (threeCol[2] ?? '1').trim()
+    const unit = normalizeMoneyString(threeCol[3])
+    const amt = normalizeMoneyString(threeCol[4])
+    if (desc.length >= 2 && amt.length > 0) {
+      return {
+        description: desc,
+        qty: qty.length > 0 ? qty : '1',
+        unitPrice: unit.length > 0 ? unit : amt,
+        amount: amt,
+      }
+    }
+  }
+
+  // Pattern 2: "Sourdough Loaf $5.50" or "Arabica Coffee Beans 250g $12.80"
+  const twoCol = /^(.+?)\s+(?:[$£€¥]|USD|GBP|EUR)?\s*([\d,]+[.,]\d{2})$/i.exec(trimmed)
+  if (twoCol !== null) {
+    const desc = (twoCol[1] ?? '').trim()
+    const amt = normalizeMoneyString(twoCol[2])
+    if (desc.length >= 2 && amt.length > 0 && /[a-z]/i.test(desc)) {
+      return {
+        description: desc,
+        qty: '1',
+        unitPrice: amt,
+        amount: amt,
+      }
+    }
+  }
+
+  return null
+}
+
+function autoMapOcrResult(result: OcrResult): MappedDocumentDraft {
+  const fullText = result.text || ''
+  const lowerText = fullText.toLowerCase()
+  const detectedKind: DocKind =
+    lowerText.includes('receipt') && !lowerText.includes('tax invoice') ? 'receipt' : 'invoice'
+
+  let vendor = ''
+  let reference = ''
+  let issued = ''
+  let due = ''
+  let detectedCurrency = detectCurrency(fullText)
+  let subtotal = ''
+  let tax = ''
+  let total = ''
+  const items: LineItemDraft[] = []
+  const bboxes: Record<string, FieldBboxEntry> = {}
+
+  // 1. Seed from structured_payload when available.
+  if (isPlainRecord(result.structured_payload)) {
+    const sp = result.structured_payload
+    vendor = readStringField(sp, ['vendor_name', 'vendor', 'supplier', 'merchant'])
+    reference = readStringField(sp, ['invoice_number', 'receipt_number', 'reference', 'number'])
+    issued = normalizeDateToken(readStringField(sp, ['issued_at', 'issued', 'date', 'invoice_date']))
+    due = normalizeDateToken(readStringField(sp, ['due_at', 'due_date', 'due']))
+    const spCurrency = readStringField(sp, ['currency'])
+    if (spCurrency.length > 0) {
+      detectedCurrency = spCurrency.toUpperCase()
+    }
+    subtotal = normalizeMoneyString(readStringField(sp, ['subtotal', 'sub_total']))
+    tax = normalizeMoneyString(readStringField(sp, ['tax_amount', 'tax', 'vat']))
+    total = normalizeMoneyString(readStringField(sp, ['total_amount', 'total', 'amount_due']))
+
+    const rawItems = sp['items'] ?? sp['line_items'] ?? sp['lines']
+    if (Array.isArray(rawItems)) {
+      for (const entry of rawItems) {
+        if (!isPlainRecord(entry)) continue
+        const desc = readStringField(entry, ['description', 'name', 'title', 'label'])
+        const qty = readStringField(entry, ['quantity', 'qty']) || '1'
+        const unit = normalizeMoneyString(readStringField(entry, ['unit_price', 'unitPrice', 'price']))
+        const amt = normalizeMoneyString(
+          readStringField(entry, ['line_total', 'amount', 'total']) || unit,
+        )
+        if (desc.length > 0 || amt.length > 0) {
+          items.push({
+            id: createLineId(),
+            description: desc,
+            qty,
+            unitPrice: unit || amt,
+            amount: amt,
+            bbox: null,
+            page: 1,
+          })
+        }
+      }
+    }
+  }
+
+  // 2. Heuristic parse over OCR lines (fills missing fields and attaches exact bboxes).
+  const candidateVendorLines: Array<{ line: OcrLine; page: number }> = []
+  let inItemsSection = false
+
+  for (const pageResult of result.pages) {
+    const pNum = pageResult.page_number
+    for (const line of pageResult.lines) {
+      const text = line.text.trim()
+      if (text.length === 0) continue
+
+      if (candidateVendorLines.length < 3 && pNum === 1) {
+        candidateVendorLines.push({ line, page: pNum })
+      }
+
+      if (TABLE_HEADER_PATTERN.test(text)) {
+        inItemsSection = true
+        continue
+      }
+
+      if (vendor.length > 0 && bboxes['vendorName'] === undefined && text.toLowerCase().includes(vendor.toLowerCase())) {
+        bboxes['vendorName'] = { page: pNum, bbox: clampNormalizedBbox(line.bbox), label: 'Vendor' }
+      }
+
+      const refMatch = /^(?:invoice|receipt|bill|ref(?:erence)?)\s*(?:no\.?|number|#)?\s*[:#]?\s*([A-Z0-9][A-Z0-9\-/]{2,})$/i.exec(
+        text,
+      )
+      if (refMatch?.[1] !== undefined) {
+        if (reference.length === 0) {
+          reference = refMatch[1].trim()
+        }
+        if (bboxes['invoiceNumber'] === undefined) {
+          bboxes['invoiceNumber'] = {
+            page: pNum,
+            bbox: findValueBbox(line, refMatch[1]),
+            label: 'Reference #',
+          }
+        }
+        continue
+      }
+
+      const issuedMatch = /^(?:issued(?:\s+date)?|invoice\s+date|date)\s*:\s*(\d{4}-\d{2}-\d{2}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4})/i.exec(
+        text,
+      )
+      if (issuedMatch?.[1] !== undefined) {
+        if (issued.length === 0) {
+          issued = normalizeDateToken(issuedMatch[1])
+        }
+        if (bboxes['issuedAt'] === undefined) {
+          bboxes['issuedAt'] = {
+            page: pNum,
+            bbox: findValueBbox(line, issuedMatch[1]),
+            label: 'Issued date',
+          }
+        }
+        continue
+      }
+
+      const dueMatch = /^(?:due(?:\s+date)?|payment\s+due)\s*:\s*(\d{4}-\d{2}-\d{2}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4})/i.exec(
+        text,
+      )
+      if (dueMatch?.[1] !== undefined) {
+        if (due.length === 0) {
+          due = normalizeDateToken(dueMatch[1])
+        }
+        if (bboxes['dueAt'] === undefined) {
+          bboxes['dueAt'] = {
+            page: pNum,
+            bbox: findValueBbox(line, dueMatch[1]),
+            label: 'Due date',
+          }
+        }
+        continue
+      }
+
+      const subtotalMatch = /^sub[\s-]?total\b[^0-9]*([\d,]+[.,]\d{2})/i.exec(text)
+      if (subtotalMatch?.[1] !== undefined) {
+        inItemsSection = false
+        if (subtotal.length === 0) {
+          subtotal = normalizeMoneyString(subtotalMatch[1])
+        }
+        if (bboxes['subtotal'] === undefined) {
+          bboxes['subtotal'] = {
+            page: pNum,
+            bbox: findLastCurrencyWordBbox(line),
+            label: 'Subtotal',
+          }
+        }
+        continue
+      }
+
+      const taxMatch = /^(?:sales\s+)?(?:tax|vat|gst|hst|pst)\b(?:\s*\([^)]*\))?\s*:?\s*(?:[$£€¥]|USD|GBP|EUR)?\s*([\d,]+[.,]\d{2})/i.exec(
+        text,
+      )
+      if (taxMatch?.[1] !== undefined && !/\b(?:invoice|ref|id)\b/i.test(text)) {
+        inItemsSection = false
+        if (tax.length === 0) {
+          tax = normalizeMoneyString(taxMatch[1])
+        }
+        if (bboxes['taxAmount'] === undefined) {
+          bboxes['taxAmount'] = {
+            page: pNum,
+            bbox: findLastCurrencyWordBbox(line),
+            label: 'Tax',
+          }
+        }
+        continue
+      }
+
+      const totalMatch = /^(?:grand\s+|net\s+)?(?:total(?:\s+due)?|amount\s+due|balance\s+due)\b\s*:?\s*(?:[$£€¥]|USD|GBP|EUR)?\s*([\d,]+[.,]\d{2})/i.exec(
+        text,
+      )
+      if (totalMatch?.[1] !== undefined) {
+        inItemsSection = false
+        total = normalizeMoneyString(totalMatch[1])
+        bboxes['totalAmount'] = {
+          page: pNum,
+          bbox: findLastCurrencyWordBbox(line),
+          label: 'Total',
+        }
+        continue
+      }
+
+      const parsedItem = parseLineItemText(text)
+      if (parsedItem !== null && (inItemsSection || parsedItem.amount.length > 0)) {
+        if (items.length === 0 || !isPlainRecord(result.structured_payload)) {
+          const itemId = createLineId()
+          const itemBbox = clampNormalizedBbox(line.bbox)
+          items.push({
+            id: itemId,
+            description: parsedItem.description,
+            qty: parsedItem.qty,
+            unitPrice: parsedItem.unitPrice,
+            amount: parsedItem.amount,
+            bbox: itemBbox,
+            page: pNum,
+          })
+          bboxes[`item:${itemId}`] = {
+            page: pNum,
+            bbox: itemBbox,
+            label: `Item ${items.length}`,
+          }
+        }
+      }
+    }
+  }
+
+  // Fallback vendor detection from first prominent non-metadata line.
+  if (vendor.length === 0) {
+    for (const candidate of candidateVendorLines) {
+      const text = candidate.line.text.trim()
+      if (
+        text.length >= 2 &&
+        !/^(?:tax\s+invoice|invoice|receipt|date|tel|phone|www\.|http)/i.test(text) &&
+        parseLineItemText(text) === null
+      ) {
+        vendor = text
+        bboxes['vendorName'] = {
+          page: candidate.page,
+          bbox: clampNormalizedBbox(candidate.line.bbox),
+          label: 'Vendor',
+        }
+        break
+      }
+    }
+  }
+
+  if (total.length === 0 && items.length > 0) {
+    const itemsSum = items.reduce((acc, item) => acc + (parseLooseAmount(item.amount) ?? 0), 0)
+    const parsedTax = parseLooseAmount(tax) ?? 0
+    total = roundMoney(itemsSum + parsedTax).toFixed(2)
+  }
+
+  return {
+    docKind: detectedKind,
+    vendorName: vendor,
+    invoiceNumber: reference,
+    issuedAt: issued,
+    dueAt: due,
+    currency: detectedCurrency,
+    taxAmount: tax,
+    totalAmount: total,
+    detectedSubtotal: subtotal,
+    lineItems: items,
+    fieldBboxes: bboxes,
+  }
+}
+
+function isPdfFile(file: File): boolean {
+  return file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')
+}
+
+function hasUsablePreviewUrls(scan: ScanResponse): boolean {
+  const expectedPages = Math.max(1, scan.result?.pages.length ?? 1)
+  for (let i = 1; i <= expectedPages; i += 1) {
+    const url = scan.preview_urls[String(i)]
+    if (typeof url !== 'string' || url.trim().length === 0) {
+      return false
+    }
+  }
+  return true
+}
+
+function revokePdfPreviews(): void {
+  if (activePdfRevoke !== null) {
+    activePdfRevoke()
+    activePdfRevoke = null
+  }
+  pdfPreviewUrls.value = {}
+}
+
+function revokeLocalImagePreview(): void {
+  if (localImagePreviewUrl.value !== null) {
+    URL.revokeObjectURL(localImagePreviewUrl.value)
+    localImagePreviewUrl.value = null
+  }
+}
+
+function revokeAllLocalPreviews(): void {
+  revokePdfPreviews()
+  revokeLocalImagePreview()
+}
+
+function clearCopyTimer(): void {
+  if (copyResetTimer !== null) {
+    clearTimeout(copyResetTimer)
+    copyResetTimer = null
+  }
+}
+
+function resetRegionOcrState(): void {
+  reocrSeq += 1
+  reocrAbortController?.abort()
+  reocrAbortController = null
+  regionBrowserOcr.cancel()
+  clearCopyTimer()
+  isPointerDragging.value = false
+  activePointerId = null
+  dragStartPoint.value = null
+  dragBox.value = null
+  drawnBox.value = null
+  drawnBoxPage.value = null
+  isReocringRegion.value = false
+  reocrResult.value = null
+  reocrError.value = null
+  copyState.value = 'idle'
+}
+
+function abortAllOperations(): void {
+  scanSeq += 1
+  saveSeq += 1
+  scanAbortController?.abort()
+  scanAbortController = null
+  saveAbortController?.abort()
+  saveAbortController = null
+  fixtureOcr.cancel()
+  browserOcr.cancel()
+  resetRegionOcrState()
+}
+
+function applyMappedScan(
+  scan: ScanResponse,
+  sourceKind: 'sample' | 'upload',
+  sampleId: string | null,
+  filename: string,
+): void {
+  activeScan.value = scan
+  activeSourceKind.value = sourceKind
+  activeSampleId.value = sampleId
+  activeFilename.value = filename
+  activePage.value = 1
+  naturalImageSize.value = null
+
+  const result = scan.result
+  const text = result?.text ?? ''
+  originalRawText.value = text
+  rawText.value = text
+
+  if (result !== null) {
+    const mapped = autoMapOcrResult(result)
+    docKind.value = mapped.docKind
+    vendorName.value = mapped.vendorName
+    invoiceNumber.value = mapped.invoiceNumber
+    issuedAt.value = mapped.issuedAt
+    dueAt.value = mapped.dueAt
+    currency.value = mapped.currency
+    taxAmount.value = mapped.taxAmount
+    totalAmount.value = mapped.totalAmount
+    detectedSubtotal.value = mapped.detectedSubtotal
+    lineItems.value = mapped.lineItems
+    fieldBboxes.value = mapped.fieldBboxes
+    templateName.value = buildDefaultTemplateName(mapped.vendorName, mapped.docKind)
+  } else {
+    docKind.value = 'invoice'
+    vendorName.value = ''
+    invoiceNumber.value = ''
+    issuedAt.value = ''
+    dueAt.value = ''
+    currency.value = 'USD'
+    taxAmount.value = ''
+    totalAmount.value = ''
+    detectedSubtotal.value = ''
+    lineItems.value = []
+    fieldBboxes.value = {}
+    templateName.value = buildDefaultTemplateName('', 'invoice')
+  }
+
+  savedTemplate.value = null
+  saveError.value = null
+  activeFieldTarget.value = null
+  hoveredFieldKey.value = null
+  isDrawMode.value = false
+  step.value = 'edit'
+}
+
+async function ensurePreviewsForFile(
+  file: File,
+  scan: ScanResponse,
+  seq: number,
+  signal: AbortSignal,
+): Promise<boolean> {
+  if (hasUsablePreviewUrls(scan)) {
+    return true
+  }
+
+  if (isPdfFile(file)) {
+    try {
+      const rendered = await renderPdfToPreviewUrls(file, {
+        scale: 1.5,
+        signal,
+      })
+      if (seq !== scanSeq || signal.aborted) {
+        rendered.revoke()
+        return false
+      }
+      revokePdfPreviews()
+      activePdfRevoke = rendered.revoke
+      pdfPreviewUrls.value = rendered.previewUrls
+      return true
+    } catch (cause) {
+      if (isAbortError(cause) || seq !== scanSeq || signal.aborted) {
+        return false
+      }
+      statusAnnouncement.value = 'Scanned document, but PDF preview could not be rendered.'
+      return true
+    }
+  }
+
+  if (file.type.startsWith('image/') && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+    revokeLocalImagePreview()
+    localImagePreviewUrl.value = URL.createObjectURL(file)
+  }
+  return true
+}
+
+async function loadAndScanSample(sample: DemoSampleItem, isInitial = false): Promise<void> {
+  abortAllOperations()
+  revokeAllLocalPreviews()
+
+  const seq = ++scanSeq
+  const controller = new AbortController()
+  scanAbortController = controller
+
+  scanError.value = null
+  lastFailedSampleId.value = sample.id
+  if (isInitial) {
+    isInitializing.value = true
+  }
+  isScanning.value = true
+  scanningMessage.value = `Scanning ${sample.title}...`
+  statusAnnouncement.value = `Loading and scanning ${sample.title}.`
+
+  try {
+    const response = await fetch(`/demo/samples/${encodeURIComponent(sample.id)}`, {
+      method: 'GET',
+      credentials: 'same-origin',
+      signal: controller.signal,
+    })
+
+    if (!response.ok) {
+      throw new Error(`Could not load sample "${sample.title}" (HTTP ${response.status}).`)
+    }
+
+    const blob = await response.blob()
+    if (seq !== scanSeq || controller.signal.aborted) {
+      return
+    }
+
+    const file = new File([blob], sample.filename, {
+      type: blob.type || sample.mimeType,
+    })
+
+    const scanResponse = await fixtureOcr.upload(file, {
+      driver: 'fixture',
+      profile: 'balanced',
+      fixtureKey: sample.id,
+    })
+
+    if (seq !== scanSeq || controller.signal.aborted) {
+      return
+    }
+
+    if (scanResponse === null) {
+      throw new Error(fixtureOcr.error.value ?? `Could not scan sample "${sample.title}".`)
+    }
+
+    const previewReady = await ensurePreviewsForFile(file, scanResponse, seq, controller.signal)
+    if (!previewReady || seq !== scanSeq || controller.signal.aborted) {
+      return
+    }
+
+    lastFailedSampleId.value = null
+    applyMappedScan(scanResponse, 'sample', sample.id, sample.filename)
+    const count = lineItems.value.length
+    statusAnnouncement.value = `Ready to review ${sample.title}. Mapped ${count} line item${count === 1 ? '' : 's'}.`
+  } catch (cause) {
+    if (isAbortError(cause) || seq !== scanSeq) {
+      return
+    }
+    const message =
+      cause instanceof Error ? cause.message : `Failed to load sample "${sample.title}".`
+    scanError.value = message
+    statusAnnouncement.value = `Error: ${message}`
+  } finally {
+    if (seq === scanSeq) {
+      scanAbortController = null
+      isScanning.value = false
+      isInitializing.value = false
+    }
+  }
+}
+
+async function scanCustomFile(file: File): Promise<void> {
+  const isImage = file.type.startsWith('image/')
+  const isPdf = isPdfFile(file)
+  if (!isImage && !isPdf) {
+    scanError.value = 'Please choose an image (PNG, JPG, WebP) or PDF file.'
+    statusAnnouncement.value = scanError.value
+    return
+  }
+
+  abortAllOperations()
+  revokeAllLocalPreviews()
+
+  const seq = ++scanSeq
+  const controller = new AbortController()
+  scanAbortController = controller
+
+  scanError.value = null
+  lastFailedSampleId.value = null
+  isInitializing.value = false
+  isScanning.value = true
+  scanningMessage.value = `Reading ${file.name} in your browser...`
+  statusAnnouncement.value = `Scanning ${file.name} with in-browser OCR.`
+
+  try {
+    // Capture a direct object URL for custom images right away so previews are owner-managed.
+    if (isImage && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+      localImagePreviewUrl.value = URL.createObjectURL(file)
+    }
+
+    const ocrResult = await browserOcr.scanWithBrowserWasm(file, {
+      profile: 'balanced',
+      syncToServer: false,
+      zeroServerImage: true,
+    })
+
+    if (seq !== scanSeq || controller.signal.aborted) {
+      return
+    }
+
+    if (ocrResult === null) {
+      throw new Error(
+        browserOcr.error.value ??
+          'In-browser OCR could not read this file. Try a sharper image or a text-based PDF.',
+      )
+    }
+
+    const rawScan = browserOcr.scan.value
+    const scanResponse: ScanResponse =
+      rawScan !== null
+        ? {
+            ...rawScan,
+            // Use component-owned localImagePreviewUrl / pdfPreviewUrls so previews never depend on worker lifecycle.
+            preview_urls: {},
+            redacted_preview_urls: { ...rawScan.redacted_preview_urls },
+            pii_findings: [...rawScan.pii_findings],
+            result: ocrResult,
+          }
+        : {
+            scan_id: ocrResult.id,
+            status: 'completed',
+            progress: {
+              processed_pages: ocrResult.pages.length,
+              total_pages: ocrResult.pages.length,
+              percent: 100,
+            },
+            requires_password: false,
+            original_filename: file.name,
+            preview_urls: {},
+            redacted_preview_urls: {},
+            pii_findings: [],
+            result: ocrResult,
+          }
+
+    if (isPdf) {
+      // Render crisp PDF.js preview URLs owned by this component so they stay valid after worker teardown.
+      const rendered = await renderPdfToPreviewUrls(file, {
+        scale: 1.5,
+        signal: controller.signal,
+      })
+      if (seq !== scanSeq || controller.signal.aborted) {
+        rendered.revoke()
+        return
+      }
+      revokePdfPreviews()
+      activePdfRevoke = rendered.revoke
+      pdfPreviewUrls.value = rendered.previewUrls
+    }
+
+    applyMappedScan(scanResponse, 'upload', null, file.name)
+    const count = lineItems.value.length
+    statusAnnouncement.value = `Scanned ${file.name}. Found ${count} line item${count === 1 ? '' : 's'}.`
+  } catch (cause) {
+    if (isAbortError(cause) || seq !== scanSeq) {
+      return
+    }
+    const message =
+      cause instanceof Error ? cause.message : `Could not scan "${file.name}".`
+    scanError.value = message
+    statusAnnouncement.value = `Error: ${message}`
+  } finally {
+    if (seq === scanSeq) {
+      scanAbortController = null
+      isScanning.value = false
+    }
+  }
+}
+
+function openFilePicker(): void {
+  fileInputRef.value?.click()
+}
+
+function handleFileInputChange(event: Event): void {
+  const input = event.currentTarget
+  if (!(input instanceof HTMLInputElement)) {
+    return
+  }
+  const file = input.files?.[0]
+  input.value = ''
+  if (file !== undefined) {
+    void scanCustomFile(file)
+  }
+}
+
+function handleDragEnter(): void {
+  isDraggingFile.value = true
+}
+
+function handleDragOver(event: DragEvent): void {
+  event.preventDefault()
+  isDraggingFile.value = true
+}
+
+function handleDragLeave(event: DragEvent): void {
+  const current = event.currentTarget
+  const related = event.relatedTarget
+  if (current instanceof HTMLElement && related instanceof Node && current.contains(related)) {
+    return
+  }
+  isDraggingFile.value = false
+}
+
+function handleDrop(event: DragEvent): void {
+  event.preventDefault()
+  isDraggingFile.value = false
+  const file = event.dataTransfer?.files[0]
+  if (file !== undefined) {
+    void scanCustomFile(file)
+  }
+}
+
+function handleRetryLastSample(): void {
+  const targetId = lastFailedSampleId.value ?? DEFAULT_INVOICE_SAMPLE.id
+  const sample =
+    demoState.value.samples.find((s) => s.id === targetId) ??
+    (targetId === DEFAULT_RECEIPT_SAMPLE.id ? receiptSample.value : invoiceSample.value)
+  void loadAndScanSample(sample, activeScan.value === null)
+}
+
+function handlePreviewImageLoad(event: Event): void {
+  const img = event.currentTarget
+  if (!(img instanceof HTMLImageElement)) {
+    return
+  }
+  if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+    naturalImageSize.value = {
+      width: img.naturalWidth,
+      height: img.naturalHeight,
+    }
+  }
+}
+
+function changePage(delta: number): void {
+  const next = Math.max(1, Math.min(pageCount.value, activePage.value + delta))
+  if (next !== activePage.value) {
+    activePage.value = next
+    naturalImageSize.value = null
+  }
+}
+
+function goToStep(nextStep: WorkflowStep): void {
+  if (nextStep === 'upload') {
+    step.value = 'upload'
+    statusAnnouncement.value = 'Step 1: Upload a document or pick a sample.'
+    return
+  }
+  if (activeScan.value === null) {
+    return
+  }
+  step.value = nextStep
+  if (nextStep === 'edit') {
+    statusAnnouncement.value = 'Step 2: Review and edit mapped fields.'
+  } else {
+    isDrawMode.value = false
+    statusAnnouncement.value = 'Step 3: Read-only preview.'
+  }
+}
+
+function startNewUpload(): void {
+  abortAllOperations()
+  revokeAllLocalPreviews()
+  activeScan.value = null
+  activeSampleId.value = null
+  activeFilename.value = ''
+  activePage.value = 1
+  naturalImageSize.value = null
+  vendorName.value = ''
+  invoiceNumber.value = ''
+  issuedAt.value = ''
+  dueAt.value = ''
+  currency.value = 'USD'
+  taxAmount.value = ''
+  totalAmount.value = ''
+  detectedSubtotal.value = ''
+  lineItems.value = []
+  fieldBboxes.value = {}
+  originalRawText.value = ''
+  rawText.value = ''
+  templateName.value = ''
+  savedTemplate.value = null
+  saveError.value = null
+  scanError.value = null
+  activeFieldTarget.value = null
+  hoveredFieldKey.value = null
+  isDrawMode.value = false
+  isInitializing.value = false
+  isScanning.value = false
+  step.value = 'upload'
+  statusAnnouncement.value = 'Ready for a new upload.'
+}
+
+function focusHeaderField(key: string, label: string): void {
+  activeFieldTarget.value = { kind: 'header', key, label }
+  const entry = fieldBboxes.value[key]
+  if (entry !== undefined && entry.page !== activePage.value) {
+    activePage.value = entry.page
+  }
+}
+
+function focusLineField(
+  item: LineItemDraft,
+  column: 'description' | 'qty' | 'unitPrice' | 'amount',
+  index: number,
+): void {
+  const labelMap: Record<'description' | 'qty' | 'unitPrice' | 'amount', string> = {
+    description: `item ${index + 1} description`,
+    qty: `item ${index + 1} qty`,
+    unitPrice: `item ${index + 1} unit price`,
+    amount: `item ${index + 1} amount`,
+  }
+  const key = `item:${item.id}`
+  activeFieldTarget.value = {
+    kind: 'line',
+    key,
+    label: labelMap[column],
+    lineId: item.id,
+    column,
+  }
+  const entry = fieldBboxes.value[key]
+  if (entry !== undefined && entry.page !== activePage.value) {
+    activePage.value = entry.page
+  }
+}
+
+function highlightPreviewField(key: string | null): void {
+  hoveredFieldKey.value = key
+  if (key === null) {
+    return
+  }
+  const entry = fieldBboxes.value[key]
+  if (entry !== undefined && entry.page !== activePage.value) {
+    activePage.value = entry.page
+  }
+}
+
+function addLineItem(): void {
+  const newItem: LineItemDraft = {
+    id: createLineId(),
+    description: '',
+    qty: '1',
+    unitPrice: '',
+    amount: '',
+    bbox: null,
+    page: activePage.value,
+  }
+  lineItems.value = [...lineItems.value, newItem]
+  statusAnnouncement.value = `Added line item ${lineItems.value.length}.`
+}
+
+function removeLineItem(itemId: string): void {
+  lineItems.value = lineItems.value.filter((item) => item.id !== itemId)
+  const nextBboxes = { ...fieldBboxes.value }
+  delete nextBboxes[`item:${itemId}`]
+  fieldBboxes.value = nextBboxes
+  if (activeFieldTarget.value?.lineId === itemId) {
+    activeFieldTarget.value = null
+  }
+  statusAnnouncement.value = 'Removed line item.'
+}
+
+function syncLineItemAmount(item: LineItemDraft): void {
+  const qty = parseLooseAmount(item.qty)
+  const unit = parseLooseAmount(item.unitPrice)
+  if (qty !== null && unit !== null && qty >= 0 && unit >= 0) {
+    item.amount = roundMoney(qty * unit).toFixed(2)
+  }
+}
+
+function recalculateTotal(): void {
+  const tax = parseLooseAmount(taxAmount.value) ?? 0
+  totalAmount.value = roundMoney(computedSubtotalNumber.value + tax).toFixed(2)
+  statusAnnouncement.value = `Recalculated total to ${formattedTotal.value}.`
+}
+
+function resetRawText(): void {
+  rawText.value = originalRawText.value
+  statusAnnouncement.value = 'Restored original extracted text.'
+}
+
+function toggleDrawMode(): void {
+  isDrawMode.value = !isDrawMode.value
+  if (!isDrawMode.value) {
+    isPointerDragging.value = false
+    dragStartPoint.value = null
+    dragBox.value = null
+    activePointerId = null
+    statusAnnouncement.value = 'Draw box to OCR turned off.'
+  } else {
+    statusAnnouncement.value = 'Draw box to OCR active. Drag over any text on the document, or press Escape to cancel.'
+  }
+}
+
+function getNormalizedPointerPoint(event: PointerEvent): { x: number; y: number } | null {
+  const frame = previewFrameRef.value
+  if (frame === null) {
+    return null
+  }
+  const rect = frame.getBoundingClientRect()
+  if (rect.width <= 0 || rect.height <= 0) {
+    return null
+  }
+  const x = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width))
+  const y = Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height))
+  return { x, y }
+}
+
+function handlePreviewPointerDown(event: PointerEvent): void {
+  if (!isDrawMode.value || step.value !== 'edit') {
+    return
+  }
+  if (event.pointerType === 'mouse' && event.button !== 0) {
+    return
+  }
+  const point = getNormalizedPointerPoint(event)
+  const frame = previewFrameRef.value
+  if (point === null || frame === null) {
+    return
+  }
+
+  event.preventDefault()
+  try {
+    frame.setPointerCapture(event.pointerId)
+  } catch {
+    // Ignore pointer capture errors on synthetic events.
+  }
+
+  activePointerId = event.pointerId
+  isPointerDragging.value = true
+  dragStartPoint.value = point
+  dragBox.value = { x: point.x, y: point.y, w: 0, h: 0 }
+}
+
+function handlePreviewPointerMove(event: PointerEvent): void {
+  if (!isPointerDragging.value || activePointerId !== event.pointerId) {
+    return
+  }
+  const start = dragStartPoint.value
+  const current = getNormalizedPointerPoint(event)
+  if (start === null || current === null) {
+    return
+  }
+
+  event.preventDefault()
+  dragBox.value = clampNormalizedBbox({
+    x: Math.min(start.x, current.x),
+    y: Math.min(start.y, current.y),
+    w: Math.abs(current.x - start.x),
+    h: Math.abs(current.y - start.y),
+  })
+}
+
+function handlePreviewPointerUp(event: PointerEvent): void {
+  if (!isPointerDragging.value || activePointerId !== event.pointerId) {
+    return
+  }
+  const frame = previewFrameRef.value
+  if (frame !== null) {
+    try {
+      if (frame.hasPointerCapture(event.pointerId)) {
+        frame.releasePointerCapture(event.pointerId)
+      }
+    } catch {
+      // Ignore release errors.
+    }
+  }
+
+  const finalBox = dragBox.value
+  isPointerDragging.value = false
+  activePointerId = null
+  dragStartPoint.value = null
+  dragBox.value = null
+
+  if (
+    finalBox !== null &&
+    finalBox.w >= MIN_DRAWN_BOX_RATIO &&
+    finalBox.h >= MIN_DRAWN_BOX_RATIO
+  ) {
+    drawnBox.value = finalBox
+    drawnBoxPage.value = activePage.value
+    void runRegionOcr(activePage.value, finalBox)
+  }
+}
+
+function handlePreviewPointerCancel(event: PointerEvent): void {
+  if (activePointerId !== event.pointerId) {
+    return
+  }
+  isPointerDragging.value = false
+  activePointerId = null
+  dragStartPoint.value = null
+  dragBox.value = null
+}
+
+function handleGlobalKeydown(event: KeyboardEvent): void {
+  if (event.key !== 'Escape' || step.value !== 'edit') {
+    return
+  }
+  if (isPointerDragging.value) {
+    event.preventDefault()
+    isPointerDragging.value = false
+    activePointerId = null
+    dragStartPoint.value = null
+    dragBox.value = null
+    statusAnnouncement.value = 'Cancelled selection box.'
+    return
+  }
+  if (isDrawMode.value) {
+    event.preventDefault()
+    isDrawMode.value = false
+    statusAnnouncement.value = 'Exited Draw box to OCR mode.'
+  }
+}
+
+function cropPreviewRegionToFile(
+  previewUrl: string,
+  bbox: BoundingBox,
+  pageNumber: number,
+  signal: AbortSignal,
+): Promise<File> {
+  return new Promise<File>((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new DOMException('Region crop aborted.', 'AbortError'))
+      return
+    }
+
+    const img = new Image()
+    img.crossOrigin = 'anonymous'
+    let settled = false
+
+    const cleanup = (): void => {
+      signal.removeEventListener('abort', onAbort)
+      img.onload = null
+      img.onerror = null
+    }
+
+    const onAbort = (): void => {
+      if (settled) return
+      settled = true
+      cleanup()
+      img.src = ''
+      reject(new DOMException('Region crop aborted.', 'AbortError'))
+    }
+
+    img.onload = () => {
+      if (settled) return
+      if (signal.aborted) {
+        onAbort()
+        return
+      }
+      settled = true
+      cleanup()
+
+      const naturalWidth = img.naturalWidth
+      const naturalHeight = img.naturalHeight
+      if (naturalWidth <= 0 || naturalHeight <= 0) {
+        reject(new Error('Preview image dimensions are invalid for cropping.'))
+        return
+      }
+
+      const clamped = clampNormalizedBbox(bbox)
+      const sx = Math.min(naturalWidth - 1, Math.max(0, Math.round(clamped.x * naturalWidth)))
+      const sy = Math.min(naturalHeight - 1, Math.max(0, Math.round(clamped.y * naturalHeight)))
+      const sw = Math.max(1, Math.min(naturalWidth - sx, Math.round(clamped.w * naturalWidth)))
+      const sh = Math.max(1, Math.min(naturalHeight - sy, Math.round(clamped.h * naturalHeight)))
+
+      let scale = sw < 150 ? 3 : sw < 300 ? 2 : 1
+      if (sh * scale > 4096) {
+        scale = Math.max(1, 4096 / sh)
+      }
+      const targetWidth = Math.max(1, Math.round(sw * scale))
+      const targetHeight = Math.max(1, Math.round(sh * scale))
+
+      const canvas = document.createElement('canvas')
+      const releaseCanvas = (): void => {
+        canvas.width = 0
+        canvas.height = 0
+      }
+
+      try {
+        canvas.width = targetWidth
+        canvas.height = targetHeight
+        const ctx = canvas.getContext('2d')
+        if (ctx === null) {
+          releaseCanvas()
+          reject(new Error('Could not initialize canvas for region crop.'))
+          return
+        }
+
+        ctx.fillStyle = '#ffffff'
+        ctx.fillRect(0, 0, targetWidth, targetHeight)
+        ctx.imageSmoothingEnabled = true
+        ctx.imageSmoothingQuality = 'high'
+        ctx.drawImage(img, sx, sy, sw, sh, 0, 0, targetWidth, targetHeight)
+
+        canvas.toBlob((blob) => {
+          releaseCanvas()
+          if (signal.aborted) {
+            reject(new DOMException('Region crop aborted.', 'AbortError'))
+            return
+          }
+          if (blob === null) {
+            reject(new Error('Could not encode cropped region as PNG.'))
+            return
+          }
+          resolve(new File([blob], `region-p${pageNumber}.png`, { type: 'image/png' }))
+        }, 'image/png')
+      } catch (cause) {
+        releaseCanvas()
+        reject(cause instanceof Error ? cause : new Error('Failed to crop region.'))
+      }
+    }
+
+    img.onerror = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(new Error('Could not load document preview image for region OCR.'))
+    }
+
+    signal.addEventListener('abort', onAbort, { once: true })
+    img.src = previewUrl
+  })
+}
+
+async function runBrowserWasmRegionOcr(
+  previewUrl: string,
+  pageNumber: number,
+  bbox: BoundingBox,
+  seq: number,
+  signal: AbortSignal,
+  note: string | null,
+): Promise<void> {
+  const startedAt = performance.now()
+  const croppedFile = await cropPreviewRegionToFile(previewUrl, bbox, pageNumber, signal)
+  if (seq !== reocrSeq || signal.aborted) {
+    return
+  }
+
+  const result = await regionBrowserOcr.scanWithBrowserWasm(croppedFile, {
+    profile: 'balanced',
+    syncToServer: false,
+    zeroServerImage: true,
+  })
+  if (seq !== reocrSeq || signal.aborted) {
+    return
+  }
+
+  if (result === null) {
+    if (regionBrowserOcr.status.value === 'cancelled') {
+      return
+    }
+    throw new Error(regionBrowserOcr.error.value ?? 'In-browser region OCR failed.')
+  }
+
+  const durationMs = Math.max(0, Math.round(performance.now() - startedAt))
+  reocrResult.value = {
+    page: pageNumber,
+    bbox,
+    text: result.text,
+    confidence: result.average_confidence,
+    durationMs,
+    driver: 'browser_wasm',
+    note,
+  }
+  const snippet = result.text.trim()
+  statusAnnouncement.value =
+    snippet.length > 0
+      ? `Extracted region text: "${snippet.slice(0, 80)}".`
+      : 'No text detected inside the selected box.'
+}
+
+async function runRegionOcr(pageNumber: number, bbox: BoundingBox): Promise<void> {
+  const scan = activeScan.value
+  if (scan === null) {
+    return
+  }
+
+  reocrSeq += 1
+  const seq = reocrSeq
+  reocrAbortController?.abort()
+  regionBrowserOcr.cancel()
+  clearCopyTimer()
+  copyState.value = 'idle'
+
+  const controller = new AbortController()
+  reocrAbortController = controller
+  isReocringRegion.value = true
+  reocrResult.value = null
+  reocrError.value = null
+
+  const serverPreview = scan.preview_urls[String(pageNumber)]
+  const hasServerPreview = typeof serverPreview === 'string' && serverPreview.length > 0
+  const previewUrl = activePreviewUrl.value
+  const isFixtureSample = activeSourceKind.value === 'sample' && activeSampleId.value !== null
+
+  try {
+    if (isFixtureSample && hasServerPreview) {
+      statusAnnouncement.value = 'Reading selected box...'
+      const { data } = await ocrFetchJson<ReocrApiResponse>(
+        joinOcrUrl(DEFAULT_OCR_PREFIX, `/scans/${encodeURIComponent(scan.scan_id)}/reocr-region`),
+        {
+          method: 'POST',
+          signal: controller.signal,
+          body: JSON.stringify({
+            page: pageNumber,
+            bbox,
+            driver: 'fixture',
+            fixture_key: activeSampleId.value ?? undefined,
+          }),
+        },
+      )
+
+      if (seq !== reocrSeq || controller.signal.aborted) {
+        return
+      }
+
+      const conf =
+        typeof data.confidence === 'number'
+          ? data.confidence
+          : typeof data.average_confidence === 'number'
+            ? data.average_confidence
+            : null
+      reocrResult.value = {
+        page: data.page,
+        bbox,
+        text: data.text,
+        confidence: conf,
+        durationMs: typeof data.duration_ms === 'number' ? Math.round(data.duration_ms) : null,
+        driver: data.driver ?? 'fixture',
+        note: null,
+      }
+      const snippet = data.text.trim()
+      statusAnnouncement.value =
+        snippet.length > 0
+          ? `Extracted region text: "${snippet.slice(0, 80)}".`
+          : 'No text detected inside the selected box.'
+      return
+    }
+
+    if (previewUrl === null) {
+      throw new Error(`No preview image available for page ${pageNumber}.`)
+    }
+    statusAnnouncement.value = 'Reading selected box in your browser...'
+    await runBrowserWasmRegionOcr(previewUrl, pageNumber, bbox, seq, controller.signal, null)
+  } catch (cause) {
+    if (isAbortError(cause) || seq !== reocrSeq) {
+      return
+    }
+
+    const canFallback =
+      cause instanceof OcrApiError &&
+      (cause.status === 503 || cause.status === 404 || cause.code === 'reocr_unavailable' || cause.code === 'preview_not_found') &&
+      previewUrl !== null
+
+    if (canFallback) {
+      try {
+        await runBrowserWasmRegionOcr(
+          previewUrl,
+          pageNumber,
+          bbox,
+          seq,
+          controller.signal,
+          'Read in-browser',
+        )
+        return
+      } catch (fallbackCause) {
+        if (isAbortError(fallbackCause) || seq !== reocrSeq) {
+          return
+        }
+        reocrError.value =
+          fallbackCause instanceof Error
+            ? fallbackCause.message
+            : 'In-browser region OCR failed.'
+        statusAnnouncement.value = reocrError.value
+        return
+      }
+    }
+
+    reocrError.value = cause instanceof Error ? cause.message : 'Could not read selected region.'
+    statusAnnouncement.value = reocrError.value
+  } finally {
+    if (seq === reocrSeq) {
+      reocrAbortController = null
+      isReocringRegion.value = false
+    }
+  }
+}
+
+function putPickedTextInActiveField(): void {
+  const target = activeFieldTarget.value
+  const picked = reocrResult.value
+  if (target === null || picked === null) {
+    return
+  }
+  const value = picked.text.trim()
+  if (value.length === 0) {
+    return
+  }
+
+  const nextBboxes = { ...fieldBboxes.value }
+  nextBboxes[target.key] = {
+    page: picked.page,
+    bbox: clampNormalizedBbox(picked.bbox),
+    label: target.label,
+  }
+  fieldBboxes.value = nextBboxes
+
+  if (target.kind === 'header') {
+    if (target.key === 'vendorName') vendorName.value = value
+    else if (target.key === 'invoiceNumber') invoiceNumber.value = value
+    else if (target.key === 'issuedAt') issuedAt.value = normalizeDateToken(value)
+    else if (target.key === 'dueAt') dueAt.value = normalizeDateToken(value)
+    else if (target.key === 'currency') currency.value = value.toUpperCase().slice(0, 6)
+    else if (target.key === 'taxAmount') taxAmount.value = normalizeMoneyString(value) || value
+    else if (target.key === 'totalAmount') totalAmount.value = normalizeMoneyString(value) || value
+  } else if (target.kind === 'line' && target.lineId !== undefined && target.column !== undefined) {
+    const row = lineItems.value.find((item) => item.id === target.lineId)
+    if (row !== undefined) {
+      row.bbox = clampNormalizedBbox(picked.bbox)
+      row.page = picked.page
+      if (target.column === 'description') {
+        row.description = value
+      } else if (target.column === 'qty') {
+        row.qty = value
+        syncLineItemAmount(row)
+      } else if (target.column === 'unitPrice') {
+        row.unitPrice = normalizeMoneyString(value) || value
+        syncLineItemAmount(row)
+      } else if (target.column === 'amount') {
+        row.amount = normalizeMoneyString(value) || value
+      }
+    }
+  }
+
+  statusAnnouncement.value = `Placed "${value.slice(0, 60)}" into ${target.label}.`
+}
+
+async function copyPickedText(): Promise<void> {
+  const snippet = reocrResult.value?.text.trim() ?? ''
+  if (snippet.length === 0) {
+    return
+  }
+  clearCopyTimer()
+  const activeSeq = reocrSeq
+
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(snippet)
+      if (activeSeq !== reocrSeq) return
+      copyState.value = 'copied'
+      statusAnnouncement.value = 'Copied extracted text to clipboard.'
+    } else {
+      throw new Error('Clipboard API unavailable.')
+    }
+  } catch {
+    if (activeSeq !== reocrSeq) return
+    copyState.value = 'failed'
+    statusAnnouncement.value = 'Clipboard unavailable. Copy the text manually.'
+  }
+
+  copyResetTimer = setTimeout(() => {
+    copyState.value = 'idle'
+    copyResetTimer = null
+  }, 2500)
+}
+
+function clearPickedRegion(): void {
+  resetRegionOcrState()
+  statusAnnouncement.value = 'Cleared selected region box.'
+}
+
+function slugifyTemplateName(name: string): string {
+  const base = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 96)
+  return base.length > 0 && /^[a-z0-9]/.test(base) ? base : 'simple-template'
+}
+
+function buildTemplateZones(): OcrTemplateZone[] {
+  const zones: OcrTemplateZone[] = []
+
+  const vendorBox = fieldBboxes.value['vendorName']
+  if (vendorBox !== undefined) {
+    zones.push({
+      id: 'z_anchor_vendor',
+      type: 'anchor',
+      label: 'Vendor Header',
+      page_target: vendorBox.page,
+      bbox: clampNormalizedBbox(vendorBox.bbox),
+      text: vendorName.value.trim().slice(0, 120) || 'Vendor',
+      weight: 1.5,
+      required: false,
+      fuzzy_tolerance: 0.75,
+    })
+  }
+
+  const fieldDefs: ReadonlyArray<{
+    stateKey: string
+    id: string
+    key: string
+    label: string
+    path: string
+  }> = [
+    { stateKey: 'invoiceNumber', id: 'z_field_invoice_number', key: 'invoice_number', label: 'Reference #', path: 'invoice_number' },
+    { stateKey: 'issuedAt', id: 'z_field_issued_at', key: 'issued_at', label: 'Issued Date', path: 'issued_at' },
+    { stateKey: 'dueAt', id: 'z_field_due_at', key: 'due_at', label: 'Due Date', path: 'due_at' },
+    { stateKey: 'subtotal', id: 'z_field_subtotal', key: 'subtotal', label: 'Subtotal', path: 'subtotal' },
+    { stateKey: 'taxAmount', id: 'z_field_tax_amount', key: 'tax_amount', label: 'Tax Amount', path: 'tax_amount' },
+    { stateKey: 'totalAmount', id: 'z_field_total_amount', key: 'total_amount', label: 'Total Amount', path: 'total_amount' },
+  ]
+
+  for (const def of fieldDefs) {
+    const entry = fieldBboxes.value[def.stateKey]
+    if (entry === undefined) continue
+    zones.push({
+      id: def.id,
+      type: 'field',
+      key: def.key,
+      label: def.label,
+      page_target: entry.page,
+      strategy: 'zone',
+      bbox: clampNormalizedBbox(entry.bbox),
+      target_field_path: def.path,
+      transforms: [{ type: 'trim' }],
+    })
+  }
+
+  const itemBoxes: BoundingBox[] = []
+  let itemsPage = 1
+  for (const item of lineItems.value) {
+    const entry = fieldBboxes.value[`item:${item.id}`]
+    if (entry !== undefined) {
+      if (itemBoxes.length === 0) {
+        itemsPage = entry.page
+      }
+      if (entry.page === itemsPage) {
+        itemBoxes.push(entry.bbox)
+      }
+    }
+  }
+  const itemsUnion = unionBboxes(itemBoxes)
+  if (itemsUnion !== null) {
+    zones.push({
+      id: 'z_group_items',
+      type: 'repeating_group',
+      key: 'items',
+      label: 'Line Items',
+      page_target: itemsPage,
+      strategy: 'table',
+      bbox: itemsUnion,
+      target_field_path: 'items',
+      skip_header_rows: 0,
+    })
+  }
+
+  return zones
+}
+
+function buildTemplatePayload(slug: string): Record<string, unknown> {
+  const nat = naturalImageSize.value
+  const pageRes = currentPageResult.value
+  const width = nat?.width ?? pageRes?.width_px ?? 1240
+  const height = nat?.height ?? pageRes?.height_px ?? 1754
+  const aspectRatio = Number(Math.min(10, Math.max(0.1, width / Math.max(1, height))).toFixed(4))
+
+  return {
+    slug,
+    name: templateName.value.trim().slice(0, 191),
+    description: `Mapped via Simple flow from ${activeFilename.value || 'uploaded document'}.`,
+    target_key: 'invoice',
+    ocr_profile: 'balanced',
+    mode: 'standard',
+    schema_version: 1,
+    definition: {
+      page_aspect_ratio: aspectRatio,
+      expected_page_count: Math.min(1000, Math.max(1, pageCount.value)),
+      zones: buildTemplateZones(),
+    },
+  }
+}
+
+async function saveTemplate(): Promise<void> {
+  const cleanName = templateName.value.trim()
+  if (cleanName.length === 0) {
+    saveError.value = 'Enter a template name before saving.'
+    return
+  }
+
+  saveSeq += 1
+  const seq = saveSeq
+  saveAbortController?.abort()
+  const controller = new AbortController()
+  saveAbortController = controller
+
+  isSavingTemplate.value = true
+  saveError.value = null
+  statusAnnouncement.value = `Saving template "${cleanName}"...`
+
+  const existingId = savedTemplate.value?.id ?? null
+  const baseSlug = slugifyTemplateName(cleanName)
+  const uniqueSuffix = Date.now().toString(36).slice(-6)
+
+  try {
+    let responseData: OcrTemplateData
+
+    if (existingId !== null) {
+      const { data } = await ocrFetchJson<OcrTemplateData>(
+        joinOcrUrl(DEFAULT_OCR_PREFIX, `/templates/${encodeURIComponent(existingId)}`),
+        {
+          method: 'PUT',
+          signal: controller.signal,
+          body: JSON.stringify(buildTemplatePayload(savedTemplate.value?.slug ?? baseSlug)),
+        },
+      )
+      responseData = data
+    } else {
+      try {
+        const { data } = await ocrFetchJson<OcrTemplateData>(
+          joinOcrUrl(DEFAULT_OCR_PREFIX, '/templates'),
+          {
+            method: 'POST',
+            signal: controller.signal,
+            body: JSON.stringify(buildTemplatePayload(`${baseSlug}-${uniqueSuffix}`)),
+          },
+        )
+        responseData = data
+      } catch (firstCause) {
+        if (isAbortError(firstCause) || !(firstCause instanceof OcrApiError)) {
+          throw firstCause
+        }
+        const isSlugConflict =
+          firstCause.status === 422 &&
+          (firstCause.message.toLowerCase().includes('slug') ||
+            firstCause.payload?.errors?.['slug'] !== undefined)
+        if (!isSlugConflict) {
+          throw firstCause
+        }
+        const retrySuffix = `${uniqueSuffix}${Math.floor(Math.random() * 90 + 10)}`
+        const { data } = await ocrFetchJson<OcrTemplateData>(
+          joinOcrUrl(DEFAULT_OCR_PREFIX, '/templates'),
+          {
+            method: 'POST',
+            signal: controller.signal,
+            body: JSON.stringify(buildTemplatePayload(`${baseSlug}-${retrySuffix}`)),
+          },
+        )
+        responseData = data
+      }
+    }
+
+    if (seq !== saveSeq || controller.signal.aborted) {
+      return
+    }
+
+    savedTemplate.value = responseData
+    isDrawMode.value = false
+    step.value = 'preview'
+    statusAnnouncement.value = `Saved template "${responseData.name}". Showing read-only preview.`
+  } catch (cause) {
+    if (isAbortError(cause) || seq !== saveSeq) {
+      return
+    }
+    const message =
+      cause instanceof Error ? cause.message : 'Could not save template. Please try again.'
+    saveError.value = message
+    statusAnnouncement.value = `Error saving template: ${message}`
+  } finally {
+    if (seq === saveSeq) {
+      saveAbortController = null
+      isSavingTemplate.value = false
+    }
+  }
+}
+
+onMounted(() => {
+  window.addEventListener('keydown', handleGlobalKeydown)
+  void loadAndScanSample(invoiceSample.value, true)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', handleGlobalKeydown)
+  abortAllOperations()
+  revokeAllLocalPreviews()
+})
+</script>
+
+<template>
+  <Head title="Simple flow" />
+
+  <div class="mx-auto flex w-full max-w-7xl flex-col gap-6 px-4 py-6 sm:px-6 lg:px-8">
+    <!-- Persistent polite status region for screen readers -->
+    <p role="status" aria-live="polite" class="sr-only">
+      {{ statusAnnouncement }}
+    </p>
+
+    <!-- Hidden file input used by Upload / Upload to replace (excluded in read-only Step 3) -->
+    <input
+      v-if="step !== 'preview'"
+      :id="fileInputId"
+      ref="fileInput"
+      type="file"
+      accept="image/*,application/pdf"
+      class="sr-only"
+      @change="handleFileInputChange"
+    />
+
+    <!-- Header & 3-Step Stepper -->
+    <header class="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+      <div class="flex flex-col gap-1">
+        <h1 class="text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-50">
+          Simple flow
+        </h1>
+        <p class="max-w-2xl text-sm text-slate-600 dark:text-slate-300">
+          Upload an invoice or receipt, adjust the mapped fields, save a reusable template, and preview the result.
+        </p>
+      </div>
+
+      <nav aria-label="Workflow steps" class="shrink-0">
+        <ol class="flex flex-wrap items-center gap-1.5 rounded-xl border border-(--demo-border) bg-(--demo-surface) p-1.5">
+          <li>
+            <button
+              type="button"
+              :aria-current="step === 'upload' ? 'step' : undefined"
+              class="ocr-focus-ring inline-flex min-h-[34px] items-center gap-2 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors"
+              :class="
+                step === 'upload'
+                  ? 'bg-teal-700 text-white dark:bg-teal-400 dark:text-slate-950'
+                  : 'text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800'
+              "
+              @click="goToStep('upload')"
+            >
+              <span class="tabular-nums font-semibold">1.</span>
+              <span>Upload</span>
+            </button>
+          </li>
+
+          <li aria-hidden="true" class="text-slate-400 dark:text-slate-500">
+            <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="m9 18 6-6-6-6" />
+            </svg>
+          </li>
+
+          <li>
+            <button
+              type="button"
+              :disabled="activeScan === null"
+              :aria-current="step === 'edit' ? 'step' : undefined"
+              class="ocr-focus-ring inline-flex min-h-[34px] items-center gap-2 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45"
+              :class="
+                step === 'edit'
+                  ? 'bg-teal-700 text-white dark:bg-teal-400 dark:text-slate-950'
+                  : 'text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800'
+              "
+              @click="goToStep('edit')"
+            >
+              <span class="tabular-nums font-semibold">2.</span>
+              <span>Review &amp; map</span>
+            </button>
+          </li>
+
+          <li aria-hidden="true" class="text-slate-400 dark:text-slate-500">
+            <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="m9 18 6-6-6-6" />
+            </svg>
+          </li>
+
+          <li>
+            <button
+              type="button"
+              :disabled="activeScan === null"
+              :aria-current="step === 'preview' ? 'step' : undefined"
+              class="ocr-focus-ring inline-flex min-h-[34px] items-center gap-2 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45"
+              :class="
+                step === 'preview'
+                  ? 'bg-teal-700 text-white dark:bg-teal-400 dark:text-slate-950'
+                  : 'text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800'
+              "
+              @click="goToStep('preview')"
+            >
+              <span class="tabular-nums font-semibold">3.</span>
+              <span>Preview</span>
+            </button>
+          </li>
+        </ol>
+      </nav>
+    </header>
+
+    <!-- Global Scan Error Banner -->
+    <div
+      v-if="scanError !== null"
+      role="alert"
+      class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-300 bg-red-50 px-4 py-3 text-sm text-red-900 dark:border-red-500/50 dark:bg-red-950/50 dark:text-red-100"
+    >
+      <p class="min-w-0 flex-1">{{ scanError }}</p>
+      <div class="flex shrink-0 items-center gap-2">
+        <button
+          v-if="lastFailedSampleId !== null"
+          type="button"
+          class="ocr-focus-ring inline-flex min-h-[32px] items-center rounded-lg border border-red-400 bg-white px-3 py-1 text-xs font-medium text-red-900 hover:bg-red-100 dark:border-red-400/60 dark:bg-red-950 dark:text-red-100 dark:hover:bg-red-900"
+          @click="handleRetryLastSample"
+        >
+          Retry sample
+        </button>
+        <button
+          type="button"
+          class="ocr-focus-ring inline-flex min-h-[32px] items-center rounded-lg px-2.5 py-1 text-xs font-medium text-red-900 hover:bg-red-100 dark:text-red-100 dark:hover:bg-red-900"
+          @click="scanError = null"
+        >
+          Dismiss
+        </button>
+      </div>
+    </div>
+
+    <!-- Step 1: Upload -->
+    <section
+      v-if="step === 'upload'"
+      aria-labelledby="simple-upload-heading"
+      class="mx-auto flex w-full max-w-2xl flex-col gap-5 py-2"
+    >
+      <div class="demo-workspace-surface flex flex-col gap-5 p-6 sm:p-8">
+        <div class="flex flex-col gap-1 text-center">
+          <h2
+            id="simple-upload-heading"
+            class="text-lg font-semibold text-slate-900 dark:text-slate-50"
+          >
+            Choose a document
+          </h2>
+          <p class="text-sm text-slate-600 dark:text-slate-300">
+            Scanning starts right away. Uploaded files run in your browser with no server image upload.
+          </p>
+        </div>
+
+        <div
+          class="flex flex-col items-center justify-center gap-4 rounded-xl border-2 border-dashed px-6 py-10 text-center transition-colors"
+          :class="
+            isDraggingFile
+              ? 'border-teal-600 bg-teal-50 dark:border-teal-400 dark:bg-teal-950/40'
+              : 'border-(--demo-border-strong) bg-(--demo-surface-inset)'
+          "
+          @dragenter.prevent="handleDragEnter"
+          @dragover="handleDragOver"
+          @dragleave="handleDragLeave"
+          @drop="handleDrop"
+        >
+          <span
+            class="flex h-12 w-12 items-center justify-center rounded-full bg-teal-50 text-teal-800 dark:bg-teal-950/80 dark:text-teal-300"
+            aria-hidden="true"
+          >
+            <svg class="h-6 w-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="17 8 12 3 7 8" />
+              <line x1="12" x2="12" y1="3" y2="15" />
+            </svg>
+          </span>
+
+          <div class="flex flex-col gap-1">
+            <p class="text-sm font-medium text-slate-900 dark:text-slate-100">
+              Drop an invoice or receipt here
+            </p>
+            <p class="text-xs text-slate-600 dark:text-slate-400">
+              Supports PDF, PNG, JPG, and WebP
+            </p>
+          </div>
+
+          <button
+            type="button"
+            :disabled="isBusy"
+            class="ocr-focus-ring inline-flex min-h-[38px] items-center gap-2 rounded-lg bg-teal-700 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-60 dark:bg-teal-400 dark:text-slate-950 dark:hover:bg-teal-300"
+            @click="openFilePicker"
+          >
+            <span>{{ isScanning ? 'Scanning...' : 'Browse files' }}</span>
+          </button>
+        </div>
+
+        <div class="flex flex-col gap-3 border-t border-(--demo-border) pt-5">
+          <p class="text-center text-xs font-medium text-slate-600 dark:text-slate-400">
+            Or try a sample document
+          </p>
+          <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <button
+              type="button"
+              :disabled="isBusy"
+              class="ocr-focus-ring flex min-h-[44px] flex-col items-start gap-0.5 rounded-lg border border-(--demo-control-border) bg-(--demo-surface) px-4 py-2.5 text-left transition-colors hover:border-teal-700 hover:bg-teal-50/60 disabled:cursor-not-allowed disabled:opacity-60 dark:hover:border-teal-400 dark:hover:bg-teal-950/40"
+              @click="loadAndScanSample(invoiceSample)"
+            >
+              <span class="text-sm font-medium text-slate-900 dark:text-slate-100">
+                Try sample invoice (PDF)
+              </span>
+              <span class="text-xs text-slate-600 dark:text-slate-400">
+                Acme Supplies Ltd · 3 line items
+              </span>
+            </button>
+
+            <button
+              type="button"
+              :disabled="isBusy"
+              class="ocr-focus-ring flex min-h-[44px] flex-col items-start gap-0.5 rounded-lg border border-(--demo-control-border) bg-(--demo-surface) px-4 py-2.5 text-left transition-colors hover:border-teal-700 hover:bg-teal-50/60 disabled:cursor-not-allowed disabled:opacity-60 dark:hover:border-teal-400 dark:hover:bg-teal-950/40"
+              @click="loadAndScanSample(receiptSample)"
+            >
+              <span class="text-sm font-medium text-slate-900 dark:text-slate-100">
+                Try sample receipt (PNG)
+              </span>
+              <span class="text-xs text-slate-600 dark:text-slate-400">
+                Harbor Market · 5 line items
+              </span>
+            </button>
+          </div>
+        </div>
+
+        <div
+          v-if="isScanning"
+          class="flex items-center justify-center gap-2.5 rounded-lg bg-(--demo-surface-inset) px-4 py-3 text-sm text-slate-700 dark:text-slate-200"
+        >
+          <span
+            class="h-4 w-4 shrink-0 animate-spin rounded-full border-2 border-teal-700 border-t-transparent dark:border-teal-400"
+            aria-hidden="true"
+          />
+          <span>{{ scanningMessage }}</span>
+        </div>
+      </div>
+
+      <div v-if="activeScan !== null && !isBusy" class="text-center">
+        <button
+          type="button"
+          class="ocr-focus-ring inline-flex min-h-[34px] items-center rounded-lg px-3 py-1.5 text-xs font-medium text-teal-800 hover:underline dark:text-teal-300"
+          @click="goToStep('edit')"
+        >
+          Return to {{ activeFilename }}
+        </button>
+      </div>
+    </section>
+
+    <!-- Step 2: Review & Map (also displays calm loading shell on initial mount) -->
+    <section
+      v-else-if="step === 'edit'"
+      aria-label="Review and map document"
+      class="flex flex-col gap-5"
+    >
+      <!-- Top Action Bar -->
+      <div class="demo-workspace-surface flex flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-5">
+        <div class="flex min-w-0 flex-wrap items-center gap-2.5">
+          <span class="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
+            {{ activeFilename || 'Example invoice' }}
+          </span>
+          <span class="rounded-md bg-(--demo-surface-inset) px-2 py-0.5 text-xs font-medium text-slate-700 dark:text-slate-300 border border-(--demo-border)">
+            {{ sourceBadgeLabel }}
+          </span>
+          <span
+            v-if="confidencePercent !== null"
+            class="rounded-md bg-teal-50 px-2 py-0.5 text-xs font-medium tabular-nums text-teal-900 border border-teal-200 dark:bg-teal-950/60 dark:text-teal-200 dark:border-teal-700/60"
+          >
+            {{ confidencePercent }}% confidence
+          </span>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+          <button
+            v-if="activeSampleId !== DEFAULT_RECEIPT_SAMPLE.id"
+            type="button"
+            :disabled="isBusy"
+            class="ocr-focus-ring inline-flex min-h-[34px] items-center rounded-lg border border-(--demo-border-strong) bg-(--demo-surface) px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50 dark:text-slate-200 dark:hover:bg-slate-800"
+            @click="loadAndScanSample(receiptSample)"
+          >
+            Try receipt (PNG)
+          </button>
+          <button
+            v-else
+            type="button"
+            :disabled="isBusy"
+            class="ocr-focus-ring inline-flex min-h-[34px] items-center rounded-lg border border-(--demo-border-strong) bg-(--demo-surface) px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50 dark:text-slate-200 dark:hover:bg-slate-800"
+            @click="loadAndScanSample(invoiceSample)"
+          >
+            Try invoice (PDF)
+          </button>
+
+          <button
+            type="button"
+            :disabled="isBusy"
+            class="ocr-focus-ring inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-(--demo-control-border) bg-(--demo-surface) px-3.5 py-1.5 text-xs font-medium text-slate-800 transition-colors hover:border-teal-700 hover:bg-teal-50/70 disabled:cursor-not-allowed disabled:opacity-50 dark:text-slate-100 dark:hover:border-teal-400 dark:hover:bg-teal-950/50"
+            @click="openFilePicker"
+          >
+            <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="17 8 12 3 7 8" />
+              <line x1="12" x2="12" y1="3" y2="15" />
+            </svg>
+            <span>Upload to replace</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Loading State -->
+      <div
+        v-if="isBusy"
+        class="demo-workspace-surface flex flex-col items-center justify-center gap-3 px-6 py-20 text-center"
+      >
+        <span
+          class="h-7 w-7 animate-spin rounded-full border-2 border-teal-700 border-t-transparent dark:border-teal-400"
+          aria-hidden="true"
+        />
+        <p class="text-sm font-medium text-slate-800 dark:text-slate-100">
+          {{ scanningMessage }}
+        </p>
+        <p class="text-xs text-slate-600 dark:text-slate-400">
+          Extracting fields, line items, and page preview...
+        </p>
+      </div>
+
+      <!-- Empty Recovery State (if initial load failed) -->
+      <div
+        v-else-if="activeScan === null"
+        class="demo-workspace-surface flex flex-col items-center justify-center gap-4 px-6 py-16 text-center"
+      >
+        <p class="text-sm text-slate-700 dark:text-slate-200">
+          No document is loaded yet. Upload your own file or retry the example invoice.
+        </p>
+        <div class="flex flex-wrap justify-center gap-2.5">
+          <button
+            type="button"
+            class="ocr-focus-ring inline-flex min-h-[38px] items-center rounded-lg bg-teal-700 px-4 py-2 text-sm font-medium text-white hover:bg-teal-800 dark:bg-teal-400 dark:text-slate-950 dark:hover:bg-teal-300"
+            @click="openFilePicker"
+          >
+            Upload a file
+          </button>
+          <button
+            type="button"
+            class="ocr-focus-ring inline-flex min-h-[38px] items-center rounded-lg border border-(--demo-control-border) bg-(--demo-surface) px-4 py-2 text-sm font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800"
+            @click="loadAndScanSample(invoiceSample)"
+          >
+            Load example invoice
+          </button>
+        </div>
+      </div>
+
+      <!-- Active 2-Column Workspace -->
+      <div v-else class="grid grid-cols-1 items-start gap-6 xl:grid-cols-12">
+        <!-- Left: Document Preview -->
+        <div class="demo-workspace-surface flex flex-col gap-3 p-4 xl:sticky xl:top-24 xl:col-span-5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h2 class="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              Document preview
+            </h2>
+            <button
+              type="button"
+              :aria-pressed="isDrawMode"
+              class="ocr-focus-ring inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border px-3 py-1 text-xs font-medium transition-colors"
+              :class="
+                isDrawMode
+                  ? 'border-teal-700 bg-teal-700 text-white dark:border-teal-400 dark:bg-teal-400 dark:text-slate-950'
+                  : 'border-(--demo-control-border) bg-(--demo-surface) text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800'
+              "
+              @click="toggleDrawMode"
+            >
+              <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M5 3H3v2" />
+                <path d="M19 3h2v2" />
+                <path d="M21 19v2h-2" />
+                <path d="M5 21H3v-2" />
+                <path d="M9 3h1" />
+                <path d="M14 3h1" />
+                <path d="M9 21h1" />
+                <path d="M14 21h1" />
+                <path d="M3 9v1" />
+                <path d="M3 14v1" />
+                <path d="M21 9v1" />
+                <path d="M21 14v1" />
+              </svg>
+              <span>{{ isDrawMode ? 'Drawing active' : 'Draw box to OCR' }}</span>
+            </button>
+          </div>
+
+          <p class="text-xs text-slate-600 dark:text-slate-400">
+            <template v-if="isDrawMode">
+              Drag on the document to read text inside a box. Press Escape to exit drawing mode.
+            </template>
+            <template v-else>
+              Focus any field on the right to highlight its source region.
+            </template>
+          </p>
+
+          <div class="max-h-[72vh] overflow-auto rounded-lg border border-(--demo-border) bg-slate-100 p-2 dark:bg-slate-900">
+            <div
+              v-if="activePreviewUrl !== null"
+              ref="previewFrame"
+              class="relative mx-auto w-full select-none overflow-hidden rounded bg-white shadow-sm"
+              :class="isDrawMode ? 'cursor-crosshair touch-none' : ''"
+              :style="{ aspectRatio: frameAspectRatio }"
+              @pointerdown="handlePreviewPointerDown"
+              @pointermove="handlePreviewPointerMove"
+              @pointerup="handlePreviewPointerUp"
+              @pointercancel="handlePreviewPointerCancel"
+            >
+              <img
+                :src="activePreviewUrl"
+                :alt="`Page ${activePage} preview of ${activeFilename || 'document'}`"
+                draggable="false"
+                class="block h-full w-full select-none"
+                style="object-fit: fill"
+                @load="handlePreviewImageLoad"
+              />
+
+              <!-- Non-interactive highlight overlay -->
+              <div class="pointer-events-none absolute inset-0" aria-hidden="true">
+                <div
+                  v-for="overlay in visibleFieldOverlays"
+                  :key="overlay.key"
+                  class="absolute rounded-[2px] border transition-colors"
+                  :class="
+                    overlay.isActive
+                      ? 'z-10 border-2 border-teal-700 bg-teal-500/20 shadow-sm'
+                      : 'border-teal-600/35 bg-teal-500/5'
+                  "
+                  :style="bboxStyle(overlay.bbox)"
+                >
+                  <span
+                    v-if="overlay.isActive"
+                    class="absolute -top-5 left-0 whitespace-nowrap rounded bg-teal-800 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-white shadow"
+                  >
+                    {{ overlay.label }}
+                  </span>
+                </div>
+
+                <!-- Drawn region box -->
+                <div
+                  v-if="activeSelectionBox !== null"
+                  class="absolute z-20 rounded-[2px] border-2 border-dashed border-amber-600 bg-amber-400/20"
+                  :style="bboxStyle(activeSelectionBox)"
+                />
+              </div>
+            </div>
+
+            <div
+              v-else
+              class="flex min-h-[280px] items-center justify-center p-6 text-center text-sm text-slate-600 dark:text-slate-300"
+            >
+              Preview image is not available for page {{ activePage }}. You can still review and edit the extracted fields.
+            </div>
+          </div>
+
+          <!-- Compact Picked Text Bar -->
+          <div
+            v-if="showPickedTextBar"
+            class="flex flex-col gap-2.5 rounded-lg border border-(--demo-border) bg-(--demo-surface-inset) p-3"
+          >
+            <div v-if="isReocringRegion" class="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-200">
+              <span
+                class="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-teal-700 border-t-transparent dark:border-teal-400"
+                aria-hidden="true"
+              />
+              <span>Reading text inside your box...</span>
+            </div>
+
+            <template v-else-if="reocrError !== null">
+              <p class="text-xs text-red-800 dark:text-red-200">{{ reocrError }}</p>
+              <div class="flex items-center gap-2">
+                <button
+                  type="button"
+                  class="ocr-focus-ring inline-flex min-h-[30px] items-center rounded-md border border-(--demo-control-border) bg-(--demo-surface) px-2.5 py-1 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800"
+                  @click="clearPickedRegion"
+                >
+                  Clear
+                </button>
+              </div>
+            </template>
+
+            <template v-else-if="reocrResult !== null">
+              <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-400">
+                <span class="font-medium text-slate-800 dark:text-slate-100">
+                  Selected region (page {{ reocrResult.page }})
+                </span>
+                <span class="tabular-nums">
+                  <template v-if="reocrResult.confidence !== null">
+                    {{ Math.round((reocrResult.confidence <= 1 ? reocrResult.confidence * 100 : reocrResult.confidence)) }}%
+                  </template>
+                  <template v-if="reocrResult.note !== null"> · {{ reocrResult.note }}</template>
+                </span>
+              </div>
+
+              <p class="max-h-24 overflow-auto whitespace-pre-wrap rounded border border-(--demo-border) bg-(--demo-surface) px-2.5 py-2 font-mono text-xs text-slate-900 dark:text-slate-100">
+                {{ reocrResult.text.trim() || '(No text found in selection)' }}
+              </p>
+
+              <div class="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  :disabled="!canPutInActiveField"
+                  class="ocr-focus-ring inline-flex min-h-[32px] items-center rounded-md bg-teal-700 px-3 py-1 text-xs font-medium text-white hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-teal-400 dark:text-slate-950 dark:hover:bg-teal-300"
+                  @click="putPickedTextInActiveField"
+                >
+                  {{ activeFieldPutLabel }}
+                </button>
+                <button
+                  type="button"
+                  :disabled="reocrResult.text.trim().length === 0"
+                  class="ocr-focus-ring inline-flex min-h-[32px] items-center rounded-md border border-(--demo-control-border) bg-(--demo-surface) px-3 py-1 text-xs font-medium text-slate-800 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50 dark:text-slate-100 dark:hover:bg-slate-800"
+                  @click="copyPickedText"
+                >
+                  {{ copyState === 'copied' ? 'Copied' : copyState === 'failed' ? 'Copy failed' : 'Copy' }}
+                </button>
+                <button
+                  type="button"
+                  class="ocr-focus-ring inline-flex min-h-[32px] items-center rounded-md px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800"
+                  @click="clearPickedRegion"
+                >
+                  Clear
+                </button>
+              </div>
+            </template>
+          </div>
+
+          <!-- Multi-page controls -->
+          <div
+            v-if="pageCount > 1"
+            class="flex items-center justify-between border-t border-(--demo-border) pt-2.5 text-xs"
+          >
+            <button
+              type="button"
+              :disabled="activePage <= 1"
+              class="ocr-focus-ring inline-flex min-h-[32px] items-center rounded-md border border-(--demo-control-border) bg-(--demo-surface) px-3 py-1 font-medium text-slate-800 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-45 dark:text-slate-100 dark:hover:bg-slate-800"
+              @click="changePage(-1)"
+            >
+              Prev page
+            </button>
+            <span class="tabular-nums text-slate-600 dark:text-slate-400">
+              Page {{ activePage }} of {{ pageCount }}
+            </span>
+            <button
+              type="button"
+              :disabled="activePage >= pageCount"
+              class="ocr-focus-ring inline-flex min-h-[32px] items-center rounded-md border border-(--demo-control-border) bg-(--demo-surface) px-3 py-1 font-medium text-slate-800 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-45 dark:text-slate-100 dark:hover:bg-slate-800"
+              @click="changePage(1)"
+            >
+              Next page
+            </button>
+          </div>
+        </div>
+
+        <!-- Right: Editable Mapped Model -->
+        <div class="demo-workspace-surface flex flex-col gap-6 p-5 sm:p-6 xl:col-span-7">
+          <div class="flex flex-wrap items-center justify-between gap-2 border-b border-(--demo-border) pb-3">
+            <h2
+              id="simple-edit-heading"
+              class="text-base font-semibold text-slate-900 dark:text-slate-50"
+            >
+              Mapped {{ docKind }}
+            </h2>
+            <span class="text-xs text-slate-600 dark:text-slate-400">
+              Review values before saving
+            </span>
+          </div>
+
+          <!-- Header Fields -->
+          <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div class="flex flex-col gap-1.5 sm:col-span-2">
+              <label :for="vendorId" class="text-xs font-medium text-slate-700 dark:text-slate-200">
+                Vendor
+              </label>
+              <input
+                :id="vendorId"
+                v-model="vendorName"
+                type="text"
+                placeholder="Vendor name"
+                class="demo-control-input min-h-[38px] px-3 py-2 text-sm"
+                @focus="focusHeaderField('vendorName', 'Vendor')"
+                @mouseenter="highlightPreviewField('vendorName')"
+                @mouseleave="highlightPreviewField(null)"
+              />
+            </div>
+
+            <div class="flex flex-col gap-1.5">
+              <label :for="referenceId" class="text-xs font-medium text-slate-700 dark:text-slate-200">
+                Reference #
+              </label>
+              <input
+                :id="referenceId"
+                v-model="invoiceNumber"
+                type="text"
+                placeholder="INV-2026-001"
+                class="demo-control-input min-h-[38px] px-3 py-2 text-sm font-mono"
+                @focus="focusHeaderField('invoiceNumber', 'Reference #')"
+                @mouseenter="highlightPreviewField('invoiceNumber')"
+                @mouseleave="highlightPreviewField(null)"
+              />
+            </div>
+
+            <div class="flex flex-col gap-1.5">
+              <label :for="currencyId" class="text-xs font-medium text-slate-700 dark:text-slate-200">
+                Currency
+              </label>
+              <input
+                :id="currencyId"
+                v-model="currency"
+                type="text"
+                maxlength="6"
+                placeholder="USD"
+                class="demo-control-input min-h-[38px] px-3 py-2 text-sm uppercase font-mono"
+                @focus="focusHeaderField('currency', 'Currency')"
+              />
+            </div>
+
+            <div class="flex flex-col gap-1.5">
+              <label :for="issuedId" class="text-xs font-medium text-slate-700 dark:text-slate-200">
+                Issued date
+              </label>
+              <input
+                :id="issuedId"
+                v-model="issuedAt"
+                type="text"
+                placeholder="YYYY-MM-DD"
+                class="demo-control-input min-h-[38px] px-3 py-2 text-sm tabular-nums"
+                @focus="focusHeaderField('issuedAt', 'Issued date')"
+                @mouseenter="highlightPreviewField('issuedAt')"
+                @mouseleave="highlightPreviewField(null)"
+              />
+            </div>
+
+            <div class="flex flex-col gap-1.5">
+              <label :for="dueId" class="text-xs font-medium text-slate-700 dark:text-slate-200">
+                Due date
+              </label>
+              <input
+                :id="dueId"
+                v-model="dueAt"
+                type="text"
+                placeholder="YYYY-MM-DD"
+                class="demo-control-input min-h-[38px] px-3 py-2 text-sm tabular-nums"
+                @focus="focusHeaderField('dueAt', 'Due date')"
+                @mouseenter="highlightPreviewField('dueAt')"
+                @mouseleave="highlightPreviewField(null)"
+              />
+            </div>
+          </div>
+
+          <!-- Line Items & Costs Table -->
+          <div class="flex flex-col gap-3">
+            <div class="flex items-center justify-between gap-2">
+              <h3 class="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Line items
+              </h3>
+              <button
+                type="button"
+                class="ocr-focus-ring inline-flex min-h-[32px] items-center rounded-lg border border-(--demo-control-border) bg-(--demo-surface) px-3 py-1 text-xs font-medium text-slate-800 hover:border-teal-700 hover:bg-teal-50/70 dark:text-slate-100 dark:hover:border-teal-400 dark:hover:bg-teal-950/50"
+                @click="addLineItem"
+              >
+                + Add line item
+              </button>
+            </div>
+
+            <div class="overflow-x-auto rounded-lg border border-(--demo-border)">
+              <table class="w-full min-w-[520px] border-collapse text-sm">
+                <caption class="sr-only">Editable line items and costs</caption>
+                <thead class="bg-(--demo-surface-inset) text-xs font-medium text-slate-700 dark:text-slate-300">
+                  <tr>
+                    <th scope="col" class="px-3 py-2.5 text-left">Description</th>
+                    <th scope="col" class="w-20 px-2 py-2.5 text-right">Qty</th>
+                    <th scope="col" class="w-28 px-2 py-2.5 text-right">Unit price</th>
+                    <th scope="col" class="w-28 px-2 py-2.5 text-right">Amount</th>
+                    <th scope="col" class="w-11 px-2 py-2.5 text-center">
+                      <span class="sr-only">Remove</span>
+                    </th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-(--demo-border)">
+                  <tr v-if="lineItems.length === 0">
+                    <td colspan="5" class="px-3 py-6 text-center text-xs text-slate-600 dark:text-slate-400">
+                      No line items yet. Click "+ Add line item" to add a cost row.
+                    </td>
+                  </tr>
+                  <tr
+                    v-for="(item, index) in lineItems"
+                    :key="item.id"
+                    class="bg-(--demo-surface) transition-colors"
+                    :class="highlightedFieldKey === `item:${item.id}` ? 'bg-teal-50/40 dark:bg-teal-950/20' : ''"
+                    @mouseenter="highlightPreviewField(`item:${item.id}`)"
+                    @mouseleave="highlightPreviewField(null)"
+                  >
+                    <td class="px-2 py-2">
+                      <input
+                        v-model="item.description"
+                        type="text"
+                        :aria-label="`Line item ${index + 1} description`"
+                        placeholder="Item description"
+                        class="demo-control-input min-h-[34px] w-full px-2.5 py-1.5 text-sm"
+                        @focus="focusLineField(item, 'description', index)"
+                      />
+                    </td>
+                    <td class="px-2 py-2">
+                      <input
+                        v-model="item.qty"
+                        type="text"
+                        inputmode="decimal"
+                        :aria-label="`Line item ${index + 1} quantity`"
+                        placeholder="1"
+                        class="demo-control-input min-h-[34px] w-full px-2 py-1.5 text-right text-sm tabular-nums"
+                        @focus="focusLineField(item, 'qty', index)"
+                        @blur="syncLineItemAmount(item)"
+                      />
+                    </td>
+                    <td class="px-2 py-2">
+                      <input
+                        v-model="item.unitPrice"
+                        type="text"
+                        inputmode="decimal"
+                        :aria-label="`Line item ${index + 1} unit price`"
+                        placeholder="0.00"
+                        class="demo-control-input min-h-[34px] w-full px-2 py-1.5 text-right text-sm tabular-nums"
+                        @focus="focusLineField(item, 'unitPrice', index)"
+                        @blur="syncLineItemAmount(item)"
+                      />
+                    </td>
+                    <td class="px-2 py-2">
+                      <input
+                        v-model="item.amount"
+                        type="text"
+                        inputmode="decimal"
+                        :aria-label="`Line item ${index + 1} amount`"
+                        placeholder="0.00"
+                        class="demo-control-input min-h-[34px] w-full px-2 py-1.5 text-right text-sm font-medium tabular-nums"
+                        @focus="focusLineField(item, 'amount', index)"
+                      />
+                    </td>
+                    <td class="px-1.5 py-2 text-center">
+                      <button
+                        type="button"
+                        :aria-label="`Remove line item ${index + 1}`"
+                        class="ocr-focus-ring inline-flex h-8 w-8 items-center justify-center rounded-md text-slate-600 transition-colors hover:bg-red-50 hover:text-red-700 dark:text-slate-300 dark:hover:bg-red-950/60 dark:hover:text-red-300"
+                        @click="removeLineItem(item.id)"
+                      >
+                        <span aria-hidden="true" class="text-base leading-none">&times;</span>
+                      </button>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Totals Summary -->
+          <div class="ml-auto flex w-full max-w-sm flex-col gap-3 rounded-xl border border-(--demo-border) bg-(--demo-surface-inset) p-4">
+            <div class="flex items-center justify-between gap-3 text-sm">
+              <span class="text-slate-700 dark:text-slate-300">Subtotal (items sum)</span>
+              <span class="font-medium tabular-nums text-slate-900 dark:text-slate-50">
+                {{ formattedSubtotal }}
+              </span>
+            </div>
+            <p
+              v-if="hasSubtotalMismatch"
+              class="text-xs text-amber-800 dark:text-amber-200"
+            >
+              Document printed subtotal: {{ detectedSubtotal }}
+            </p>
+
+            <div class="flex items-center justify-between gap-3">
+              <label :for="taxId" class="text-sm text-slate-700 dark:text-slate-300">
+                Tax
+              </label>
+              <input
+                :id="taxId"
+                v-model="taxAmount"
+                type="text"
+                inputmode="decimal"
+                placeholder="0.00"
+                class="demo-control-input min-h-[34px] w-32 px-2.5 py-1.5 text-right text-sm tabular-nums"
+                @focus="focusHeaderField('taxAmount', 'Tax')"
+                @mouseenter="highlightPreviewField('taxAmount')"
+                @mouseleave="highlightPreviewField(null)"
+              />
+            </div>
+
+            <div class="flex flex-col gap-1.5 border-t border-(--demo-border) pt-3">
+              <div class="flex items-center justify-between gap-3">
+                <label :for="totalId" class="text-sm font-semibold text-slate-900 dark:text-slate-50">
+                  Total
+                </label>
+                <input
+                  :id="totalId"
+                  v-model="totalAmount"
+                  type="text"
+                  inputmode="decimal"
+                  placeholder="0.00"
+                  class="demo-control-input min-h-[36px] w-32 px-2.5 py-1.5 text-right text-sm font-semibold tabular-nums"
+                  @focus="focusHeaderField('totalAmount', 'Total')"
+                  @mouseenter="highlightPreviewField('totalAmount')"
+                  @mouseleave="highlightPreviewField(null)"
+                />
+              </div>
+              <div class="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  class="ocr-focus-ring inline-flex min-h-[28px] items-center rounded px-2 py-0.5 text-xs font-medium text-teal-800 hover:bg-teal-100/70 dark:text-teal-300 dark:hover:bg-teal-950/60"
+                  @click="recalculateTotal"
+                >
+                  {{ hasExpectedTotalMismatch ? 'Recalculate from items + tax' : 'Recalculate' }}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Collapsible Raw OCR Text -->
+          <details class="rounded-lg border border-(--demo-border) bg-(--demo-surface-inset)">
+            <summary class="ocr-focus-ring cursor-pointer select-none rounded-lg px-4 py-2.5 text-xs font-medium text-slate-700 hover:bg-slate-200/50 dark:text-slate-200 dark:hover:bg-slate-800/60">
+              Edit extracted text
+            </summary>
+            <div class="flex flex-col gap-2 border-t border-(--demo-border) p-4">
+              <div class="flex items-center justify-between gap-2">
+                <label :for="rawTextId" class="text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Raw OCR text
+                </label>
+                <button
+                  v-if="hasRawTextChanged"
+                  type="button"
+                  class="ocr-focus-ring inline-flex min-h-[28px] items-center rounded px-2 py-0.5 text-xs font-medium text-teal-800 hover:underline dark:text-teal-300"
+                  @click="resetRawText"
+                >
+                  Reset to original
+                </button>
+              </div>
+              <textarea
+                :id="rawTextId"
+                v-model="rawText"
+                rows="7"
+                class="demo-control-input w-full px-3 py-2 font-mono text-xs leading-relaxed"
+              />
+            </div>
+          </details>
+
+          <!-- Primary Save Bar -->
+          <div class="flex flex-col gap-3 border-t border-(--demo-border) pt-5">
+            <div
+              v-if="saveError !== null"
+              role="alert"
+              class="rounded-lg border border-red-300 bg-red-50 px-3.5 py-2.5 text-xs text-red-900 dark:border-red-500/50 dark:bg-red-950/50 dark:text-red-100"
+            >
+              {{ saveError }}
+            </div>
+
+            <div class="flex flex-col gap-3 sm:flex-row sm:items-end">
+              <div class="flex min-w-0 flex-1 flex-col gap-1.5">
+                <label
+                  :for="templateNameId"
+                  class="text-xs font-medium text-slate-700 dark:text-slate-200"
+                >
+                  Template name
+                </label>
+                <input
+                  :id="templateNameId"
+                  v-model="templateName"
+                  type="text"
+                  maxlength="191"
+                  placeholder="Acme Supplies Ltd Invoice"
+                  class="demo-control-input min-h-[40px] w-full px-3 py-2 text-sm"
+                />
+              </div>
+
+              <div class="flex shrink-0 flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  :disabled="!canSaveTemplate"
+                  class="ocr-focus-ring inline-flex min-h-[40px] items-center justify-center gap-2 rounded-lg bg-teal-700 px-5 py-2 text-sm font-medium text-white transition-colors hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-55 dark:bg-teal-400 dark:text-slate-950 dark:hover:bg-teal-300"
+                  @click="saveTemplate"
+                >
+                  <span
+                    v-if="isSavingTemplate"
+                    class="h-3.5 w-3.5 animate-spin rounded-full border-2 border-current border-t-transparent"
+                    aria-hidden="true"
+                  />
+                  <span>{{ isSavingTemplate ? 'Saving...' : 'Save template' }}</span>
+                </button>
+
+                <button
+                  type="button"
+                  class="ocr-focus-ring inline-flex min-h-[40px] items-center justify-center rounded-lg px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+                  @click="goToStep('preview')"
+                >
+                  Skip to preview
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Step 3: Read-Only Preview (ZERO input, textarea, or select elements) -->
+    <section
+      v-else
+      aria-labelledby="simple-preview-heading"
+      class="flex flex-col gap-5"
+    >
+      <!-- Header Bar -->
+      <div class="demo-workspace-surface flex flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-5">
+        <div class="flex min-w-0 flex-wrap items-center gap-2.5">
+          <span
+            v-if="savedTemplate !== null"
+            class="inline-flex items-center gap-1.5 rounded-full border border-teal-300 bg-teal-50 px-3 py-1 text-xs font-medium text-teal-950 dark:border-teal-500/60 dark:bg-teal-950/60 dark:text-teal-100"
+          >
+            <svg class="h-3.5 w-3.5 shrink-0 text-teal-700 dark:text-teal-300" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="20 6 9 17 4 12" />
+            </svg>
+            <span class="truncate">Saved template: {{ savedTemplate.name }}</span>
+            <span class="tabular-nums text-teal-800 dark:text-teal-300">v{{ savedTemplate.version }}</span>
+          </span>
+          <span
+            v-else
+            class="inline-flex items-center rounded-full border border-(--demo-border) bg-(--demo-surface-inset) px-3 py-1 text-xs font-medium text-slate-700 dark:text-slate-300"
+          >
+            Read-only preview (unsaved)
+          </span>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            class="ocr-focus-ring inline-flex min-h-[36px] items-center rounded-lg bg-teal-700 px-4 py-1.5 text-sm font-medium text-white transition-colors hover:bg-teal-800 dark:bg-teal-400 dark:text-slate-950 dark:hover:bg-teal-300"
+            @click="goToStep('edit')"
+          >
+            Edit
+          </button>
+          <button
+            type="button"
+            class="ocr-focus-ring inline-flex min-h-[36px] items-center rounded-lg border border-(--demo-control-border) bg-(--demo-surface) px-4 py-1.5 text-sm font-medium text-slate-800 transition-colors hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800"
+            @click="startNewUpload"
+          >
+            New upload
+          </button>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-1 items-start gap-6 xl:grid-cols-12">
+        <!-- Left: Read-Only Document Preview -->
+        <div class="demo-workspace-surface flex flex-col gap-3 p-4 xl:sticky xl:top-24 xl:col-span-5">
+          <div class="flex items-center justify-between gap-2">
+            <h2 class="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              Source document
+            </h2>
+            <span class="truncate text-xs text-slate-600 dark:text-slate-400">
+              {{ activeFilename }}
+            </span>
+          </div>
+
+          <div class="max-h-[72vh] overflow-auto rounded-lg border border-(--demo-border) bg-slate-100 p-2 dark:bg-slate-900">
+            <div
+              v-if="activePreviewUrl !== null"
+              class="relative mx-auto w-full overflow-hidden rounded bg-white shadow-sm"
+              :style="{ aspectRatio: frameAspectRatio }"
+            >
+              <img
+                :src="activePreviewUrl"
+                :alt="`Source page ${activePage} of ${activeFilename || 'document'}`"
+                draggable="false"
+                class="block h-full w-full select-none"
+                style="object-fit: fill"
+                @load="handlePreviewImageLoad"
+              />
+              <div class="pointer-events-none absolute inset-0" aria-hidden="true">
+                <div
+                  v-for="overlay in visibleFieldOverlays"
+                  :key="overlay.key"
+                  class="absolute rounded-[2px] border transition-colors"
+                  :class="
+                    overlay.isActive
+                      ? 'z-10 border-2 border-teal-700 bg-teal-500/20 shadow-sm'
+                      : 'border-teal-600/25 bg-teal-500/5'
+                  "
+                  :style="bboxStyle(overlay.bbox)"
+                >
+                  <span
+                    v-if="overlay.isActive"
+                    class="absolute -top-5 left-0 whitespace-nowrap rounded bg-teal-800 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-white shadow"
+                  >
+                    {{ overlay.label }}
+                  </span>
+                </div>
+              </div>
+            </div>
+            <div
+              v-else
+              class="flex min-h-[260px] items-center justify-center p-6 text-center text-sm text-slate-600 dark:text-slate-300"
+            >
+              No image preview available for page {{ activePage }}.
+            </div>
+          </div>
+
+          <div
+            v-if="pageCount > 1"
+            class="flex items-center justify-between border-t border-(--demo-border) pt-2.5 text-xs"
+          >
+            <button
+              type="button"
+              :disabled="activePage <= 1"
+              class="ocr-focus-ring inline-flex min-h-[32px] items-center rounded-md border border-(--demo-control-border) bg-(--demo-surface) px-3 py-1 font-medium text-slate-800 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-45 dark:text-slate-100 dark:hover:bg-slate-800"
+              @click="changePage(-1)"
+            >
+              Prev page
+            </button>
+            <span class="tabular-nums text-slate-600 dark:text-slate-400">
+              Page {{ activePage }} of {{ pageCount }}
+            </span>
+            <button
+              type="button"
+              :disabled="activePage >= pageCount"
+              class="ocr-focus-ring inline-flex min-h-[32px] items-center rounded-md border border-(--demo-control-border) bg-(--demo-surface) px-3 py-1 font-medium text-slate-800 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-45 dark:text-slate-100 dark:hover:bg-slate-800"
+              @click="changePage(1)"
+            >
+              Next page
+            </button>
+          </div>
+        </div>
+
+        <!-- Right: Read-Only Summary Card -->
+        <article class="demo-workspace-surface flex flex-col gap-6 p-6 xl:col-span-7">
+          <div class="flex flex-wrap items-start justify-between gap-4 border-b border-(--demo-border) pb-5">
+            <div class="flex flex-col gap-1">
+              <p class="text-xs font-medium uppercase tracking-wide text-slate-600 dark:text-slate-400">
+                {{ docKind === 'receipt' ? 'Receipt summary' : 'Invoice summary' }}
+              </p>
+              <h2 id="simple-preview-heading" class="text-xl font-semibold text-slate-900 dark:text-slate-50">
+                <button
+                  type="button"
+                  class="ocr-focus-ring rounded text-left hover:text-teal-800 dark:hover:text-teal-300"
+                  @mouseenter="highlightPreviewField('vendorName')"
+                  @mouseleave="highlightPreviewField(null)"
+                  @focus="highlightPreviewField('vendorName')"
+                  @blur="highlightPreviewField(null)"
+                >
+                  {{ vendorName.trim() || 'Unnamed vendor' }}
+                </button>
+              </h2>
+            </div>
+            <span class="rounded-lg bg-(--demo-surface-inset) px-3 py-1 font-mono text-xs font-semibold text-slate-800 border border-(--demo-border) dark:text-slate-100">
+              {{ currency.trim().toUpperCase() || 'USD' }}
+            </span>
+          </div>
+
+          <dl class="grid grid-cols-1 gap-4 sm:grid-cols-3">
+            <div
+              class="rounded-lg border border-(--demo-border) bg-(--demo-surface-inset) p-3 transition-colors"
+              :class="highlightedFieldKey === 'invoiceNumber' ? 'border-teal-600 bg-teal-50/50 dark:border-teal-400 dark:bg-teal-950/30' : ''"
+              @mouseenter="highlightPreviewField('invoiceNumber')"
+              @mouseleave="highlightPreviewField(null)"
+            >
+              <dt class="text-xs text-slate-600 dark:text-slate-400">Reference #</dt>
+              <dd class="mt-1 font-mono text-sm font-medium text-slate-900 dark:text-slate-100">
+                <button
+                  type="button"
+                  class="ocr-focus-ring rounded text-left"
+                  @focus="highlightPreviewField('invoiceNumber')"
+                  @blur="highlightPreviewField(null)"
+                >
+                  {{ invoiceNumber.trim() || '—' }}
+                </button>
+              </dd>
+            </div>
+
+            <div
+              class="rounded-lg border border-(--demo-border) bg-(--demo-surface-inset) p-3 transition-colors"
+              :class="highlightedFieldKey === 'issuedAt' ? 'border-teal-600 bg-teal-50/50 dark:border-teal-400 dark:bg-teal-950/30' : ''"
+              @mouseenter="highlightPreviewField('issuedAt')"
+              @mouseleave="highlightPreviewField(null)"
+            >
+              <dt class="text-xs text-slate-600 dark:text-slate-400">Issued date</dt>
+              <dd class="mt-1 text-sm font-medium tabular-nums text-slate-900 dark:text-slate-100">
+                <button
+                  type="button"
+                  class="ocr-focus-ring rounded text-left"
+                  @focus="highlightPreviewField('issuedAt')"
+                  @blur="highlightPreviewField(null)"
+                >
+                  {{ issuedAt.trim() || '—' }}
+                </button>
+              </dd>
+            </div>
+
+            <div
+              class="rounded-lg border border-(--demo-border) bg-(--demo-surface-inset) p-3 transition-colors"
+              :class="highlightedFieldKey === 'dueAt' ? 'border-teal-600 bg-teal-50/50 dark:border-teal-400 dark:bg-teal-950/30' : ''"
+              @mouseenter="highlightPreviewField('dueAt')"
+              @mouseleave="highlightPreviewField(null)"
+            >
+              <dt class="text-xs text-slate-600 dark:text-slate-400">Due date</dt>
+              <dd class="mt-1 text-sm font-medium tabular-nums text-slate-900 dark:text-slate-100">
+                <button
+                  type="button"
+                  class="ocr-focus-ring rounded text-left"
+                  @focus="highlightPreviewField('dueAt')"
+                  @blur="highlightPreviewField(null)"
+                >
+                  {{ dueAt.trim() || '—' }}
+                </button>
+              </dd>
+            </div>
+          </dl>
+
+          <div class="overflow-x-auto rounded-lg border border-(--demo-border)">
+            <table class="w-full min-w-[460px] border-collapse text-sm">
+              <caption class="sr-only">Mapped line items summary</caption>
+              <thead class="bg-(--demo-surface-inset) text-xs font-medium text-slate-700 dark:text-slate-300">
+                <tr>
+                  <th scope="col" class="px-4 py-2.5 text-left">Description</th>
+                  <th scope="col" class="w-20 px-3 py-2.5 text-right">Qty</th>
+                  <th scope="col" class="w-28 px-3 py-2.5 text-right">Unit price</th>
+                  <th scope="col" class="w-28 px-4 py-2.5 text-right">Amount</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-(--demo-border)">
+                <tr v-if="lineItems.length === 0">
+                  <td colspan="4" class="px-4 py-6 text-center text-xs text-slate-600 dark:text-slate-400">
+                    No line items recorded.
+                  </td>
+                </tr>
+                <tr
+                  v-for="item in lineItems"
+                  :key="item.id"
+                  class="transition-colors"
+                  :class="highlightedFieldKey === `item:${item.id}` ? 'bg-teal-50/50 dark:bg-teal-950/30' : ''"
+                  @mouseenter="highlightPreviewField(`item:${item.id}`)"
+                  @mouseleave="highlightPreviewField(null)"
+                >
+                  <td class="px-4 py-3 text-slate-900 dark:text-slate-100">
+                    <button
+                      type="button"
+                      class="ocr-focus-ring rounded text-left"
+                      @focus="highlightPreviewField(`item:${item.id}`)"
+                      @blur="highlightPreviewField(null)"
+                    >
+                      {{ item.description.trim() || '—' }}
+                    </button>
+                  </td>
+                  <td class="px-3 py-3 text-right tabular-nums text-slate-700 dark:text-slate-300">
+                    {{ item.qty.trim() || '1' }}
+                  </td>
+                  <td class="px-3 py-3 text-right tabular-nums text-slate-700 dark:text-slate-300">
+                    {{ formatLineAmount(item.unitPrice) }}
+                  </td>
+                  <td class="px-4 py-3 text-right font-medium tabular-nums text-slate-900 dark:text-slate-50">
+                    {{ formatLineAmount(item.amount) }}
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <dl class="ml-auto flex w-full max-w-xs flex-col gap-2.5 text-sm">
+            <div
+              class="flex items-center justify-between gap-4 rounded px-2 py-1 transition-colors"
+              :class="highlightedFieldKey === 'subtotal' ? 'bg-teal-50 dark:bg-teal-950/30' : ''"
+              @mouseenter="highlightPreviewField('subtotal')"
+              @mouseleave="highlightPreviewField(null)"
+            >
+              <dt class="text-slate-600 dark:text-slate-400">Subtotal</dt>
+              <dd class="tabular-nums font-medium text-slate-900 dark:text-slate-100">
+                {{ formattedSubtotal }}
+              </dd>
+            </div>
+
+            <div
+              class="flex items-center justify-between gap-4 rounded px-2 py-1 transition-colors"
+              :class="highlightedFieldKey === 'taxAmount' ? 'bg-teal-50 dark:bg-teal-950/30' : ''"
+              @mouseenter="highlightPreviewField('taxAmount')"
+              @mouseleave="highlightPreviewField(null)"
+            >
+              <dt class="text-slate-600 dark:text-slate-400">Tax</dt>
+              <dd class="tabular-nums font-medium text-slate-900 dark:text-slate-100">
+                {{ formattedTax }}
+              </dd>
+            </div>
+
+            <div
+              class="flex items-center justify-between gap-4 rounded border-t border-(--demo-border) px-2 pt-3 transition-colors"
+              :class="highlightedFieldKey === 'totalAmount' ? 'bg-teal-50 dark:bg-teal-950/30' : ''"
+              @mouseenter="highlightPreviewField('totalAmount')"
+              @mouseleave="highlightPreviewField(null)"
+            >
+              <dt class="text-base font-semibold text-slate-900 dark:text-slate-50">Total</dt>
+              <dd class="text-base font-semibold tabular-nums text-slate-900 dark:text-slate-50">
+                {{ formattedTotal }}
+              </dd>
+            </div>
+          </dl>
+
+          <details
+            v-if="rawText.trim().length > 0"
+            class="rounded-lg border border-(--demo-border) bg-(--demo-surface-inset)"
+          >
+            <summary class="ocr-focus-ring cursor-pointer select-none rounded-lg px-4 py-2.5 text-xs font-medium text-slate-700 hover:bg-slate-200/50 dark:text-slate-200 dark:hover:bg-slate-800/60">
+              View extracted text
+            </summary>
+            <pre class="max-h-64 overflow-auto whitespace-pre-wrap border-t border-(--demo-border) p-4 font-mono text-xs leading-relaxed text-slate-800 dark:text-slate-200">{{ rawText }}</pre>
+          </details>
+        </article>
+      </div>
+    </section>
+  </div>
+</template>
