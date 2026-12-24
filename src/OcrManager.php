@@ -17,6 +17,7 @@ use Phoenixpev\Anagnosis\Data\OcrResult;
 use Phoenixpev\Anagnosis\Drivers\BrowserWasmDriver;
 use Phoenixpev\Anagnosis\Drivers\FixtureDriver;
 use Phoenixpev\Anagnosis\Drivers\PdfNativeDriver;
+use Phoenixpev\Anagnosis\Drivers\RemoteHttpDriver;
 use Phoenixpev\Anagnosis\Drivers\TesseractDriver;
 use Phoenixpev\Anagnosis\Enums\OcrProfile;
 use Phoenixpev\Anagnosis\Pdf\PurePhpPdfInspector;
@@ -42,6 +43,7 @@ class OcrManager
         'tesseract',
         'pdf_native',
         'browser_wasm',
+        'remote_http',
         'fixture',
     ];
 
@@ -302,6 +304,10 @@ class OcrManager
                 fallbackDriver: $this->resolvePdfFallbackDriver(),
             ),
             'browser_wasm' => new BrowserWasmDriver,
+            'remote_http' => new RemoteHttpDriver(
+                config: $this->driverConfig('remote_http'),
+                cacheFactory: $this->resolveCacheFactory(),
+            ),
             'fixture' => new FixtureDriver,
             default => throw new \InvalidArgumentException("OCR driver [{$name}] is not supported."),
         };
