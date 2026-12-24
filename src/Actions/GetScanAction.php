@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Phoenixpev\Anagnosis\Actions;
 
+use Illuminate\Container\Container;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Facades\URL;
 use Phoenixpev\Anagnosis\Contracts\WorkspaceStore;
@@ -126,8 +128,15 @@ final class GetScanAction
         return is_int($raw) || is_numeric($raw) ? max(1, (int) $raw) : 15;
     }
 
-    private function resolveRouteName(string $primary, string $fallback): ?string
+    private function resolveRouteName(string $webRoute, string $apiRoute): ?string
     {
+        $container = Container::getInstance();
+        $request = $container->bound('request') ? $container->make('request') : null;
+        $preferApi = $request instanceof Request && $request->routeIs('api.ocr.*');
+
+        $primary = $preferApi ? $apiRoute : $webRoute;
+        $fallback = $preferApi ? $webRoute : $apiRoute;
+
         if (Route::has($primary)) {
             return $primary;
         }

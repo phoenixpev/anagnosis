@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Phoenixpev\Anagnosis\Storage;
 
+use Illuminate\Container\Container as ActiveContainer;
 use Illuminate\Contracts\Container\Container;
 use Phoenixpev\Anagnosis\Contracts\AntivirusScanner;
 use Phoenixpev\Anagnosis\Data\OcrDocumentInput;
@@ -60,7 +61,7 @@ final class FileSecurityValidator
     private readonly PurePhpPdfInspector $pdfInspector;
 
     public function __construct(
-        private readonly ?Container $container = null,
+        ?Container $container = null,
         ?PurePhpPdfInspector $pdfInspector = null,
     ) {
         $this->pdfInspector = $pdfInspector ?? new PurePhpPdfInspector;
@@ -270,7 +271,7 @@ final class FileSecurityValidator
             );
         }
 
-        $scanner = $this->container !== null ? $this->container->make($hook) : new $hook;
+        $scanner = ActiveContainer::getInstance()->make($hook);
 
         if (! $scanner instanceof AntivirusScanner) {
             throw new SecurityViolationException(

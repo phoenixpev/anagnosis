@@ -12,23 +12,35 @@ use Phoenixpev\Anagnosis\Data\PageImageContext;
  * inverse homography warp with bilinear interpolation as fallback.
  *
  * Expects `overrides['corners']` or `overrides['quad']` as four `[x, y]` points ordered
- * clockwise from top-left (normalized `[0..1]` or pixel coordinates).
+ * clockwise from top-left with normalized coordinates in `[0..1]`.
  *
  * @api
  */
 final class PerspectiveDewarpStage implements PreProcessStage
 {
+    private const int GD_MAX_SIDE = 2048;
+
+    private const float GD_MAX_PIXELS = 4_000_000.0;
+
     /**
      * @param  \Closure(PageImageContext): PageImageContext  $next
      */
     public function handle(PageImageContext $context, \Closure $next): PageImageContext
     {
-        $quad = $this->extractQuad($context);
+        $rawQuad = $context->overrides['corners'] ?? $context->overrides['quad'] ?? null;
+        if ($rawQuad === null) {
+            return $next($context->withStage('perspective_dewarp', [
+                'applied' => false,
+                'reason' => 'no_quad_provided',
+            ]));
+        }
+
+        $quad = $this->extractQuad($rawQuad);
 
         if ($quad === null) {
             return $next($context->withStage('perspective_dewarp', [
                 'applied' => false,
-                'reason' => 'no_quad_provided',
+                'reason' => 'invalid_quad',
             ]));
         }
 
@@ -40,13 +52,9 @@ final class PerspectiveDewarpStage implements PreProcessStage
         $srcW = $info[0];
         $srcH = $info[1];
 
-        $isNormalized = $this->isNormalizedQuad($quad);
         $pts = [];
         foreach ($quad as [$x, $y]) {
-            $pts[] = [
-                $isNormalized ? $x * $srcW : $x,
-                $isNormalized ? $y * $srcH : $y,
-            ];
+            $pts[] = [$x * $srcW, $y * $srcH];
         }
 
         // Destination rectangle dimensions from opposite edge lengths.
@@ -58,8 +66,16 @@ final class PerspectiveDewarpStage implements PreProcessStage
         $dstW = max(16, min(6000, (int) round(max($topW, $botW))));
         $dstH = max(16, min(6000, (int) round(max($leftH, $rightH))));
 
-        $applied = $this->warpWithImagick($context->imagePath, $pts, $dstW, $dstH)
-            || $this->warpWithGd($context->imagePath, $context->mimeType, $pts, $dstW, $dstH);
+        $finalW = $dstW;
+        $finalH = $dstH;
+        $applied = $this->warpWithImagick($context->imagePath, $pts, $dstW, $dstH);
+
+        if (! $applied) {
+            [$gdW, $gdH] = $this->capGdDimensions($dstW, $dstH);
+            $applied = $this->warpWithGd($context->imagePath, $context->mimeType, $pts, $gdW, $gdH);
+            $finalW = $gdW;
+            $finalH = $gdH;
+        }
 
         if (! $applied) {
             return $next($context->withStage('perspective_dewarp', [
@@ -70,11 +86,11 @@ final class PerspectiveDewarpStage implements PreProcessStage
 
         return $next(
             $context
-                ->withImagePath($context->imagePath, $dstW, $dstH)
+                ->withImagePath($context->imagePath, $finalW, $finalH)
                 ->withStage('perspective_dewarp', [
                     'applied' => true,
-                    'width' => $dstW,
-                    'height' => $dstH,
+                    'width' => $finalW,
+                    'height' => $finalH,
                 ]),
         );
     }
@@ -82,9 +98,8 @@ final class PerspectiveDewarpStage implements PreProcessStage
     /**
      * @return list<array{0: float, 1: float}>|null
      */
-    private function extractQuad(PageImageContext $context): ?array
+    private function extractQuad(mixed $raw): ?array
     {
-        $raw = $context->overrides['corners'] ?? $context->overrides['quad'] ?? null;
         if (! is_array($raw) || count($raw) !== 4) {
             return null;
         }
@@ -102,24 +117,42 @@ final class PerspectiveDewarpStage implements PreProcessStage
                 return null;
             }
 
-            $quad[] = [(float) $x, (float) $y];
+            $fx = (float) $x;
+            $fy = (float) $y;
+
+            if (! is_finite($fx) || ! is_finite($fy) || $fx < 0.0 || $fx > 1.0 || $fy < 0.0 || $fy > 1.0) {
+                return null;
+            }
+
+            $quad[] = [$fx, $fy];
         }
 
         return $quad;
     }
 
     /**
-     * @param  list<array{0: float, 1: float}>  $quad
+     * @return array{0: int<1, max>, 1: int<1, max>}
      */
-    private function isNormalizedQuad(array $quad): bool
+    private function capGdDimensions(int $width, int $height): array
     {
-        foreach ($quad as [$x, $y]) {
-            if ($x < -0.01 || $x > 1.01 || $y < -0.01 || $y > 1.01) {
-                return false;
-            }
+        $scale = 1.0;
+        $maxSide = max($width, $height);
+
+        if ($maxSide > self::GD_MAX_SIDE) {
+            $scale = min($scale, self::GD_MAX_SIDE / $maxSide);
         }
 
-        return true;
+        $pixels = (float) $width * (float) $height;
+        if ($pixels > self::GD_MAX_PIXELS) {
+            $scale = min($scale, sqrt(self::GD_MAX_PIXELS / $pixels));
+        }
+
+        if ($scale < 1.0) {
+            $width = max(16, (int) floor($width * $scale));
+            $height = max(16, (int) floor($height * $scale));
+        }
+
+        return [max(16, $width), max(16, $height)];
     }
 
     /**
@@ -195,6 +228,7 @@ final class PerspectiveDewarpStage implements PreProcessStage
         }
 
         $src = @imagecreatefromstring($bytes);
+        unset($bytes);
         if (! $src instanceof \GdImage) {
             return false;
         }
