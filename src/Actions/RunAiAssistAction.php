@@ -6,14 +6,18 @@ namespace Phoenixpev\Anagnosis\Actions;
 
 use Illuminate\Contracts\Auth\Authenticatable;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
 use Phoenixpev\Anagnosis\Ai\OcrAiManager;
 use Phoenixpev\Anagnosis\Contracts\WorkspaceStore;
 use Phoenixpev\Anagnosis\Data\AiRequest;
+use Phoenixpev\Anagnosis\Data\BoundingBox;
 use Phoenixpev\Anagnosis\Data\OcrResult;
 use Phoenixpev\Anagnosis\Enums\ContextScope;
+use Phoenixpev\Anagnosis\Enums\DataLocality;
 use Phoenixpev\Anagnosis\Exceptions\OcrException;
 use Phoenixpev\Anagnosis\Storage\ScratchFileManager;
+use Phoenixpev\Anagnosis\Support\LogRedactor;
 use Phoenixpev\Anagnosis\Targets\OcrTargetRegistry;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 
@@ -51,9 +55,38 @@ final class RunAiAssistAction
             );
         }
 
-        $providerKey = is_string($params['provider'] ?? null) && trim($params['provider']) !== ''
-            ? trim($params['provider'])
+        $defaultProvider = $this->aiManager->defaultProviderKey();
+        $rawProvider = $params['provider'] ?? null;
+        if ($rawProvider !== null && ! is_string($rawProvider)) {
+            throw new OcrException(
+                message: (string) __('anagnosis::ocr.errors.forbidden'),
+                errorCode: 'ai_provider_not_allowed',
+                httpStatus: 403,
+            );
+        }
+
+        $providerKey = is_string($rawProvider) && trim($rawProvider) !== ''
+            ? trim($rawProvider)
             : null;
+
+        if ($defaultProvider === null) {
+            throw new OcrException(
+                message: (string) __('anagnosis::ocr.errors.ai_disabled'),
+                errorCode: 'ai_disabled',
+                httpStatus: 404,
+            );
+        }
+
+        if ($providerKey !== null && $providerKey !== $defaultProvider && ! $this->isProviderAllowlisted($providerKey)) {
+            throw new OcrException(
+                message: (string) __('anagnosis::ocr.errors.forbidden'),
+                errorCode: 'ai_provider_not_allowed',
+                httpStatus: 403,
+                context: ['provider' => $providerKey],
+            );
+        }
+
+        $effectiveProviderKey = $providerKey ?? $defaultProvider;
         $actionKey = is_string($params['action_key'] ?? null) && trim($params['action_key']) !== ''
             ? trim($params['action_key'])
             : null;
@@ -85,7 +118,19 @@ final class RunAiAssistAction
         $imagePaths = [];
         $scratchDirToClean = null;
         if ($scope === ContextScope::ImageAndText && (bool) config('ocr.ai.allow_image_context', false)) {
-            [$imagePaths, $scratchDirToClean] = $this->materializePageImages($scanId, $pageNumbers, $result);
+            $profile = $this->aiManager->provider($effectiveProviderKey)?->privacyProfile();
+            $isExternalVision = $profile === null
+                || $profile->locality === DataLocality::External
+                || $profile->requiresConsent;
+
+            [$imagePaths, $scratchDirToClean] = $this->materializePageImages(
+                $scanId,
+                $pageNumbers,
+                $result,
+                $meta,
+                $redactionZones,
+                $isExternalVision,
+            );
         }
 
         $aiRequest = new AiRequest(
@@ -150,11 +195,20 @@ final class RunAiAssistAction
             throw $e;
         }
 
-        return new StreamedResponse(function () use ($generator, $scratchDirToClean): void {
+        return new StreamedResponse(function () use ($generator, $scratchDirToClean, $scanId, $effectiveProviderKey): void {
             try {
                 foreach ($generator as $chunk) {
                     if (connection_aborted() === 1) {
                         break;
+                    }
+
+                    if ($chunk->event === 'error') {
+                        $this->logStreamError(
+                            scanId: $scanId,
+                            providerKey: $effectiveProviderKey,
+                            errorCode: is_string($chunk->data['code'] ?? null) ? $chunk->data['code'] : 'ai_stream_error',
+                            message: is_string($chunk->data['message'] ?? null) ? $chunk->data['message'] : 'Stream error.',
+                        );
                     }
 
                     echo $chunk->toSse();
@@ -164,6 +218,14 @@ final class RunAiAssistAction
                     }
                     flush();
                 }
+            } catch (\Throwable $e) {
+                $this->logStreamError(
+                    scanId: $scanId,
+                    providerKey: $effectiveProviderKey,
+                    errorCode: $e instanceof OcrException ? $e->errorCode : 'ai_stream_exception',
+                    message: $e->getMessage(),
+                    exception: $e,
+                );
             } finally {
                 if ($scratchDirToClean !== null) {
                     $this->scratchFiles->cleanupDirectory($scratchDirToClean);
@@ -241,9 +303,36 @@ final class RunAiAssistAction
             if ($target !== null) {
                 $protectedKeys = array_unique([...$target->sensitiveFieldKeys(), ...$target->piiFieldKeys()]);
                 foreach ($protectedKeys as $fieldPath) {
+                    if (array_key_exists($fieldPath, $result->extractedFields)) {
+                        $value = $result->extractedFields[$fieldPath];
+                        if ($value !== null && $value !== '') {
+                            $sensitive[$fieldPath] = $value;
+                        }
+
+                        continue;
+                    }
+
                     $value = data_get($result->extractedFields, $fieldPath);
                     if ($value !== null && $value !== '') {
                         $sensitive[$fieldPath] = $value;
+
+                        continue;
+                    }
+
+                    $dotPos = strpos($fieldPath, '.');
+                    if ($dotPos !== false) {
+                        $relationKey = substr($fieldPath, 0, $dotPos);
+                        $nestedPath = substr($fieldPath, $dotPos + 1);
+                        if ($relationKey !== '' && $nestedPath !== '' && ! str_contains($nestedPath, '*')) {
+                            $wildcardValues = data_get($result->extractedFields, "{$relationKey}.*.{$nestedPath}");
+                            if (is_array($wildcardValues)) {
+                                foreach ($wildcardValues as $index => $itemValue) {
+                                    if ($itemValue !== null && $itemValue !== '') {
+                                        $sensitive["{$relationKey}.{$index}.{$nestedPath}"] = $itemValue;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -278,10 +367,18 @@ final class RunAiAssistAction
 
     /**
      * @param  list<int>  $pageNumbers
+     * @param  array<string, mixed>  $meta
+     * @param  list<mixed>  $redactionZones
      * @return array{0: list<string>, 1: ?string}
      */
-    private function materializePageImages(string $scanId, array $pageNumbers, OcrResult $result): array
-    {
+    private function materializePageImages(
+        string $scanId,
+        array $pageNumbers,
+        OcrResult $result,
+        array $meta,
+        array $redactionZones,
+        bool $isExternalVision,
+    ): array {
         $targets = $pageNumbers !== []
             ? $pageNumbers
             : array_map(static fn ($page): int => $page->pageNumber, $result->pages);
@@ -290,30 +387,96 @@ final class RunAiAssistAction
             return [[], null];
         }
 
+        $redactedMeta = is_array($meta['redactedPreviews'] ?? null) ? $meta['redactedPreviews'] : [];
         $slot = $this->scratchFiles->allocate('bin');
         $paths = [];
 
-        foreach ($targets as $page) {
-            $preview = $this->workspaceStore->getPagePreview($scanId, $page);
-            if ($preview === null || $preview['path'] === '') {
-                continue;
-            }
+        try {
+            foreach ($targets as $page) {
+                $preview = null;
+                $hasRedactedPreview = false;
 
-            $disk = Storage::disk($preview['disk']);
-            if (! $disk->exists($preview['path'])) {
-                continue;
-            }
+                $rawRedacted = $redactedMeta[(string) $page] ?? null;
+                if (is_array($rawRedacted) && is_string($rawRedacted['path'] ?? null) && $rawRedacted['path'] !== '') {
+                    $candidateDisk = is_string($rawRedacted['disk'] ?? null) && $rawRedacted['disk'] !== ''
+                        ? $rawRedacted['disk']
+                        : (is_string(config('ocr.storage.temp_disk')) ? (string) config('ocr.storage.temp_disk') : 'local');
+                    $candidateMime = is_string($rawRedacted['mimeType'] ?? null) && $rawRedacted['mimeType'] !== ''
+                        ? $rawRedacted['mimeType']
+                        : 'image/png';
+                    $preview = [
+                        'disk' => $candidateDisk,
+                        'path' => $rawRedacted['path'],
+                        'mimeType' => $candidateMime,
+                    ];
+                    $hasRedactedPreview = true;
+                }
 
-            $bytes = $disk->get($preview['path']);
-            if (! is_string($bytes) || $bytes === '') {
-                continue;
-            }
+                $pageHasRedactionZone = $this->pageHasRedactionZone($redactionZones, $page);
+                if ($isExternalVision && $pageHasRedactionZone && ! $hasRedactedPreview) {
+                    throw new OcrException(
+                        message: "Page {$page} has redaction zones without a flattened redacted preview; cannot send unredacted image to an external AI provider.",
+                        errorCode: 'redaction_preview_required',
+                        httpStatus: 422,
+                        context: ['scan_id' => $scanId, 'page' => $page],
+                    );
+                }
 
-            $ext = str_contains($preview['mimeType'], 'jpeg') ? 'jpg' : 'png';
-            $targetPath = $slot['dir'].DIRECTORY_SEPARATOR."page-{$page}.{$ext}";
-            if (@file_put_contents($targetPath, $bytes, LOCK_EX) !== false) {
-                $paths[] = $targetPath;
+                if ($preview === null) {
+                    $preview = $this->workspaceStore->getPagePreview($scanId, $page);
+                }
+
+                if ($preview === null || $preview['path'] === '') {
+                    if ($isExternalVision && $pageHasRedactionZone) {
+                        throw new OcrException(
+                            message: "Page {$page} has redaction zones without a readable redacted preview; cannot send image to an external AI provider.",
+                            errorCode: 'redaction_preview_required',
+                            httpStatus: 422,
+                            context: ['scan_id' => $scanId, 'page' => $page],
+                        );
+                    }
+
+                    continue;
+                }
+
+                $disk = Storage::disk($preview['disk']);
+                if (! $disk->exists($preview['path'])) {
+                    if ($isExternalVision && ($pageHasRedactionZone || $hasRedactedPreview)) {
+                        throw new OcrException(
+                            message: "Flattened redacted preview for page {$page} is missing; cannot send image to an external AI provider.",
+                            errorCode: 'redaction_preview_required',
+                            httpStatus: 422,
+                            context: ['scan_id' => $scanId, 'page' => $page],
+                        );
+                    }
+
+                    continue;
+                }
+
+                $bytes = $disk->get($preview['path']);
+                if (! is_string($bytes) || $bytes === '') {
+                    if ($isExternalVision && ($pageHasRedactionZone || $hasRedactedPreview)) {
+                        throw new OcrException(
+                            message: "Flattened redacted preview for page {$page} could not be read; cannot send image to an external AI provider.",
+                            errorCode: 'redaction_preview_required',
+                            httpStatus: 422,
+                            context: ['scan_id' => $scanId, 'page' => $page],
+                        );
+                    }
+
+                    continue;
+                }
+
+                $ext = str_contains($preview['mimeType'], 'jpeg') ? 'jpg' : 'png';
+                $targetPath = $slot['dir'].DIRECTORY_SEPARATOR."page-{$page}.{$ext}";
+                if (@file_put_contents($targetPath, $bytes, LOCK_EX) !== false) {
+                    $paths[] = $targetPath;
+                }
             }
+        } catch (\Throwable $e) {
+            $this->scratchFiles->cleanupDirectory($slot['dir']);
+
+            throw $e;
         }
 
         if ($paths === []) {
@@ -323,6 +486,88 @@ final class RunAiAssistAction
         }
 
         return [$paths, $slot['dir']];
+    }
+
+    /**
+     * @param  list<mixed>  $redactionZones
+     */
+    private function pageHasRedactionZone(array $redactionZones, int $page): bool
+    {
+        foreach ($redactionZones as $zone) {
+            if ($zone instanceof BoundingBox || is_string($zone)) {
+                return true;
+            }
+
+            if (! is_array($zone)) {
+                continue;
+            }
+
+            $zonePage = null;
+            if (is_int($zone['page'] ?? null)) {
+                $zonePage = $zone['page'];
+            } elseif (is_string($zone['page'] ?? null) && ctype_digit($zone['page'])) {
+                $zonePage = (int) $zone['page'];
+            } elseif (is_int($zone['page_target'] ?? null)) {
+                $zonePage = $zone['page_target'];
+            } elseif (is_string($zone['page_target'] ?? null) && ctype_digit($zone['page_target'])) {
+                $zonePage = (int) $zone['page_target'];
+            }
+
+            if ($zonePage === null || $zonePage === $page) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private function isProviderAllowlisted(string $providerKey): bool
+    {
+        $allowed = config('ocr.ai.allowed_providers');
+        if (! is_array($allowed)) {
+            return false;
+        }
+
+        foreach ($allowed as $entry) {
+            if (is_string($entry) && trim($entry) === $providerKey) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private function logStreamError(
+        string $scanId,
+        string $providerKey,
+        string $errorCode,
+        string $message,
+        ?\Throwable $exception = null,
+    ): void {
+        if ($exception !== null) {
+            report($exception);
+        }
+
+        try {
+            $channel = config('ocr.security.log_channel');
+            $redactor = new LogRedactor;
+            $context = $redactor->redact([
+                'scan_id' => $scanId,
+                'provider' => $providerKey,
+                'error_code' => $errorCode,
+                'exception' => $exception !== null ? $exception::class : null,
+                'detail' => $message,
+            ]);
+            $filtered = array_filter($context, static fn (mixed $v): bool => $v !== null);
+
+            if (is_string($channel) && $channel !== '') {
+                Log::channel($channel)->error('anagnosis.ai_stream_error', $filtered);
+            } else {
+                Log::error('anagnosis.ai_stream_error', $filtered);
+            }
+        } catch (\Throwable) {
+            // Never let logging failures interrupt stream cleanup.
+        }
     }
 
     /**

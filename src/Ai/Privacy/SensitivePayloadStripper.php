@@ -7,19 +7,26 @@ namespace Phoenixpev\Anagnosis\Ai\Privacy;
 use Phoenixpev\Anagnosis\Data\AiRequest;
 use Phoenixpev\Anagnosis\Data\BoundingBox;
 use Phoenixpev\Anagnosis\Data\OcrResult;
+use Phoenixpev\Anagnosis\Data\PiiFinding;
 use Phoenixpev\Anagnosis\Data\PrivacyProfile;
 use Phoenixpev\Anagnosis\Enums\DataLocality;
 use Phoenixpev\Anagnosis\Support\LogRedactor;
+use Phoenixpev\Anagnosis\Support\PiiDetector;
 
 /**
  * Deterministically strips `->sensitive()` / `->pii()` field values and redaction-zone
- * words from outbound AI requests before an external provider sees the payload.
+ * words from outbound AI requests before an external provider sees the payload, and
+ * optionally pseudonymizes detected PII spans into typed placeholders.
  *
  * @api
  */
 final class SensitivePayloadStripper
 {
     public const string PLACEHOLDER = LogRedactor::REDACTED;
+
+    public function __construct(
+        private readonly PiiDetector $piiDetector = new PiiDetector,
+    ) {}
 
     /**
      * Metadata keys whose values are stripped before leaving the trust boundary.
@@ -41,7 +48,7 @@ final class SensitivePayloadStripper
     /**
      * @param  array<string, mixed>  $sensitiveValues
      * @param  list<mixed>  $redactionZones  Zone definitions (BoundingBox, array with bbox/page, or raw words)
-     * @return array{request: AiRequest, stripped_keys: list<string>}
+     * @return array{request: AiRequest, stripped_keys: list<string>, pseudonymized_count: int}
      */
     public function strip(
         AiRequest $request,
@@ -49,15 +56,56 @@ final class SensitivePayloadStripper
         array $redactionZones = [],
         ?OcrResult $ocrResult = null,
         ?PrivacyProfile $profile = null,
+        bool $pseudonymizePii = false,
     ): array {
+        $shouldPseudonymize = $pseudonymizePii || (($request->metadata['pseudonymize_pii'] ?? false) === true);
+
         if (
             $profile !== null
             && $profile->locality !== DataLocality::External
             && ! $profile->requiresConsent
         ) {
+            if (! $shouldPseudonymize) {
+                return [
+                    'request' => $request,
+                    'stripped_keys' => [],
+                    'pseudonymized_count' => $request->pseudonymizedCount,
+                ];
+            }
+
+            $mapping = [];
+            $counters = [];
+            $documentText = $request->documentText;
+            $prompt = $request->prompt;
+            $replacedTotal = 0;
+
+            if ($documentText !== null) {
+                [$documentText, $docCount] = $this->pseudonymizeText($documentText, $mapping, $counters);
+                $replacedTotal += $docCount;
+            }
+
+            [$prompt, $promptCount] = $this->pseudonymizeText($prompt, $mapping, $counters);
+            $replacedTotal += $promptCount;
+            $pseudonymizedCount = $request->pseudonymizedCount + $replacedTotal;
+
             return [
-                'request' => $request,
+                'request' => new AiRequest(
+                    prompt: $prompt,
+                    systemPrompt: $request->systemPrompt,
+                    actionKey: $request->actionKey,
+                    scope: $request->scope,
+                    documentText: $documentText,
+                    imagePaths: $request->imagePaths,
+                    responseSchema: $request->responseSchema,
+                    temperature: $request->temperature,
+                    maxOutputTokens: $request->maxOutputTokens,
+                    stream: $request->stream,
+                    strippedSensitiveFields: $request->strippedSensitiveFields,
+                    pseudonymizedCount: $pseudonymizedCount,
+                    metadata: $request->metadata,
+                ),
                 'stripped_keys' => [],
+                'pseudonymized_count' => $pseudonymizedCount,
             ];
         }
 
@@ -133,6 +181,21 @@ final class SensitivePayloadStripper
         $systemPrompt = $systemPrompt !== null ? str_replace($sentinel, self::PLACEHOLDER, $systemPrompt) : null;
         $documentText = $documentText !== null ? str_replace($sentinel, self::PLACEHOLDER, $documentText) : null;
         $sanitizedMetadata = $this->finalizeMetadataSentinels($sanitizedMetadata, $sentinel);
+
+        $pseudonymizedCount = $request->pseudonymizedCount;
+        if ($shouldPseudonymize) {
+            $mapping = [];
+            $counters = [];
+
+            if ($documentText !== null) {
+                [$documentText, $docCount] = $this->pseudonymizeText($documentText, $mapping, $counters);
+                $pseudonymizedCount += $docCount;
+            }
+
+            [$prompt, $promptCount] = $this->pseudonymizeText($prompt, $mapping, $counters);
+            $pseudonymizedCount += $promptCount;
+        }
+
         $allStripped = array_values(array_unique([
             ...$request->strippedSensitiveFields,
             ...$strippedKeys,
@@ -151,11 +214,106 @@ final class SensitivePayloadStripper
                 maxOutputTokens: $request->maxOutputTokens,
                 stream: $request->stream,
                 strippedSensitiveFields: $allStripped,
-                pseudonymizedCount: $request->pseudonymizedCount,
+                pseudonymizedCount: $pseudonymizedCount,
                 metadata: $sanitizedMetadata,
             ),
             'stripped_keys' => $allStripped,
+            'pseudonymized_count' => $pseudonymizedCount,
         ];
+    }
+
+    /**
+     * @param  array<string, string>  $mapping
+     * @param  array<string, int>  $counters
+     * @return array{0: string, 1: int}
+     */
+    private function pseudonymizeText(string $text, array &$mapping, array &$counters): array
+    {
+        if ($text === '') {
+            return ['', 0];
+        }
+
+        $findings = $this->piiDetector->detect($text);
+        if ($findings === []) {
+            return [$text, 0];
+        }
+
+        usort(
+            $findings,
+            static fn (PiiFinding $a, PiiFinding $b): int => $a->startOffset <=> $b->startOffset,
+        );
+
+        /** @var list<array{start: int, end: int, placeholder: string}> $replacements */
+        $replacements = [];
+        foreach ($findings as $finding) {
+            $length = $finding->endOffset - $finding->startOffset;
+            if ($length <= 0) {
+                continue;
+            }
+
+            $raw = mb_substr($text, $finding->startOffset, $length, 'UTF-8');
+            $entityKey = $finding->type.'|'.$this->normalizePiiKey($finding->type, $raw);
+
+            if (! isset($mapping[$entityKey])) {
+                $prefix = $this->placeholderPrefix($finding->type);
+                $counters[$prefix] = ($counters[$prefix] ?? 0) + 1;
+                $mapping[$entityKey] = '['.$prefix.'_'.$counters[$prefix].']';
+            }
+
+            $replacements[] = [
+                'start' => $finding->startOffset,
+                'end' => $finding->endOffset,
+                'placeholder' => $mapping[$entityKey],
+            ];
+        }
+
+        if ($replacements === []) {
+            return [$text, 0];
+        }
+
+        usort(
+            $replacements,
+            static fn (array $a, array $b): int => $b['start'] <=> $a['start'],
+        );
+
+        $previousStart = PHP_INT_MAX;
+        $replacedCount = 0;
+
+        foreach ($replacements as $replacement) {
+            if ($replacement['end'] > $previousStart) {
+                continue;
+            }
+
+            $prefix = mb_substr($text, 0, $replacement['start'], 'UTF-8');
+            $suffix = mb_substr($text, $replacement['end'], null, 'UTF-8');
+            $text = $prefix.$replacement['placeholder'].$suffix;
+            $previousStart = $replacement['start'];
+            $replacedCount++;
+        }
+
+        return [$text, $replacedCount];
+    }
+
+    private function placeholderPrefix(string $type): string
+    {
+        return match ($type) {
+            'email' => 'EMAIL',
+            'iban' => 'IBAN',
+            'payment_card' => 'CARD',
+            'phone' => 'PHONE',
+            'national_id' => 'NATIONAL_ID',
+            default => strtoupper($type),
+        };
+    }
+
+    private function normalizePiiKey(string $type, string $raw): string
+    {
+        return match ($type) {
+            'email' => strtolower(trim($raw)),
+            'iban', 'payment_card', 'national_id' => strtoupper((string) preg_replace('/[\s\-]+/', '', $raw)),
+            'phone' => (string) preg_replace('/\D+/', '', $raw),
+            default => trim($raw),
+        };
     }
 
     /**

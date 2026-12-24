@@ -32,28 +32,31 @@ final class PreviewController extends Controller
 
         $variant = $request->query('variant', 'original');
         $preview = null;
+        $missingCode = 'preview_not_found';
+        $missingMessage = (string) __('anagnosis::ocr.errors.preview_not_found');
 
         if ($variant === 'redacted') {
+            $missingCode = 'redaction_not_found';
+            $missingMessage = (string) __('anagnosis::ocr.errors.redaction_not_found');
             $redactedMeta = is_array($meta['redactedPreviews'] ?? null) ? $meta['redactedPreviews'] : [];
             if (is_array($redactedMeta[(string) $page] ?? null)) {
-                $preview = $this->normalizePreview($redactedMeta[(string) $page]);
+                $preview = $this->normalizePreview($redactedMeta[(string) $page], true);
             }
         } elseif ($variant === 'preprocessed') {
             $preMeta = is_array($meta['preprocessedPreviews'] ?? null) ? $meta['preprocessedPreviews'] : [];
             if (is_array($preMeta[(string) $page] ?? null)) {
-                $preview = $this->normalizePreview($preMeta[(string) $page]);
+                $preview = $this->normalizePreview($preMeta[(string) $page], false);
             }
-        }
-
-        if ($preview === null) {
+        } elseif ($variant === 'original') {
             $preview = $workspaceStore->getPagePreview($scan, $page);
         }
 
+        // Never fall back to the original unredacted image when a specific variant is missing.
         if ($preview === null || $preview['path'] === '') {
-            return $this->notFound('preview_not_found', (string) __('anagnosis::ocr.errors.preview_not_found'));
+            return $this->notFound($missingCode, $missingMessage);
         }
 
-        return $this->streamPrivateFile($preview['disk'], $preview['path'], $preview['mimeType']);
+        return $this->streamPrivateFile($preview['disk'], $preview['path'], $preview['mimeType'], $missingCode, $missingMessage);
     }
 
     public function redactedDocument(
@@ -79,14 +82,25 @@ final class PreviewController extends Controller
             : (is_string(config('ocr.storage.temp_disk')) ? (string) config('ocr.storage.temp_disk') : 'local');
         $mimeType = str_ends_with(strtolower($path), '.pdf') ? 'application/pdf' : 'image/png';
 
-        return $this->streamPrivateFile($diskName, $path, $mimeType);
+        return $this->streamPrivateFile(
+            $diskName,
+            $path,
+            $mimeType,
+            'redaction_not_found',
+            (string) __('anagnosis::ocr.errors.redaction_not_found'),
+        );
     }
 
-    private function streamPrivateFile(string $diskName, string $path, string $mimeType): StreamedResponse|JsonResponse
-    {
+    private function streamPrivateFile(
+        string $diskName,
+        string $path,
+        string $mimeType,
+        string $missingCode = 'preview_not_found',
+        ?string $missingMessage = null,
+    ): StreamedResponse|JsonResponse {
         $disk = Storage::disk($diskName);
         if (! $disk->exists($path)) {
-            return $this->notFound('preview_not_found', (string) __('anagnosis::ocr.errors.preview_not_found'));
+            return $this->notFound($missingCode, $missingMessage ?? (string) __('anagnosis::ocr.errors.preview_not_found'));
         }
 
         return $disk->response($path, basename($path), [
@@ -100,7 +114,7 @@ final class PreviewController extends Controller
      * @param  array<array-key, mixed>  $raw
      * @return array{disk: string, path: string, mimeType: string, widthPx: int, heightPx: int, redacted: bool}
      */
-    private function normalizePreview(array $raw): array
+    private function normalizePreview(array $raw, bool $redacted): array
     {
         return [
             'disk' => is_string($raw['disk'] ?? null) ? $raw['disk'] : 'local',
@@ -108,7 +122,7 @@ final class PreviewController extends Controller
             'mimeType' => is_string($raw['mimeType'] ?? null) ? $raw['mimeType'] : 'image/png',
             'widthPx' => is_int($raw['widthPx'] ?? null) ? $raw['widthPx'] : 0,
             'heightPx' => is_int($raw['heightPx'] ?? null) ? $raw['heightPx'] : 0,
-            'redacted' => true,
+            'redacted' => $redacted,
         ];
     }
 

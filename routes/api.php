@@ -46,19 +46,19 @@ Route::get('/scans/{scan}/redacted-preview', [PreviewController::class, 'redacte
     ->name('api.ocr.scans.redacted_preview');
 
 Route::post('/scans/{scan}/preprocess-preview', [ScanController::class, 'preprocessPreview'])
-    ->middleware(VerifyScanOwnership::class)
+    ->middleware(['throttle:ocr', VerifyScanOwnership::class])
     ->name('api.ocr.scans.preprocess_preview');
 
 Route::post('/scans/{scan}/redact', [ScanController::class, 'redact'])
-    ->middleware(VerifyScanOwnership::class)
+    ->middleware(['throttle:ocr', VerifyScanOwnership::class])
     ->name('api.ocr.scans.redact');
 
 Route::post('/scans/{scan}/patch-text-layer', [ScanController::class, 'patchTextLayer'])
-    ->middleware(VerifyScanOwnership::class)
+    ->middleware(['throttle:ocr', VerifyScanOwnership::class])
     ->name('api.ocr.scans.patch_text_layer');
 
 Route::get('/scans/{scan}/export/{format}', [ScanController::class, 'export'])
-    ->middleware(VerifyScanOwnership::class)
+    ->middleware(['throttle:ocr', VerifyScanOwnership::class])
     ->name('api.ocr.scans.export');
 
 $aiEnabledConfig = config('ocr.routes.ai_enabled');
@@ -67,7 +67,7 @@ $registerAiRoutes = $aiEnabledConfig === true
 
 if ($registerAiRoutes) {
     Route::post('/scans/{scan}/ai/assist', [AiAssistController::class, 'assist'])
-        ->middleware([VerifyScanOwnership::class, EnsureAiProviderActive::class])
+        ->middleware(['throttle:ocr', VerifyScanOwnership::class, EnsureAiProviderActive::class])
         ->name('api.ocr.scans.ai.assist');
 }
 
@@ -81,9 +81,11 @@ Route::post('/targets/{target}/validate', [TargetController::class, 'validateTar
     ->name('api.ocr.targets.validate');
 
 Route::post('/targets/{target}/commit', [TargetController::class, 'commit'])
+    ->middleware('throttle:ocr')
     ->name('api.ocr.targets.commit');
 
 Route::post('/targets/{target}/{modelId}/commit', [TargetController::class, 'commitUpdate'])
+    ->middleware('throttle:ocr')
     ->name('api.ocr.targets.commit.update');
 
 Route::post('/commits/{undoToken}/undo', [TargetController::class, 'undo'])

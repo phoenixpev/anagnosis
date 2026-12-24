@@ -8,6 +8,7 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
 use Illuminate\Routing\Controller;
+use Illuminate\Support\Facades\Log;
 use Phoenixpev\Anagnosis\Actions\CreateScanAction;
 use Phoenixpev\Anagnosis\Actions\DeleteScanAction;
 use Phoenixpev\Anagnosis\Actions\ExportScanAction;
@@ -21,6 +22,7 @@ use Phoenixpev\Anagnosis\Http\Requests\PreprocessPreviewRequest;
 use Phoenixpev\Anagnosis\Http\Requests\RedactScanRequest;
 use Phoenixpev\Anagnosis\Http\Requests\StoreScanRequest;
 use Phoenixpev\Anagnosis\Http\Resources\ScanResource;
+use Phoenixpev\Anagnosis\Support\LogRedactor;
 
 final class ScanController extends Controller
 {
@@ -35,7 +37,7 @@ final class ScanController extends Controller
                 ipAddress: $request->ip(),
             );
         } catch (OcrException $e) {
-            return response()->json($e->toArray(), $e->httpStatus);
+            return $this->respondWithOcrException($e);
         }
 
         return (new ScanResource($outcome['payload']))
@@ -51,7 +53,7 @@ final class ScanController extends Controller
         try {
             $payload = $action->execute($scan, is_array($meta) ? $meta : null);
         } catch (OcrException $e) {
-            return response()->json($e->toArray(), $e->httpStatus);
+            return $this->respondWithOcrException($e);
         }
 
         return (new ScanResource($payload))->response();
@@ -84,7 +86,7 @@ final class ScanController extends Controller
         try {
             $payload = $action->execute($scan, $page, $profile, $overrides);
         } catch (OcrException $e) {
-            return response()->json($e->toArray(), $e->httpStatus);
+            return $this->respondWithOcrException($e);
         }
 
         return response()->json($payload);
@@ -107,7 +109,7 @@ final class ScanController extends Controller
                 ipAddress: $request->ip(),
             );
         } catch (OcrException $e) {
-            return response()->json($e->toArray(), $e->httpStatus);
+            return $this->respondWithOcrException($e);
         }
 
         return response()->json($payload);
@@ -128,7 +130,7 @@ final class ScanController extends Controller
         try {
             $payload = $action->execute($scan, $pages, $text, $dpi);
         } catch (OcrException $e) {
-            return response()->json($e->toArray(), $e->httpStatus);
+            return $this->respondWithOcrException($e);
         }
 
         return response()->json($payload);
@@ -139,7 +141,7 @@ final class ScanController extends Controller
         try {
             $artifact = $action->execute($scan, $format);
         } catch (OcrException $e) {
-            return response()->json($e->toArray(), $e->httpStatus);
+            return $this->respondWithOcrException($e);
         }
 
         $headers = [
@@ -151,5 +153,47 @@ final class ScanController extends Controller
         ];
 
         return response($artifact->contents, 200, $headers);
+    }
+
+    private function respondWithOcrException(OcrException $e): JsonResponse
+    {
+        if ($e->httpStatus >= 500) {
+            report($e);
+            $this->logOcrException('error', $e);
+        } elseif ($e->httpStatus === 429 || ($e->httpStatus === 403 && in_array($e->errorCode, ['privacy_boundary_escalation', 'ai_provider_not_allowed', 'ai_freeform_disabled'], true))) {
+            $this->logOcrException('warning', $e);
+        }
+
+        return response()->json($e->toArray(), $e->httpStatus);
+    }
+
+    /**
+     * @param  'error'|'warning'  $level
+     */
+    private function logOcrException(string $level, OcrException $e): void
+    {
+        try {
+            $channel = config('ocr.security.log_channel');
+            $redactor = new LogRedactor;
+            $context = [
+                'error_code' => $e->errorCode,
+                'http_status' => $e->httpStatus,
+                'exception' => $e::class,
+                'context' => $redactor->redact($e->context),
+            ];
+            $message = 'anagnosis.http_exception: '.$redactor->redactString($e->getMessage());
+
+            if (is_string($channel) && $channel !== '') {
+                $level === 'error'
+                    ? Log::channel($channel)->error($message, $context)
+                    : Log::channel($channel)->warning($message, $context);
+            } else {
+                $level === 'error'
+                    ? Log::error($message, $context)
+                    : Log::warning($message, $context);
+            }
+        } catch (\Throwable) {
+            // Never let logging failures mask the HTTP response.
+        }
     }
 }
