@@ -29,6 +29,7 @@ import {
   ocrFetch,
   ocrFetchJson,
 } from '../utils/http';
+import { revokePreviewUrls } from '../utils/pdfPreview';
 import { scanPii } from '../utils/piiScanner';
 
 export type UseOcrStatus =
@@ -174,6 +175,18 @@ function isPdfFile(file: File): boolean {
   );
 }
 
+function createLocalPreviewUrl(source: Blob): string | null {
+  if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+    return null;
+  }
+
+  try {
+    return URL.createObjectURL(source);
+  } catch {
+    return null;
+  }
+}
+
 export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
   const prefix = options.prefix ?? DEFAULT_OCR_PREFIX;
   const pollIntervalMs = options.pollIntervalMs ?? 800;
@@ -203,6 +216,15 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
   let requestSeq = 0;
   let capabilitiesSeq = 0;
   let reocrSeq = 0;
+  const managedPreviewUrls: string[] = [];
+
+  const revokeManagedPreviewUrls = (): void => {
+    if (managedPreviewUrls.length === 0) {
+      return;
+    }
+    revokePreviewUrls(managedPreviewUrls);
+    managedPreviewUrls.length = 0;
+  };
 
   // Retained in-memory only while awaiting a password retry; cleared immediately after success or cancel.
   let pendingPasswordFiles: File[] | null = null;
@@ -252,6 +274,7 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
     requestSeq += 1;
     reocrSeq += 1;
     abortActiveRequest();
+    revokeManagedPreviewUrls();
     clearPendingPasswordState();
     passwordRequiredScanId.value = null;
     requiresPassword.value = false;
@@ -570,6 +593,7 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
     }
 
     abortActiveRequest();
+    revokeManagedPreviewUrls();
     const seq = ++requestSeq;
     const controller = new AbortController();
     activeController = controller;
@@ -583,6 +607,8 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
     const startedAt = performance.now();
     const worker = createBrowserWorker();
     activeWorker = worker;
+    const localPreviewUrls: Record<string, string> = {};
+    let committedPreviewUrls = false;
 
     try {
       const languages = opts.languages ?? options.languages ?? ['eng'];
@@ -658,6 +684,11 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
             );
 
             totalPages = rendered.total_pages;
+            const outputPageNumber = pages.length + 1;
+            const pdfPagePreviewUrl = createLocalPreviewUrl(rendered.image_blob);
+            if (pdfPagePreviewUrl !== null) {
+              localPreviewUrls[String(outputPageNumber)] = pdfPagePreviewUrl;
+            }
 
             const recognized = await sendWorkerMessage<Extract<WorkerResponse, { type: 'result' }>>(
               worker,
@@ -687,7 +718,7 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
 
             pages.push({
               ...recognized.page,
-              page_number: pages.length + 1,
+              page_number: outputPageNumber,
             });
             progress.value = {
               processed_pages: pages.length,
@@ -697,12 +728,20 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
             pageNumber += 1;
           }
         } else {
+          const outputPageNumber = pages.length + 1;
+          if (file.type.startsWith('image/')) {
+            const imagePreviewUrl = createLocalPreviewUrl(file);
+            if (imagePreviewUrl !== null) {
+              localPreviewUrls[String(outputPageNumber)] = imagePreviewUrl;
+            }
+          }
+
           const recognized = await sendWorkerMessage<Extract<WorkerResponse, { type: 'result' }>>(
             worker,
             {
               type: 'recognize',
               request_id: createRequestId(),
-              page_number: pages.length + 1,
+              page_number: outputPageNumber,
               image: file,
               profile,
               languages,
@@ -721,7 +760,7 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
           );
           pages.push({
             ...recognized.page,
-            page_number: pages.length + 1,
+            page_number: outputPageNumber,
           });
         }
       }
@@ -814,7 +853,7 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
           },
           requires_password: false,
           original_filename: fileList.map((f) => f.name).join(', '),
-          preview_urls: {},
+          preview_urls: localPreviewUrls,
           redacted_preview_urls: {},
           pii_findings: piiFindings,
           result: ocrResult,
@@ -825,6 +864,33 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
         return null;
       }
 
+      if (opts.syncToServer === true) {
+        const mergedPreviewUrls: Record<string, string> = { ...finalScan.preview_urls };
+        const unusedLocalUrls: string[] = [];
+
+        for (const [pageKey, localUrl] of Object.entries(localPreviewUrls)) {
+          const serverUrl = mergedPreviewUrls[pageKey];
+          if (typeof serverUrl === 'string' && serverUrl.trim().length > 0) {
+            unusedLocalUrls.push(localUrl);
+          } else {
+            mergedPreviewUrls[pageKey] = localUrl;
+            managedPreviewUrls.push(localUrl);
+          }
+        }
+
+        if (unusedLocalUrls.length > 0) {
+          revokePreviewUrls(unusedLocalUrls);
+        }
+
+        finalScan = {
+          ...finalScan,
+          preview_urls: mergedPreviewUrls,
+        };
+      } else {
+        managedPreviewUrls.push(...Object.values(localPreviewUrls));
+      }
+
+      committedPreviewUrls = true;
       scan.value = finalScan;
       clearPendingPasswordState();
       passwordRequiredScanId.value = null;
@@ -866,6 +932,9 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
       error.value = cause instanceof Error ? cause.message : 'Browser WASM OCR scan failed.';
       return null;
     } finally {
+      if (!committedPreviewUrls) {
+        revokePreviewUrls(localPreviewUrls);
+      }
       if (activeWorker === worker) {
         terminateWorker();
       }
@@ -905,6 +974,7 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
     }
 
     abortActiveRequest();
+    revokeManagedPreviewUrls();
     const seq = ++requestSeq;
     const controller = new AbortController();
     activeController = controller;
@@ -1022,6 +1092,7 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
     opts: UploadChunkedOptions = {},
   ): Promise<ScanResponse | null> => {
     abortActiveRequest();
+    revokeManagedPreviewUrls();
     const seq = ++requestSeq;
     const controller = new AbortController();
     activeController = controller;
@@ -1266,6 +1337,7 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
       capabilitiesController?.abort();
       capabilitiesController = null;
       abortActiveRequest();
+      revokeManagedPreviewUrls();
       clearPendingPasswordState();
       passwordRequiredScanId.value = null;
     });
