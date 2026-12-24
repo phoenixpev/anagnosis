@@ -195,7 +195,7 @@ final class ExtractionCrudActions
         }
 
         $versionToCheck = $expectedVersion ?? $extraction->version_lock;
-        $notes = is_array($extraction->reviewer_notes) ? array_values($extraction->reviewer_notes) : [];
+        $notes = is_array($extraction->reviewer_notes) ? $extraction->reviewer_notes : [];
         if ($reason !== null && trim($reason) !== '') {
             $notes[] = [
                 'id' => (string) Str::uuid(),
@@ -243,7 +243,7 @@ final class ExtractionCrudActions
 
         return DB::connection(OcrSchema::connection())->transaction(function () use ($extraction, $trimmed, $userId): OcrExtraction {
             $locked = OcrExtraction::query()->whereKey($extraction->id)->lockForUpdate()->firstOrFail();
-            $notes = is_array($locked->reviewer_notes) ? array_values($locked->reviewer_notes) : [];
+            $notes = is_array($locked->reviewer_notes) ? $locked->reviewer_notes : [];
             $notes[] = [
                 'id' => (string) Str::uuid(),
                 'user_id' => $userId,

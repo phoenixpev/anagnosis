@@ -23,6 +23,7 @@ final class BatchCrudActions
     public function __construct(
         private readonly ?WorkspaceStore $workspaceStore = null,
     ) {}
+
     /**
      * @return Collection<int, OcrBatch>
      */
@@ -315,7 +316,7 @@ final class BatchCrudActions
             }
         }
 
-        return array_values($list);
+        return $list;
     }
 
     /**
