@@ -92,5 +92,13 @@ return [
             'mimeType' => 'application/pdf',
             'description' => 'Second Acme Supplies Ltd invoice slightly shifted and tilted for template auto-match testing.',
         ],
+        [
+            'id' => '11-warped-book-page',
+            'filename' => '11-warped-book-page.jpg',
+            'title' => 'Warped Book Page (Curved)',
+            'category' => 'book',
+            'mimeType' => 'image/jpeg',
+            'description' => 'Real-world severely curved book page photo (MIT sample from mzucker/page_dewarp) for testing perspective and book-curve dewarping.',
+        ],
     ],
 ];

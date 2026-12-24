@@ -42,7 +42,7 @@ it('renders all 7 workspace routes with expected Inertia components and default 
         ->assertInertia(fn (AssertableInertia $page): AssertableInertia => $page
             ->component($component)
             ->where('auth.user.email', 'demo@anagnosis.test')
-            ->where('demoState.sampleCount', 10)
+            ->where('demoState.sampleCount', 11)
             ->where('demoState.aiProvider', null)
             ->where('demoState.sandboxMode', true)
             ->where('demoState.ocrDriver', 'fixture')
@@ -133,7 +133,7 @@ it('resets session overrides back to defaults via POST /demo/reset', function ()
         );
 });
 
-it('generates all 10 valid synthetic sample files via demo:generate-samples', function (): void {
+it('generates all 11 valid synthetic sample files via demo:generate-samples', function (): void {
     $originalStoragePath = app()->storagePath();
     $tempStoragePath = sys_get_temp_dir().DIRECTORY_SEPARATOR.'anagnosis-demo-samples-'.bin2hex(random_bytes(8));
 
@@ -141,13 +141,13 @@ it('generates all 10 valid synthetic sample files via demo:generate-samples', fu
 
     try {
         $this->artisan('demo:generate-samples')
-            ->expectsOutputToContain('generated: 10, skipped: 0')
+            ->expectsOutputToContain('generated: 11, skipped: 0')
             ->assertSuccessful();
 
         $samplesDir = $tempStoragePath.DIRECTORY_SEPARATOR.'samples';
         $configuredSamples = config('demo.samples');
 
-        expect($configuredSamples)->toBeArray()->toHaveCount(10);
+        expect($configuredSamples)->toBeArray()->toHaveCount(11);
 
         $expectedFilenames = array_map(
             static fn (array $sample): string => (string) $sample['filename'],
@@ -176,6 +176,12 @@ it('generates all 10 valid synthetic sample files via demo:generate-samples', fu
                 expect($imageInfo)->toBeArray();
                 expect($imageInfo[0])->toBeGreaterThan(0);
                 expect($imageInfo[1])->toBeGreaterThan(0);
+            } elseif (str_ends_with($filename, '.jpg')) {
+                expect(str_starts_with((string) $bytes, "\xFF\xD8\xFF"))->toBeTrue();
+                $imageInfo = getimagesize($path);
+                expect($imageInfo)->toBeArray();
+                expect($imageInfo[0])->toBeGreaterThan(0);
+                expect($imageInfo[1])->toBeGreaterThan(0);
             } elseif (str_ends_with($filename, '.pdf')) {
                 expect(str_starts_with((string) $bytes, '%PDF-1.4'))->toBeTrue();
                 expect(str_contains((string) $bytes, '%%EOF'))->toBeTrue();
@@ -186,12 +192,12 @@ it('generates all 10 valid synthetic sample files via demo:generate-samples', fu
 
         // Running again without --force must skip all existing files.
         $this->artisan('demo:generate-samples')
-            ->expectsOutputToContain('generated: 0, skipped: 10')
+            ->expectsOutputToContain('generated: 0, skipped: 11')
             ->assertSuccessful();
 
-        // Running with --force must regenerate all 10 files.
+        // Running with --force must regenerate all 11 files.
         $this->artisan('demo:generate-samples', ['--force' => true])
-            ->expectsOutputToContain('generated: 10, skipped: 0')
+            ->expectsOutputToContain('generated: 11, skipped: 0')
             ->assertSuccessful();
     } finally {
         app()->useStoragePath($originalStoragePath);
