@@ -23,6 +23,39 @@ Route::get('/playground', [DemoPlaygroundController::class, 'index'])->name('dem
 Route::post('/demo/playground/debug-match', [DemoPlaygroundController::class, 'debugMatch'])->name('demo.playground.debug-match');
 Route::get('/audit-logs', [DemoWorkspaceController::class, 'auditLogs'])->name('demo.audit-logs');
 
+Route::prefix('playground')
+    ->name('demo.playground.')
+    ->middleware('auth')
+    ->group(function (): void {
+        Route::get('/formats', [DemoPlaygroundController::class, 'formats'])
+            ->name('formats');
+        Route::get('/targets/{target}', [DemoPlaygroundController::class, 'targetPreview'])
+            ->where('target', '[A-Za-z0-9_\-]+')
+            ->name('targets.show');
+
+        Route::middleware('throttle:ocr')->group(function (): void {
+            Route::post('/handoff', [DemoPlaygroundController::class, 'createHandoff'])
+                ->name('handoff.store');
+            Route::post('/drop-links', [DemoPlaygroundController::class, 'createDropLink'])
+                ->name('drop-links.store');
+            Route::post('/pattern-learn', [DemoPlaygroundController::class, 'learnPreview'])
+                ->name('pattern-learn');
+            Route::post('/custody-preview', [DemoPlaygroundController::class, 'custodyPreview'])
+                ->name('custody-preview');
+            Route::post('/webhook-preview', [DemoPlaygroundController::class, 'webhookPreview'])
+                ->name('webhook-preview');
+        });
+    });
+
+Route::prefix('batch')
+    ->name('demo.batch.')
+    ->middleware('auth')
+    ->group(function (): void {
+        Route::post('/switch-reviewer', [DemoBatchController::class, 'switchReviewer'])
+            ->middleware('throttle:ocr')
+            ->name('switch-reviewer');
+    });
+
 Route::get('/demo/samples/{sample}', [DemoWorkspaceController::class, 'sample'])->name('demo.samples.show');
 Route::post('/demo/settings', [DemoSettingsController::class, 'update'])->name('demo.settings.update');
 Route::post('/demo/reset', [DemoSettingsController::class, 'reset'])->name('demo.reset');
