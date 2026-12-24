@@ -127,7 +127,8 @@ final class TesseractDriver implements OcrDriver
         $warnings = [];
         $cacheHit = false;
         $qualityReport = null;
-        $page = $this->processImageFile($binary, $input->path, $input->mimeType, 1, $options, $warnings, $cacheHit, $qualityReport);
+        $retryCount = 0;
+        $page = $this->processImageFile($binary, $input->path, $input->mimeType, 1, $options, $warnings, $cacheHit, $qualityReport, $retryCount);
 
         yield 0 => $page;
     }
@@ -141,14 +142,15 @@ final class TesseractDriver implements OcrDriver
         $warnings = [];
         $cacheHit = false;
         $qualityReport = null;
+        $retryCount = 0;
         $pages = [];
 
         if ($input->mimeType === 'application/pdf') {
-            foreach ($this->scanPdfPages($binary, $input, $options, $warnings, $qualityReport) as $page) {
+            foreach ($this->scanPdfPages($binary, $input, $options, $warnings, $qualityReport, $retryCount) as $page) {
                 $pages[] = $page;
             }
         } else {
-            $pages[] = $this->processImageFile($binary, $input->path, $input->mimeType, 1, $options, $warnings, $cacheHit, $qualityReport);
+            $pages[] = $this->processImageFile($binary, $input->path, $input->mimeType, 1, $options, $warnings, $cacheHit, $qualityReport, $retryCount);
         }
 
         $text = implode("\n\n", array_map(static fn (OcrPageResult $p): string => $p->text(), $pages));
@@ -173,9 +175,107 @@ final class TesseractDriver implements OcrDriver
                 dataLocality: DataLocality::LocalServer,
                 stageTimingsMs: ['ocr' => $durationMs],
                 cacheHit: $cacheHit,
-                retryCount: 0,
+                retryCount: $retryCount,
             ),
             warnings: $warnings,
+        );
+    }
+
+    /**
+     * Check whether two OCR page results materially disagree using normalized token/character similarity.
+     */
+    public function disagreesWith(
+        OcrPageResult $primary,
+        OcrPageResult $secondary,
+        float $similarityThreshold = 0.80,
+    ): bool {
+        $textA = $this->normalizeComparableText($primary->text());
+        $textB = $this->normalizeComparableText($secondary->text());
+
+        if ($textA === '' && $textB === '') {
+            return false;
+        }
+
+        if ($textA === '' || $textB === '') {
+            return true;
+        }
+
+        if ($textA === $textB) {
+            return false;
+        }
+
+        $similarity = $this->computeTextSimilarity($textA, $textB);
+
+        return $similarity < max(0.0, min(1.0, $similarityThreshold));
+    }
+
+    /**
+     * Fast zonal re-OCR helper cropping strictly to the requested bounding box
+     * without running the full-page pre-processing pipeline.
+     *
+     * @param  array<string, mixed>  $overrides
+     */
+    public function reocrRegion(string $imagePath, BoundingBox $bbox, array $overrides = []): OcrPageResult
+    {
+        if (! $this->isReadableFile($imagePath)) {
+            throw new OcrException('Region source image could not be read.', 'tesseract_region_unreadable', 422);
+        }
+
+        $binary = $this->requireBinary();
+        $region = $bbox->clamp();
+
+        if ($region->w <= 0.0 || $region->h <= 0.0) {
+            return new OcrPageResult(
+                pageNumber: 1,
+                widthPx: 0,
+                heightPx: 0,
+                sourceType: PageSourceType::OcrImage,
+                isBlankCandidate: true,
+            );
+        }
+
+        $rawLanguages = $overrides['languages'] ?? ['eng'];
+        /** @var list<string> $languages */
+        $languages = [];
+        if (is_array($rawLanguages)) {
+            foreach ($rawLanguages as $lang) {
+                if (is_string($lang) && trim($lang) !== '') {
+                    $languages[] = trim($lang);
+                }
+            }
+        }
+
+        $dpiRaw = $overrides['dpi'] ?? 300;
+        $dpi = is_int($dpiRaw) || is_numeric($dpiRaw) ? max(72, min(1200, (int) $dpiRaw)) : 300;
+        $oemRaw = $overrides['oem'] ?? 3;
+        $oem = is_int($oemRaw) || is_numeric($oemRaw) ? max(0, min(3, (int) $oemRaw)) : 3;
+        $psmRaw = $overrides['psm'] ?? 6;
+        $psm = is_int($psmRaw) || is_numeric($psmRaw) ? max(0, min(13, (int) $psmRaw)) : 6;
+        $pageNumRaw = $overrides['page_number'] ?? 1;
+        $pageNumber = is_int($pageNumRaw) ? max(1, $pageNumRaw) : 1;
+
+        $options = new OcrOptions(
+            languages: $languages !== [] ? $languages : ['eng'],
+            dpi: $dpi,
+            oem: $oem,
+            psm: $psm,
+            useCache: false,
+            region: $region,
+            userWordsPath: is_string($overrides['user_words_path'] ?? null) ? $overrides['user_words_path'] : null,
+            userPatternsPath: is_string($overrides['user_patterns_path'] ?? null) ? $overrides['user_patterns_path'] : null,
+        );
+
+        return $this->scratchFiles->withWorkspace(
+            function (string $workspaceDir) use ($binary, $imagePath, $region, $options, $oem, $psm, $dpi, $pageNumber): OcrPageResult {
+                $cropped = $this->cropToRegionInto($imagePath, $region, $workspaceDir.DIRECTORY_SEPARATOR.'zone.png');
+                if ($cropped === null) {
+                    throw new OcrException('Unable to crop image region for zonal re-OCR.', 'tesseract_region_crop_failed', 500);
+                }
+
+                $tsv = $this->runTesseractTsv($binary, $cropped['path'], $options, $oem, $psm, $dpi);
+
+                return $this->parseTsv($tsv, $cropped['width'], $cropped['height'], $pageNumber, $region);
+            },
         );
     }
 
@@ -331,6 +431,7 @@ final class TesseractDriver implements OcrDriver
         OcrOptions $options,
         array &$warnings = [],
         ?DocumentQualityReport &$qualityReport = null,
+        int &$retryCount = 0,
     ): \Generator {
         if ($this->pdfInspector->isEncrypted($input->path) && ($input->pdfPassword === null || $input->pdfPassword === '')) {
             throw new PdfPasswordRequiredException;
@@ -364,7 +465,7 @@ final class TesseractDriver implements OcrDriver
             }
 
             $page = $this->scratchFiles->withWorkspace(
-                function (string $workspaceDir) use ($pdftoppm, $binary, $input, $options, $pageNumber, $dpi, &$warnings, &$qualityReport): OcrPageResult {
+                function (string $workspaceDir) use ($pdftoppm, $binary, $input, $options, $pageNumber, $dpi, &$warnings, &$qualityReport, &$retryCount): OcrPageResult {
                     $prefix = $workspaceDir.DIRECTORY_SEPARATOR.'page';
                     $safeDpi = max(72, min(600, $dpi));
                     $configuredMaxMp = max(1, $this->intConfig('ocr.limits.max_image_megapixels', 50));
@@ -451,7 +552,7 @@ final class TesseractDriver implements OcrDriver
 
                     $cacheHit = false;
 
-                    return $this->processImageFile($binary, $matches[0], 'image/png', $pageNumber, $options, $warnings, $cacheHit, $qualityReport);
+                    return $this->processImageFile($binary, $matches[0], 'image/png', $pageNumber, $options, $warnings, $cacheHit, $qualityReport, $retryCount);
                 },
             );
 
@@ -472,6 +573,7 @@ final class TesseractDriver implements OcrDriver
         array &$warnings,
         bool &$cacheHit,
         ?DocumentQualityReport &$qualityReport,
+        int &$retryCount = 0,
     ): OcrPageResult {
         $imageHash = hash_file('sha256', $imagePath);
         $safeHash = is_string($imageHash) ? $imageHash : '';
@@ -498,7 +600,7 @@ final class TesseractDriver implements OcrDriver
         $page = $this->scratchFiles->withLocalCopy(
             $imagePath,
             $extension,
-            function (string $workingPath) use ($binary, $mimeType, $pageNumber, $options, &$warnings, &$qualityReport): OcrPageResult {
+            function (string $workingPath) use ($binary, $mimeType, $pageNumber, $options, &$warnings, &$qualityReport, &$retryCount): OcrPageResult {
                 $info = @getimagesize($workingPath);
                 $widthPx = is_array($info) ? $info[0] : 1;
                 $heightPx = is_array($info) ? $info[1] : 1;
@@ -561,6 +663,36 @@ final class TesseractDriver implements OcrDriver
                 $parsed = $this->parseTsv($tsv, $ocrW, $ocrH, $pageNumber, $options->region);
 
                 $isBlank = $parsed->words === [] && ($pageQualityReport->inkCoverageRatio < 0.005);
+
+                $retryThreshold = $this->autoRetryThreshold();
+                if (
+                    ! $isBlank
+                    && $parsed->words !== []
+                    && $retryThreshold > 0.0
+                    && $parsed->averageConfidence < $retryThreshold
+                    && ($options->customOptions['disable_auto_retry'] ?? false) !== true
+                ) {
+                    $effectivePsm = max(0, min(13, $options->psm ?? $profileConfig['psm']));
+                    $retryPsm = match ($effectivePsm) {
+                        6 => 4,
+                        4 => 11,
+                        default => 6,
+                    };
+
+                    $retryCount++;
+                    $retryTsv = $this->runTesseractTsv($binary, $ocrPath, $options, $profileConfig['oem'], $retryPsm, $dpi);
+                    $retryParsed = $this->parseTsv($retryTsv, $ocrW, $ocrH, $pageNumber, $options->region);
+
+                    if ($retryParsed->averageConfidence > $parsed->averageConfidence) {
+                        $warnings[] = new OcrWarning(
+                            code: 'tesseract_auto_retried',
+                            message: "Retried page {$pageNumber} with PSM {$retryPsm} and improved confidence from ".round($parsed->averageConfidence, 3).' to '.round($retryParsed->averageConfidence, 3).'.',
+                            severity: 'info',
+                            page: $pageNumber,
+                        );
+                        $parsed = $retryParsed;
+                    }
+                }
 
                 $page = new OcrPageResult(
                     pageNumber: $parsed->pageNumber,
@@ -636,14 +768,16 @@ final class TesseractDriver implements OcrDriver
         $command[] = '--dpi';
         $command[] = (string) max(72, min(1200, $dpi));
 
-        if ($this->isSafeReadableOptionFile($options->userWordsPath)) {
+        $userWordsPath = $options->userWordsPath ?? $this->stringConfig('ocr.drivers.tesseract.user_words_path');
+        if ($this->isSafeReadableOptionFile($userWordsPath)) {
             $command[] = '--user-words';
-            $command[] = (string) $options->userWordsPath;
+            $command[] = (string) realpath((string) $userWordsPath);
         }
 
-        if ($this->isSafeReadableOptionFile($options->userPatternsPath)) {
+        $userPatternsPath = $options->userPatternsPath ?? $this->stringConfig('ocr.drivers.tesseract.user_patterns_path');
+        if ($this->isSafeReadableOptionFile($userPatternsPath)) {
             $command[] = '--user-patterns';
-            $command[] = (string) $options->userPatternsPath;
+            $command[] = (string) realpath((string) $userPatternsPath);
         }
 
         $command[] = 'tsv';
@@ -679,6 +813,14 @@ final class TesseractDriver implements OcrDriver
      */
     private function cropToRegion(string $imagePath, BoundingBox $region): ?array
     {
+        return $this->cropToRegionInto($imagePath, $region, dirname($imagePath).DIRECTORY_SEPARATOR.'region-crop.png');
+    }
+
+    /**
+     * @return array{path: string, width: int, height: int}|null
+     */
+    private function cropToRegionInto(string $imagePath, BoundingBox $region, string $outputPath): ?array
+    {
         if (! extension_loaded('gd')) {
             return null;
         }
@@ -689,6 +831,7 @@ final class TesseractDriver implements OcrDriver
         }
 
         $src = @imagecreatefromstring($bytes);
+        unset($bytes);
         if (! $src instanceof \GdImage) {
             return null;
         }
@@ -710,14 +853,13 @@ final class TesseractDriver implements OcrDriver
             return null;
         }
 
-        $cropPath = dirname($imagePath).DIRECTORY_SEPARATOR.'region-crop.png';
         try {
-            if (! imagepng($cropped, $cropPath, 6)) {
+            if (! imagepng($cropped, $outputPath, 6)) {
                 return null;
             }
 
             return [
-                'path' => $cropPath,
+                'path' => $outputPath,
                 'width' => imagesx($cropped),
                 'height' => imagesy($cropped),
             ];
@@ -804,10 +946,75 @@ final class TesseractDriver implements OcrDriver
 
     private function isSafeReadableOptionFile(?string $path): bool
     {
-        return $path !== null
-            && $path !== ''
-            && ! str_starts_with($path, '-')
-            && $this->isReadableFile($path);
+        if ($path === null || $path === '' || str_contains($path, "\0") || str_starts_with($path, '-')) {
+            return false;
+        }
+
+        $resolved = realpath($path);
+        if ($resolved === false || str_starts_with($resolved, '-') || ! $this->isReadableFile($resolved)) {
+            return false;
+        }
+
+        $size = @filesize($resolved);
+
+        return is_int($size) && $size > 0 && $size <= 10 * 1024 * 1024;
+    }
+
+    private function autoRetryThreshold(): float
+    {
+        if (! function_exists('config')) {
+            return 0.55;
+        }
+
+        $raw = config('ocr.drivers.tesseract.auto_retry_threshold', 0.55);
+
+        return is_int($raw) || is_float($raw) || is_numeric($raw)
+            ? max(0.0, min(1.0, (float) $raw))
+            : 0.55;
+    }
+
+    private function stringConfig(string $key): ?string
+    {
+        if (! function_exists('config')) {
+            return null;
+        }
+
+        $value = config($key);
+        if (! is_string($value)) {
+            return null;
+        }
+
+        $trimmed = trim($value);
+
+        return $trimmed !== '' ? $trimmed : null;
+    }
+
+    private function normalizeComparableText(string $text): string
+    {
+        return mb_strtolower(trim((string) preg_replace('/\s+/u', ' ', $text)), 'UTF-8');
+    }
+
+    private function computeTextSimilarity(string $a, string $b): float
+    {
+        $tokensA = array_values(array_unique(preg_split('/\s+/u', $a) ?: []));
+        $tokensB = array_values(array_unique(preg_split('/\s+/u', $b) ?: []));
+
+        if ($tokensA === [] || $tokensB === []) {
+            return 0.0;
+        }
+
+        $intersection = count(array_intersect($tokensA, $tokensB));
+        $union = count(array_unique([...$tokensA, ...$tokensB]));
+        $jaccard = $union > 0 ? $intersection / $union : 0.0;
+
+        if (mb_strlen($a, 'UTF-8') <= 2000 && mb_strlen($b, 'UTF-8') <= 2000) {
+            $percent = 0.0;
+            similar_text($a, $b, $percent);
+
+            return round(max($jaccard, $percent / 100.0), 4);
+        }
+
+        return round($jaccard, 4);
     }
 
     private function isReadableFile(string $path): bool
