@@ -142,7 +142,7 @@ const liveAnnouncement = computed<string>(() => {
       <p v-if="activeEntry?.raw_text" class="ocr-source-raw ocr-mono">
         {{ activeEntry.raw_text }}
       </p>
-      <p v-else-if="activeField && activeEntry && !activeEntry.bbox" class="ocr-source-note ocr-muted">
+      <p v-if="activeField && activeEntry && !activeEntry.bbox" class="ocr-source-note ocr-muted">
         Recorded without bounding box coordinates ({{ sourceLabel }}).
       </p>
       <p v-else-if="activeField && !activeEntry" class="ocr-source-note ocr-muted">

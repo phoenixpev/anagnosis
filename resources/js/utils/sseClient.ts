@@ -186,6 +186,14 @@ export interface SsePostOptions<TEvent> {
   onRawEvent?: (message: RawSseMessage) => void;
 }
 
+function createAbortError(signal?: AbortSignal): DOMException {
+  if (signal?.reason instanceof DOMException && signal.reason.name === 'AbortError') {
+    return signal.reason;
+  }
+
+  return new DOMException('Stream aborted.', 'AbortError');
+}
+
 export async function streamSsePost<TEvent = RawSseMessage>(
   url: string,
   body: unknown,
@@ -236,6 +244,41 @@ export async function streamSsePost<TEvent = RawSseMessage>(
   const reader = response.body.getReader();
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
+  let abortedBySignal = false;
+  let cancelPromise: Promise<void> | null = null;
+
+  const cancelReader = (): Promise<void> => {
+    if (cancelPromise === null) {
+      try {
+        cancelPromise = Promise.resolve(reader.cancel()).catch(() => {
+          // Ignore cancel errors after stream completion or abort.
+        });
+      } catch {
+        cancelPromise = Promise.resolve();
+      }
+    }
+    return cancelPromise;
+  };
+
+  const onAbort = (): void => {
+    abortedBySignal = true;
+    void cancelReader();
+  };
+
+  const throwIfAborted = (): void => {
+    if (abortedBySignal || options.signal?.aborted) {
+      throw createAbortError(options.signal);
+    }
+  };
+
+  if (options.signal !== undefined) {
+    if (options.signal.aborted) {
+      await cancelReader();
+      reader.releaseLock();
+      throw createAbortError(options.signal);
+    }
+    options.signal.addEventListener('abort', onAbort, { once: true });
+  }
 
   const dispatchMessage = (message: RawSseMessage): void => {
     options.onRawEvent?.(message);
@@ -249,7 +292,9 @@ export async function streamSsePost<TEvent = RawSseMessage>(
 
   try {
     for (;;) {
+      throwIfAborted();
       const { value, done } = await reader.read();
+      throwIfAborted();
 
       if (done) {
         buffer += decoder.decode();
@@ -262,6 +307,7 @@ export async function streamSsePost<TEvent = RawSseMessage>(
 
       for (const message of events) {
         dispatchMessage(message);
+        throwIfAborted();
       }
     }
 
@@ -271,14 +317,12 @@ export async function streamSsePost<TEvent = RawSseMessage>(
       const parsed = parseSingleBlock(trailing);
       if (parsed !== null) {
         dispatchMessage(parsed);
+        throwIfAborted();
       }
     }
   } finally {
-    try {
-      await reader.cancel();
-    } catch {
-      // Ignore cancel errors after stream completion or abort.
-    }
+    options.signal?.removeEventListener('abort', onAbort);
+    await cancelReader();
     reader.releaseLock();
   }
 }

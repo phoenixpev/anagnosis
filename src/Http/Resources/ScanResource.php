@@ -16,6 +16,9 @@ final class ScanResource extends JsonResource
 {
     public static $wrap = null;
 
+    // Prevent JsonResource::removeMissingValues() from re-indexing numeric page keys (e.g. preview_urls["1"]).
+    public bool $preserveKeys = true;
+
     /**
      * @return array<string, mixed>
      */

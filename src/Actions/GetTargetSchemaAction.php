@@ -40,7 +40,8 @@ final class GetTargetSchemaAction
         return [
             ...$schema,
             'can_create' => $canCreate,
-            'can_update' => $target->isAuthorized($user, null, 'update'),
+            // No model instance exists at schema-fetch time; per-record 'update' is enforced on validate/commit.
+            'can_update' => $canCreate,
         ];
     }
 }

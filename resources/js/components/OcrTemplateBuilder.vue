@@ -798,6 +798,7 @@ onBeforeUnmount(() => {
           type="file"
           accept="application/json,.json"
           class="ocr-sr-only"
+          aria-label="Import template pack JSON file"
           @change="handleImportFile"
         />
         <button

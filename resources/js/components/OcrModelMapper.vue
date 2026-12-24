@@ -73,6 +73,8 @@ const errorJumpIndex = shallowRef<number>(0);
 const relationQueries = ref<Record<string, string>>({});
 const undoStatusMessage = shallowRef<string | null>(null);
 const lastAnnouncedError = shallowRef<string>('');
+const schemaError = shallowRef<string | null>(null);
+let schemaRequestId = 0;
 
 const schema = computed(() => mapper.schema.value);
 const fields = computed(() => schema.value?.fields ?? []);
@@ -133,10 +135,37 @@ const canCommit = computed<boolean>(
     (!needsWarningAck.value || warningsAcknowledged.value),
 );
 
+function hasExtractedFields(): boolean {
+  const extracted = scan?.result?.extracted_fields;
+  return extracted !== undefined && Object.keys(extracted).length > 0;
+}
+
+async function loadTargetSchema(): Promise<void> {
+  const requestId = ++schemaRequestId;
+  schemaError.value = null;
+  if (!targetKey) {
+    return;
+  }
+
+  const loaded = await mapper.loadSchema();
+  if (requestId !== schemaRequestId) {
+    return;
+  }
+
+  if (loaded === null) {
+    schemaError.value = mapper.error.value;
+    return;
+  }
+
+  if (hasExtractedFields()) {
+    void mapper.validateAll();
+  }
+}
+
 watch(
   () => targetKey,
   () => {
-    void mapper.loadSchema();
+    void loadTargetSchema();
   },
   { immediate: true },
 );
@@ -148,7 +177,9 @@ watch(
     const extracted = scan?.result?.extracted_fields;
     if (extracted && Object.keys(extracted).length > 0) {
       mapper.setValues({ ...extracted });
-      void mapper.validateAll();
+      if (schema.value !== null && !mapper.isLoadingSchema.value && schemaError.value === null) {
+        void mapper.validateAll();
+      }
     }
   },
   { immediate: true },
@@ -485,7 +516,7 @@ defineExpose({
 
     <!-- Empty / missing schema -->
     <div v-else-if="!schema" class="ocr-mapper-empty ocr-muted">
-      {{ mapper.error.value ?? `No schema available for target "${targetKey}".` }}
+      {{ schemaError ?? mapper.error.value ?? `No schema available for target "${targetKey}".` }}
     </div>
 
     <div v-else class="ocr-mapper-body">
@@ -546,11 +577,11 @@ defineExpose({
 
       <!-- General API error -->
       <div
-        v-if="mapper.error.value && errorEntries.length === 0"
+        v-if="(schemaError ?? mapper.error.value) && errorEntries.length === 0"
         class="ocr-banner ocr-severity-error"
         role="alert"
       >
-        {{ mapper.error.value }}
+        {{ schemaError ?? mapper.error.value }}
       </div>
 
       <!-- Allowlisted Target Fields -->

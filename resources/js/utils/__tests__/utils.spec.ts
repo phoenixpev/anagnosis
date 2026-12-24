@@ -219,6 +219,20 @@ describe('piiScanner', () => {
       expect(findings).toHaveLength(1);
       expect(findings[0]?.type).toBe('payment_card');
     });
+
+    it('suppresses false-positive phone matches on invalid IBANs while still detecting trailing phones and cards under non-IBAN prefixes', () => {
+      expect(scanPii('GB83 WEST 1234 5698 7654 32')).toEqual([]);
+
+      const trailingPhone = scanPii('GB83 WEST 1234 5698 7654 32 Tel: +44 20 7946 0958');
+      expect(trailingPhone).toHaveLength(1);
+      expect(trailingPhone[0]?.type).toBe('phone');
+      expect(trailingPhone[0]?.match_preview).toBe('+44***958');
+
+      const cardUnderNonIbanPrefix = scanPii('XX12 4242 4242 4242 4242');
+      expect(cardUnderNonIbanPrefix).toHaveLength(1);
+      expect(cardUnderNonIbanPrefix[0]?.type).toBe('payment_card');
+      expect(cardUnderNonIbanPrefix[0]?.match_preview).toBe('**** **** **** 4242');
+    });
   });
 
   describe('scanWordsForPii', () => {
