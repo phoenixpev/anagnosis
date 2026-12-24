@@ -615,16 +615,16 @@ function handleSwitchReviewer(): void {
           // reloadLatest() (GET /ocr/extractions/{id} is owner-scoped and 404s for non-owner reviewers),
           // and keep preserveState: true so OcrBatchInbox does not remount and fire an owner-scoped
           // heartbeat 404 while preserving the in-region reviewer switch status notice.
-          const pageProps = isPlainRecord(page.props) ? page.props : {}
-          const rawBatches = pageProps['batches']
+          const nextProps: Record<string, unknown> = isPlainRecord(page.props) ? page.props : {}
+          const rawBatches = nextProps['batches']
           const nextBatches = isBatchList(rawBatches) ? rawBatches : localBatches.value
-          const rawActiveBatchId = pageProps['activeBatchId']
+          const rawActiveBatchId = nextProps['activeBatchId']
           const preferredBatchId =
             typeof rawActiveBatchId === 'string' || rawActiveBatchId === null
               ? rawActiveBatchId
               : selectedBatchId.value
           const nextSelectedBatchId = resolveSelectedBatchId(nextBatches, preferredBatchId)
-          const rawExtractions = pageProps['extractions']
+          const rawExtractions = nextProps['extractions']
           const nextExtractions = isExtractionList(rawExtractions)
             ? rawExtractions
             : localExtractions.value
