@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Phoenixpev\Anagnosis\Pipeline;
 
+use Illuminate\Container\Container as ActiveContainer;
 use Illuminate\Contracts\Container\Container;
 use Illuminate\Pipeline\Pipeline;
 use Phoenixpev\Anagnosis\Contracts\PreProcessStage;
@@ -18,7 +19,7 @@ use Phoenixpev\Anagnosis\Pipeline\Profiles\ProfileRegistry;
 final class PreProcessPipeline
 {
     public function __construct(
-        private readonly ?Container $container = null,
+        ?Container $container = null,
         private readonly ProfileRegistry $profiles = new ProfileRegistry,
     ) {}
 
@@ -33,7 +34,7 @@ final class PreProcessPipeline
             return $context;
         }
 
-        $pipeline = new Pipeline($this->container);
+        $pipeline = new Pipeline(ActiveContainer::getInstance());
 
         /** @var PageImageContext $result */
         $result = $pipeline

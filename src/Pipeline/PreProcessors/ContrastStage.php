@@ -38,6 +38,7 @@ final class ContrastStage implements PreProcessStage
         }
 
         $image = @imagecreatefromstring($bytes);
+        unset($bytes);
         if (! $image instanceof \GdImage) {
             return $next($context->withStage('contrast', ['applied' => false, 'reason' => 'decode_failed']));
         }

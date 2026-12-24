@@ -28,6 +28,7 @@ use Phoenixpev\Anagnosis\Exceptions\PdfPasswordRequiredException;
 use Phoenixpev\Anagnosis\Pdf\PurePhpPdfInspector;
 use Phoenixpev\Anagnosis\Storage\BinaryLocator;
 use Phoenixpev\Anagnosis\Storage\ScratchFileManager;
+use Phoenixpev\Anagnosis\Support\LogRedactor;
 use Symfony\Component\Process\Exception\ProcessFailedException;
 use Symfony\Component\Process\Exception\ProcessTimedOutException;
 use Symfony\Component\Process\Process;
@@ -78,10 +79,10 @@ final class PdfNativeDriver implements OcrDriver
     public function scanPages(OcrDocumentInput $input, OcrOptions $options): \Generator
     {
         $warnings = [];
-        $pages = $this->extractPagesInternal($input, $options, $warnings);
+        $index = 0;
 
-        foreach ($pages as $index => $page) {
-            yield $index => $page;
+        foreach ($this->streamPagesInternal($input, $options, $warnings) as $page) {
+            yield $index++ => $page;
         }
     }
 
@@ -89,7 +90,11 @@ final class PdfNativeDriver implements OcrDriver
     {
         $startedAt = hrtime(true);
         $warnings = [];
-        $pages = $this->extractPagesInternal($input, $options, $warnings);
+        $pages = [];
+
+        foreach ($this->streamPagesInternal($input, $options, $warnings) as $page) {
+            $pages[] = $page;
+        }
 
         $text = implode("\n\n", array_map(static fn (OcrPageResult $p): string => $p->text(), $pages));
         $avgConf = 0.0;
@@ -121,9 +126,9 @@ final class PdfNativeDriver implements OcrDriver
 
     /**
      * @param  list<OcrWarning>  $warnings
-     * @return list<OcrPageResult>
+     * @return \Generator<int, OcrPageResult>
      */
-    private function extractPagesInternal(OcrDocumentInput $input, OcrOptions $options, array &$warnings): array
+    private function streamPagesInternal(OcrDocumentInput $input, OcrOptions $options, array &$warnings): \Generator
     {
         if ($this->inspector->isEncrypted($input->path) && ($input->pdfPassword === null || $input->pdfPassword === '')) {
             throw new PdfPasswordRequiredException;
@@ -132,7 +137,9 @@ final class PdfNativeDriver implements OcrDriver
         $mode = $options->pdfTextLayerMode;
 
         if ($mode === PdfTextLayerMode::Force) {
-            return $this->rasterizeAndOcrAllPages($input, $options, $warnings);
+            yield from $this->streamRasterizedPages($input, $options, $warnings);
+
+            return;
         }
 
         if ($mode === PdfTextLayerMode::Redo) {
@@ -143,7 +150,9 @@ final class PdfNativeDriver implements OcrDriver
                     severity: 'info',
                 );
 
-                return $this->rasterizeAndOcrAllPages($input, $options, $warnings);
+                yield from $this->streamRasterizedPages($input, $options, $warnings);
+
+                return;
             }
 
             $warnings[] = new OcrWarning(
@@ -153,7 +162,7 @@ final class PdfNativeDriver implements OcrDriver
             );
         }
 
-        // Skip mode: extract existing native text layer first, rasterizing only empty pages when tools exist.
+        // Skip mode: extract existing native text layer first, rasterizing only empty pages lazily when tools exist.
         $pdftotext = $this->pdftotextBinary();
         if ($pdftotext !== null) {
             $pages = $this->extractWithPdftotext($pdftotext, $input, $options, $warnings);
@@ -166,7 +175,7 @@ final class PdfNativeDriver implements OcrDriver
             $pages = $this->extractWithPurePhp($input, $options, $warnings);
         }
 
-        return $this->fillEmptyPagesWithFallback($pages, $input, $options, $warnings);
+        yield from $this->streamWithEmptyPageFallback($pages, $input, $options, $warnings);
     }
 
     /**
@@ -175,7 +184,14 @@ final class PdfNativeDriver implements OcrDriver
      */
     private function extractWithPdftotext(string $binary, OcrDocumentInput $input, OcrOptions $options, array &$warnings): array
     {
-        $args = [$binary, '-bbox-layout', '-enc', 'UTF-8'];
+        $effectiveMaxPages = $this->effectiveMaxPages($options);
+        $args = [
+            $binary,
+            '-bbox-layout',
+            '-enc', 'UTF-8',
+            '-f', '1',
+            '-l', (string) $effectiveMaxPages,
+        ];
 
         if ($input->pdfPassword !== null && $input->pdfPassword !== '') {
             $args[] = '-upw';
@@ -248,6 +264,7 @@ final class PdfNativeDriver implements OcrDriver
 
         $pages = [];
         $pageNumber = 1;
+        $effectiveMaxPages = $this->effectiveMaxPages($options);
 
         foreach ($pageNodes as $pageNode) {
             if (! $pageNode instanceof \DOMElement) {
@@ -360,7 +377,7 @@ final class PdfNativeDriver implements OcrDriver
 
             $pageNumber++;
 
-            if ($options->maxPages !== null && count($pages) >= $options->maxPages) {
+            if (count($pages) >= $effectiveMaxPages) {
                 break;
             }
         }
@@ -376,6 +393,7 @@ final class PdfNativeDriver implements OcrDriver
     {
         $rawPages = $this->inspector->extractPages($input->path);
         $pages = [];
+        $effectiveMaxPages = $this->effectiveMaxPages($options);
 
         foreach ($rawPages as $rawPage) {
             $pageNumber = $rawPage['page_number'];
@@ -396,7 +414,7 @@ final class PdfNativeDriver implements OcrDriver
                 $pages[] = $this->buildSyntheticTextPage($pageNumber, $text);
             }
 
-            if ($options->maxPages !== null && count($pages) >= $options->maxPages) {
+            if (count($pages) >= $effectiveMaxPages) {
                 break;
             }
         }
@@ -415,51 +433,49 @@ final class PdfNativeDriver implements OcrDriver
     /**
      * @param  list<OcrPageResult>  $pages
      * @param  list<OcrWarning>  $warnings
-     * @return list<OcrPageResult>
+     * @return \Generator<int, OcrPageResult>
      */
-    private function fillEmptyPagesWithFallback(
+    private function streamWithEmptyPageFallback(
         array $pages,
         OcrDocumentInput $input,
         OcrOptions $options,
         array &$warnings,
-    ): array {
+    ): \Generator {
         $pdftoppm = $this->pdftoppmBinary();
+        $fallbackDriver = $this->fallbackDriver;
         $canFallback = $pdftoppm !== null
-            && $this->fallbackDriver !== null
-            && $this->fallbackDriver->capabilities()->available;
+            && $fallbackDriver !== null
+            && $fallbackDriver->capabilities()->available;
 
-        $resolved = [];
-        foreach ($pages as $page) {
+        foreach ($pages as $index => $page) {
             if ($page->words !== []) {
-                $resolved[] = $page;
+                yield $index => $page;
 
                 continue;
             }
 
-            if (! $canFallback) {
+            if (! $canFallback || $pdftoppm === null || $fallbackDriver === null) {
                 $warnings[] = new OcrWarning(
                     code: 'native_text_empty_fallback_unavailable',
                     message: "Page {$page->pageNumber} contains no native text layer and no raster OCR fallback is available.",
                     severity: 'warning',
                     page: $page->pageNumber,
                 );
-                $resolved[] = $page;
+                yield $index => $page;
 
                 continue;
             }
 
-            $ocrPage = $this->rasterizeSinglePageAndOcr($pdftoppm, $this->fallbackDriver, $input, $options, $page->pageNumber);
-            $resolved[] = $ocrPage ?? $page;
+            $ocrPage = $this->rasterizeSinglePageAndOcr($pdftoppm, $fallbackDriver, $input, $options, $page->pageNumber, $warnings);
+            yield $index => $ocrPage ?? $page;
         }
-
-        return $resolved;
     }
 
     /**
      * @param  list<OcrWarning>  $warnings
-     * @return list<OcrPageResult>
+     * @return \Generator<int, OcrPageResult>
      */
-    private function rasterizeAndOcrAllPages(OcrDocumentInput $input, OcrOptions $options, array &$warnings): array
+    private function streamRasterizedPages(OcrDocumentInput $input, OcrOptions $options, array &$warnings): \Generator
     {
         $pdftoppm = $this->pdftoppmBinary();
         if ($pdftoppm === null) {
@@ -474,15 +490,15 @@ final class PdfNativeDriver implements OcrDriver
         }
 
         $totalPages = max(1, $this->inspector->pageCount($input->path));
-        $maxPages = $options->maxPages ?? $this->maxPdfPages();
-        $pages = [];
+        $maxPages = $this->effectiveMaxPages($options);
+        $yielded = 0;
 
         for ($pageNumber = 1; $pageNumber <= $totalPages; $pageNumber++) {
             if ($options->pageNumbers !== [] && ! in_array($pageNumber, $options->pageNumbers, true)) {
                 continue;
             }
 
-            if (count($pages) >= $maxPages) {
+            if ($yielded >= $maxPages) {
                 $warnings[] = new OcrWarning(
                     code: 'pdf_page_limit_reached',
                     message: "Stopped rasterizing PDF after {$maxPages} pages.",
@@ -491,32 +507,41 @@ final class PdfNativeDriver implements OcrDriver
                 break;
             }
 
-            $ocrPage = $this->rasterizeSinglePageAndOcr($pdftoppm, $this->fallbackDriver, $input, $options, $pageNumber);
+            $ocrPage = $this->rasterizeSinglePageAndOcr($pdftoppm, $this->fallbackDriver, $input, $options, $pageNumber, $warnings);
             if ($ocrPage !== null) {
-                $pages[] = $ocrPage;
+                yield $yielded++ => $ocrPage;
             }
         }
-
-        return $pages;
     }
 
+    /**
+     * @param  list<OcrWarning>  $warnings
+     */
     private function rasterizeSinglePageAndOcr(
         string $pdftoppm,
         OcrDriver $fallbackDriver,
         OcrDocumentInput $input,
         OcrOptions $options,
         int $pageNumber,
+        array &$warnings,
     ): ?OcrPageResult {
         $dpi = $options->dpi ?? 300;
+        $safeDpi = max(72, min(600, $dpi));
+        $configuredMaxMp = $this->maxImageMegapixels();
+        $maxMp = max(1, min($configuredMaxMp, $options->maxMegapixels ?? $configuredMaxMp));
+        $maxSide = max(1, (int) floor(sqrt($maxMp * 1_000_000.0)));
+        $scaleTo = min($maxSide, max(1000, (int) round(($safeDpi / 72.0) * 792.0)));
 
         return $this->scratchFiles->withWorkspace(
-            function (string $workspaceDir) use ($pdftoppm, $fallbackDriver, $input, $options, $pageNumber, $dpi): ?OcrPageResult {
+            function (string $workspaceDir) use ($pdftoppm, $fallbackDriver, $input, $options, $pageNumber, $safeDpi, $scaleTo, &$warnings): ?OcrPageResult {
                 $prefix = $workspaceDir.DIRECTORY_SEPARATOR.'page';
                 $args = [
                     $pdftoppm,
                     '-png',
                     '-r',
-                    (string) max(72, min(600, $dpi)),
+                    (string) $safeDpi,
+                    '-scale-to',
+                    (string) $scaleTo,
                     '-f',
                     (string) $pageNumber,
                     '-l',
@@ -536,12 +561,42 @@ final class PdfNativeDriver implements OcrDriver
 
                 try {
                     $process->mustRun();
-                } catch (ProcessFailedException|ProcessTimedOutException) {
+                } catch (ProcessTimedOutException) {
+                    $warnings[] = new OcrWarning(
+                        code: 'pdftoppm_timeout',
+                        message: "Timed out while rasterizing PDF page {$pageNumber} with pdftoppm.",
+                        severity: 'warning',
+                        page: $pageNumber,
+                    );
+
+                    return null;
+                } catch (ProcessFailedException $exception) {
+                    $stderr = mb_substr(trim($exception->getProcess()->getErrorOutput()), 0, 500, 'UTF-8');
+                    $context = ['exit_code' => $exception->getProcess()->getExitCode()];
+                    if ($stderr !== '') {
+                        $context['stderr'] = (new LogRedactor)->redactString($stderr);
+                    }
+
+                    $warnings[] = new OcrWarning(
+                        code: 'pdftoppm_failed',
+                        message: "Failed to rasterize PDF page {$pageNumber} with pdftoppm.",
+                        severity: 'warning',
+                        page: $pageNumber,
+                        context: $context,
+                    );
+
                     return null;
                 }
 
                 $matches = glob($prefix.'*.png');
                 if (! is_array($matches) || $matches === []) {
+                    $warnings[] = new OcrWarning(
+                        code: 'pdftoppm_empty_output',
+                        message: "Poppler pdftoppm produced no image output for PDF page {$pageNumber}.",
+                        severity: 'warning',
+                        page: $pageNumber,
+                    );
+
                     return null;
                 }
 
@@ -555,7 +610,7 @@ final class PdfNativeDriver implements OcrDriver
                     profile: $options->profile,
                     languages: $options->languages,
                     pdfTextLayerMode: PdfTextLayerMode::Skip,
-                    dpi: $dpi,
+                    dpi: $safeDpi,
                     oem: $options->oem,
                     psm: $options->psm,
                     useCache: $options->useCache,
@@ -569,6 +624,13 @@ final class PdfNativeDriver implements OcrDriver
                 $first = $result->pages[0] ?? null;
 
                 if ($first === null) {
+                    $warnings[] = new OcrWarning(
+                        code: 'fallback_ocr_empty',
+                        message: "Fallback OCR driver returned no page output for PDF page {$pageNumber}.",
+                        severity: 'warning',
+                        page: $pageNumber,
+                    );
+
                     return null;
                 }
 
@@ -696,6 +758,16 @@ final class PdfNativeDriver implements OcrDriver
         return is_int($configured) || is_numeric($configured) ? max(1, (int) $configured) : 60;
     }
 
+    private function effectiveMaxPages(OcrOptions $options): int
+    {
+        $configured = $this->maxPdfPages();
+        if ($options->maxPages !== null && $options->maxPages > 0) {
+            return min($configured, $options->maxPages);
+        }
+
+        return $configured;
+    }
+
     private function maxPdfPages(): int
     {
         if (! function_exists('config')) {
@@ -703,6 +775,17 @@ final class PdfNativeDriver implements OcrDriver
         }
 
         $configured = config('ocr.limits.max_pdf_pages', 50);
+
+        return is_int($configured) || is_numeric($configured) ? max(1, (int) $configured) : 50;
+    }
+
+    private function maxImageMegapixels(): int
+    {
+        if (! function_exists('config')) {
+            return 50;
+        }
+
+        $configured = config('ocr.limits.max_image_megapixels', 50);
 
         return is_int($configured) || is_numeric($configured) ? max(1, (int) $configured) : 50;
     }

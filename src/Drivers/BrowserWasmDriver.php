@@ -86,7 +86,15 @@ final class BrowserWasmDriver implements OcrDriver
         if ($raw instanceof OcrResult) {
             $result = $raw;
         } elseif (is_string($raw)) {
-            $decoded = json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
+            try {
+                $decoded = json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
+            } catch (\JsonException $exception) {
+                throw new UnsupportedFormatException(
+                    'The browser_result payload contains invalid JSON.',
+                    'application/json',
+                    previous: $exception,
+                );
+            }
             if (! is_array($decoded)) {
                 throw new UnsupportedFormatException('The browser_result JSON payload must decode to an object.');
             }

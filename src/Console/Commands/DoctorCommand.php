@@ -5,15 +5,18 @@ declare(strict_types=1);
 namespace Phoenixpev\Anagnosis\Console\Commands;
 
 use Illuminate\Console\Command;
+use Illuminate\Contracts\Cache\Factory as CacheFactory;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Phoenixpev\Anagnosis\Ai\OcrAiManager;
 use Phoenixpev\Anagnosis\OcrManager;
 use Phoenixpev\Anagnosis\Storage\BinaryLocator;
 use Phoenixpev\Anagnosis\Storage\ScratchFileManager;
+use Phoenixpev\Anagnosis\Support\CircuitBreaker;
 use Phoenixpev\Anagnosis\Support\OcrSchema;
 
 /**
- * Inspects PHP runtime, extensions, optional OCR binaries, drivers, stores, and AI status.
+ * Inspects PHP runtime, extensions, optional OCR binaries, drivers, stores, circuit breakers, and AI status.
  */
 final class DoctorCommand extends Command
 {
@@ -26,6 +29,7 @@ final class DoctorCommand extends Command
         OcrAiManager $aiManager,
         BinaryLocator $binaryLocator,
         ScratchFileManager $scratchFiles,
+        CacheFactory $cacheFactory,
     ): int {
         $this->components->info('Anagnosis OCR Environment Diagnostics');
 
@@ -68,8 +72,9 @@ final class DoctorCommand extends Command
         $this->table(['Binary', 'Resolved Path', 'Install Hint'], $binRows);
 
         $this->components->info('OCR Drivers');
+        $capabilities = $ocrManager->capabilities();
         $driverRows = [];
-        foreach ($ocrManager->capabilities() as $name => $cap) {
+        foreach ($capabilities as $name => $cap) {
             $driverRows[] = [
                 $name,
                 $cap['available'] ? 'available' : 'unavailable',
@@ -79,11 +84,24 @@ final class DoctorCommand extends Command
         }
         $this->table(['Driver', 'Status', 'Locality', 'Notes'], $driverRows);
 
+        $defaultDriver = $ocrManager->defaultDriver();
+        $defaultDriverAvailable = (bool) ($capabilities[$defaultDriver]['available'] ?? false);
+        $scratchPath = $scratchFiles->resolveBasePath();
+        $scratchWritable = $this->isScratchWritable($scratchPath);
+
         $languages = $ocrManager->installedLanguages();
-        $this->line('Default Driver: '.$ocrManager->defaultDriver());
+        $this->line(sprintf('Default Driver: %s [%s]', $defaultDriver, $defaultDriverAvailable ? 'OK' : 'UNAVAILABLE'));
         $this->line('Default Profile: '.$ocrManager->defaultProfile()->value);
         $this->line('Installed Languages: '.implode(', ', $languages));
-        $this->line('Scratch Path: '.$scratchFiles->resolveBasePath());
+        $this->line(sprintf('Scratch Path: %s [%s]', $scratchPath, $scratchWritable ? 'writable' : 'NOT WRITABLE'));
+
+        if (! $defaultDriverAvailable) {
+            $this->components->error("Default OCR driver [{$defaultDriver}] is unavailable.");
+        }
+
+        if (! $scratchWritable) {
+            $this->components->error("Scratch path [{$scratchPath}] is not writable.");
+        }
 
         $aiProvider = $aiManager->defaultProviderKey();
         if ($aiProvider === null) {
@@ -99,7 +117,18 @@ final class DoctorCommand extends Command
         }
 
         $this->newLine();
+        $this->components->info('Circuit Breakers');
+        $openBreakers = $this->reportCircuitBreakers($cacheFactory, $aiManager);
+        if ($openBreakers > 0) {
+            $this->components->warn("{$openBreakers} circuit breaker(s) are currently open.");
+        }
+
+        $this->newLine();
         $this->components->info('Optional Database Tiers');
+        $dbReachable = $this->isDatabaseReachable();
+        if (! $dbReachable) {
+            $this->components->warn('Database connection is unreachable; table status could not be verified.');
+        }
         $tierRows = [];
         foreach ([
             'ocr_templates' => 'Tier 2 (Templates)',
@@ -108,11 +137,111 @@ final class DoctorCommand extends Command
             'ocr_extractions' => 'Tier 3 (Extractions)',
             'ocr_audit_logs' => 'Tier 4 (Compliance Audit Logs)',
         ] as $table => $tier) {
-            $tierRows[] = [$table, $tier, $this->hasTable($table) ? 'migrated' : 'not migrated'];
+            $status = $dbReachable
+                ? ($this->hasTable($table) ? 'migrated' : 'not migrated')
+                : 'unreachable';
+            $tierRows[] = [$table, $tier, $status];
         }
         $this->table(['Table', 'Tier', 'Status'], $tierRows);
 
-        return $phpOk && extension_loaded('fileinfo') ? self::SUCCESS : self::FAILURE;
+        $healthy = $phpOk
+            && extension_loaded('fileinfo')
+            && $defaultDriverAvailable
+            && $scratchWritable;
+
+        return $healthy ? self::SUCCESS : self::FAILURE;
+    }
+
+    private function isScratchWritable(string $scratchPath): bool
+    {
+        $probeDir = $scratchPath;
+        while (! is_dir($probeDir)) {
+            $parent = dirname($probeDir);
+            if ($parent === $probeDir) {
+                return false;
+            }
+            $probeDir = $parent;
+        }
+
+        $probeFile = rtrim($probeDir, '\\/').DIRECTORY_SEPARATOR.'.anagnosis-doctor-'.bin2hex(random_bytes(6));
+        $handle = @fopen($probeFile, 'xb');
+        if ($handle === false) {
+            return false;
+        }
+
+        fclose($handle);
+        @unlink($probeFile);
+
+        return true;
+    }
+
+    private function reportCircuitBreakers(CacheFactory $cacheFactory, OcrAiManager $aiManager): int
+    {
+        $storeName = config('ocr.workspace.cache_store');
+        $prefixRaw = config('ocr.workspace.cache_prefix', 'anagnosis');
+        $prefix = is_string($prefixRaw) && $prefixRaw !== '' ? $prefixRaw : 'anagnosis';
+
+        try {
+            $cache = $cacheFactory->store(is_string($storeName) && $storeName !== '' ? $storeName : null);
+            $breaker = new CircuitBreaker($cache, prefix: $prefix);
+        } catch (\Throwable) {
+            $this->line('Cache store unavailable; circuit breaker states could not be inspected.');
+
+            return 0;
+        }
+
+        $configuredProviders = config('ocr.ai.providers', []);
+        $keys = ['remote_http'];
+        if (is_array($configuredProviders)) {
+            foreach (array_keys($configuredProviders) as $key) {
+                if (is_string($key) && $key !== '') {
+                    $keys[] = $key;
+                }
+            }
+        }
+        foreach ([$aiManager->defaultProviderKey(), $aiManager->fallbackProviderKey(), ...$aiManager->availableProviders()] as $key) {
+            if (is_string($key) && $key !== '') {
+                $keys[] = $key;
+            }
+        }
+
+        $rows = [];
+        $openCount = 0;
+        foreach (array_values(array_unique($keys)) as $key) {
+            $state = $breaker->state($key);
+            if ($state['status'] === 'open') {
+                $openCount++;
+            }
+            if ($state['status'] !== 'closed' || $state['failures'] > 0) {
+                $rows[] = [
+                    $key,
+                    $state['status'],
+                    (string) $state['failures'],
+                    $state['opened_until'] !== null ? gmdate('Y-m-d\TH:i:s\Z', $state['opened_until']) : '-',
+                ];
+            }
+        }
+
+        if ($rows === []) {
+            $this->line('All circuit breakers are closed.');
+
+            return 0;
+        }
+
+        $this->table(['Key', 'State', 'Failures', 'Opened Until'], $rows);
+
+        return $openCount;
+    }
+
+    private function isDatabaseReachable(): bool
+    {
+        try {
+            DB::connection(OcrSchema::connection())->getPdo();
+
+            return true;
+        } catch (\Throwable) {
+            return false;
+        }
     }
 
     private function hasTable(string $table): bool

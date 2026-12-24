@@ -19,9 +19,36 @@ use Phoenixpev\Anagnosis\Models\OcrDocument;
  */
 final class DatabaseWorkspaceStore implements WorkspaceStore
 {
+    /** @var list<string> */
+    private const array COLUMN_KEYS = [
+        'scanId',
+        'ownerType',
+        'ownerId',
+        'originalFilename',
+        'mimeType',
+        'fileHash',
+        'disk',
+        'originalPath',
+        'redactedPath',
+        'searchablePdfPath',
+        'pageCount',
+        'retentionPolicy',
+    ];
+
+    /** @var array<string, bool> */
+    private array $documentsTableCache = [];
+
     public function __construct(
         private readonly CacheWorkspaceStore $previewStore,
     ) {}
+
+    /**
+     * Reset per-connection table existence cache (Octane-safe).
+     */
+    public function flush(): void
+    {
+        $this->documentsTableCache = [];
+    }
 
     /**
      * @param  array<string, mixed>  $meta
@@ -39,6 +66,30 @@ final class DatabaseWorkspaceStore implements WorkspaceStore
             : RetentionPolicy::Ephemeral->value;
         $retention = RetentionPolicy::tryFrom($retentionValue) ?? RetentionPolicy::Ephemeral;
 
+        $metadata = [
+            'status' => $meta['status'] ?? 'pending',
+            'progress' => $meta['progress'] ?? null,
+            'sessionId' => $meta['sessionId'] ?? null,
+            'driver' => $meta['driver'] ?? null,
+            'profile' => $meta['profile'] ?? null,
+            'targetKey' => $meta['targetKey'] ?? null,
+            'passwordRequired' => (bool) ($meta['passwordRequired'] ?? false),
+            'createdAt' => $meta['createdAt'] ?? (new \DateTimeImmutable)->format(\DateTimeInterface::ATOM),
+            'redactionZones' => is_array($meta['redactionZones'] ?? null) ? $meta['redactionZones'] : [],
+            'redactedPreviews' => is_array($meta['redactedPreviews'] ?? null) ? $meta['redactedPreviews'] : [],
+            'preprocessedPreviews' => is_array($meta['preprocessedPreviews'] ?? null) ? $meta['preprocessedPreviews'] : [],
+            'piiFindings' => is_array($meta['piiFindings'] ?? null) ? $meta['piiFindings'] : [],
+            'extraPaths' => is_array($meta['extraPaths'] ?? null) ? $meta['extraPaths'] : [],
+            'templateProvenance' => is_array($meta['templateProvenance'] ?? null) ? $meta['templateProvenance'] : [],
+            'zeroServerImage' => (bool) ($meta['zeroServerImage'] ?? false),
+        ];
+
+        foreach ($meta as $key => $value) {
+            if (! in_array($key, self::COLUMN_KEYS, true) && ! array_key_exists($key, $metadata)) {
+                $metadata[$key] = $value;
+            }
+        }
+
         $attributes = [
             'owner_type' => is_string($meta['ownerType'] ?? null) ? $meta['ownerType'] : null,
             'owner_id' => $this->nullableScalarString($meta['ownerId'] ?? null),
@@ -53,16 +104,7 @@ final class DatabaseWorkspaceStore implements WorkspaceStore
             'page_count' => is_int($meta['pageCount'] ?? null)
                 ? max(0, $meta['pageCount'])
                 : ($result !== null ? count($result->pages) : 0),
-            'metadata' => [
-                'status' => $meta['status'] ?? 'pending',
-                'progress' => $meta['progress'] ?? null,
-                'sessionId' => $meta['sessionId'] ?? null,
-                'driver' => $meta['driver'] ?? null,
-                'profile' => $meta['profile'] ?? null,
-                'targetKey' => $meta['targetKey'] ?? null,
-                'passwordRequired' => (bool) ($meta['passwordRequired'] ?? false),
-                'createdAt' => $meta['createdAt'] ?? (new \DateTimeImmutable)->format(\DateTimeInterface::ATOM),
-            ],
+            'metadata' => $metadata,
         ];
 
         if ($result !== null) {
@@ -95,7 +137,7 @@ final class DatabaseWorkspaceStore implements WorkspaceStore
 
         $metadata = is_array($document->metadata) ? $document->metadata : [];
 
-        return [
+        $rehydrated = [
             'scanId' => $document->id,
             'status' => $metadata['status'] ?? 'completed',
             'progress' => $metadata['progress'] ?? null,
@@ -109,16 +151,31 @@ final class DatabaseWorkspaceStore implements WorkspaceStore
             'originalPath' => $document->original_path,
             'redactedPath' => $document->redacted_path,
             'searchablePdfPath' => $document->searchable_pdf_path,
+            'extraPaths' => is_array($metadata['extraPaths'] ?? null) ? $metadata['extraPaths'] : [],
             'pageCount' => $document->page_count,
             'driver' => is_string($metadata['driver'] ?? null) ? $metadata['driver'] : null,
             'profile' => is_string($metadata['profile'] ?? null) ? $metadata['profile'] : null,
             'targetKey' => is_string($metadata['targetKey'] ?? null) ? $metadata['targetKey'] : null,
             'retentionPolicy' => $document->retention_policy->value,
             'passwordRequired' => (bool) ($metadata['passwordRequired'] ?? false),
+            'zeroServerImage' => (bool) ($metadata['zeroServerImage'] ?? false),
+            'piiFindings' => is_array($metadata['piiFindings'] ?? null) ? $metadata['piiFindings'] : [],
+            'templateProvenance' => is_array($metadata['templateProvenance'] ?? null) ? $metadata['templateProvenance'] : [],
+            'redactionZones' => is_array($metadata['redactionZones'] ?? null) ? $metadata['redactionZones'] : [],
+            'redactedPreviews' => is_array($metadata['redactedPreviews'] ?? null) ? $metadata['redactedPreviews'] : [],
+            'preprocessedPreviews' => is_array($metadata['preprocessedPreviews'] ?? null) ? $metadata['preprocessedPreviews'] : [],
             'createdAt' => is_string($metadata['createdAt'] ?? null)
                 ? $metadata['createdAt']
                 : $document->created_at?->toIso8601String(),
         ];
+
+        foreach ($metadata as $key => $value) {
+            if (is_string($key) && ! array_key_exists($key, $rehydrated)) {
+                $rehydrated[$key] = $value;
+            }
+        }
+
+        return $rehydrated;
     }
 
     public function getResult(string $scanId): ?OcrResult
@@ -197,11 +254,20 @@ final class DatabaseWorkspaceStore implements WorkspaceStore
 
     private function hasDocumentsTable(): bool
     {
-        try {
-            $connection = config('ocr.database.connection');
-            $connName = is_string($connection) && $connection !== '' ? $connection : null;
+        $connection = config('ocr.database.connection');
+        $connName = is_string($connection) && $connection !== '' ? $connection : null;
+        $defaultConnection = config('database.default');
+        $cacheKey = $connName ?? (is_string($defaultConnection) && $defaultConnection !== '' ? $defaultConnection : '__default__');
 
-            return Schema::connection($connName)->hasTable('ocr_documents');
+        if (array_key_exists($cacheKey, $this->documentsTableCache)) {
+            return $this->documentsTableCache[$cacheKey];
+        }
+
+        try {
+            $exists = Schema::connection($connName)->hasTable('ocr_documents');
+            $this->documentsTableCache[$cacheKey] = $exists;
+
+            return $exists;
         } catch (\Throwable) {
             return false;
         }

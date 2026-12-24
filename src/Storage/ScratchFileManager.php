@@ -150,25 +150,25 @@ final class ScratchFileManager
         }
     }
 
-    public function cleanupDirectory(string $directory): void
+    public function cleanupDirectory(string $directory): bool
     {
         $base = $this->resolveBasePath();
         $resolvedBase = realpath($base);
         $resolvedTarget = realpath($directory);
 
         if ($resolvedBase === false || $resolvedTarget === false) {
-            return;
+            return false;
         }
 
         if ($this->normalizePath($resolvedTarget) === $this->normalizePath($resolvedBase)) {
-            return;
+            return false;
         }
 
         if (! $this->isPathWithin($resolvedTarget, $resolvedBase)) {
-            return;
+            return false;
         }
 
-        $this->deleteDirectoryUnsafe($resolvedTarget);
+        return $this->deleteDirectoryUnsafe($resolvedTarget);
     }
 
     private function ensureBaseDirectory(): string
@@ -220,30 +220,42 @@ final class ScratchFileManager
         return true;
     }
 
-    private function deleteDirectoryUnsafe(string $directory): void
+    private function deleteDirectoryUnsafe(string $directory): bool
     {
         if (! is_dir($directory)) {
-            return;
+            return false;
         }
 
-        $iterator = new \RecursiveIteratorIterator(
-            new \RecursiveDirectoryIterator($directory, \FilesystemIterator::SKIP_DOTS),
-            \RecursiveIteratorIterator::CHILD_FIRST,
-        );
+        $ok = true;
 
-        foreach ($iterator as $item) {
-            if (! $item instanceof \SplFileInfo) {
-                continue;
-            }
+        try {
+            $iterator = new \RecursiveIteratorIterator(
+                new \RecursiveDirectoryIterator($directory, \FilesystemIterator::SKIP_DOTS),
+                \RecursiveIteratorIterator::CHILD_FIRST,
+            );
 
-            $itemPath = $item->getPathname();
-            if ($item->isDir() && ! $item->isLink()) {
-                @rmdir($itemPath);
-            } else {
-                @unlink($itemPath);
+            foreach ($iterator as $item) {
+                if (! $item instanceof \SplFileInfo) {
+                    continue;
+                }
+
+                $itemPath = $item->getPathname();
+                if ($item->isDir() && ! $item->isLink()) {
+                    if (! @rmdir($itemPath)) {
+                        $ok = false;
+                    }
+                } elseif (! @unlink($itemPath)) {
+                    $ok = false;
+                }
             }
+        } catch (\Throwable) {
+            $ok = false;
         }
 
-        @rmdir($directory);
+        if (! @rmdir($directory)) {
+            $ok = false;
+        }
+
+        return $ok && ! file_exists($directory);
     }
 }

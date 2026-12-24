@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Phoenixpev\Anagnosis\Actions;
 
+use Illuminate\Container\Container;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\URL;
@@ -144,9 +146,7 @@ final class PreprocessPreviewAction
         $meta['preprocessedPreviews'] = $preprocessedMeta;
         $this->workspaceStore->putScan($scanId, $meta);
 
-        $routeName = Route::has('ocr.scans.page.preview')
-            ? 'ocr.scans.page.preview'
-            : (Route::has('api.ocr.scans.page.preview') ? 'api.ocr.scans.page.preview' : null);
+        $routeName = $this->resolveRouteName('ocr.scans.page.preview', 'api.ocr.scans.page.preview');
         $ttl = $this->signedPreviewTtlMinutes();
 
         $beforeUrl = $routeName !== null
@@ -237,6 +237,26 @@ final class PreprocessPreviewAction
         }
 
         return $stages;
+    }
+
+    private function resolveRouteName(string $webRoute, string $apiRoute): ?string
+    {
+        $container = Container::getInstance();
+        $request = $container->bound('request') ? $container->make('request') : null;
+        $preferApi = $request instanceof Request && $request->routeIs('api.ocr.*');
+
+        $primary = $preferApi ? $apiRoute : $webRoute;
+        $fallback = $preferApi ? $webRoute : $apiRoute;
+
+        if (Route::has($primary)) {
+            return $primary;
+        }
+
+        if (Route::has($fallback)) {
+            return $fallback;
+        }
+
+        return null;
     }
 
     private function signedPreviewTtlMinutes(): int

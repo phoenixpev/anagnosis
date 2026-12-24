@@ -230,9 +230,12 @@ final class PurePhpPdfInspector
         $structural = $this->stripStreams($bytes);
 
         $maxTreeCount = 0;
-        if (preg_match_all('/\/Type\s*\/Pages\b[^>]*?\/Count\s+(\d+)/s', $structural, $matches) > 0) {
-            foreach ($matches[1] as $rawCount) {
-                $count = (int) $rawCount;
+        foreach ($this->extractTopLevelDictBodies($structural) as $dictBody) {
+            if (
+                preg_match('/\/Type\s*\/Pages(?![A-Za-z])/', $dictBody) === 1
+                && preg_match('/\/Count\s+(\d+)/', $dictBody, $countMatch) === 1
+            ) {
+                $count = (int) $countMatch[1];
                 if ($count > $maxTreeCount) {
                     $maxTreeCount = $count;
                 }
@@ -274,6 +277,77 @@ final class PurePhpPdfInspector
     }
 
     /**
+     * Extract each PDF `<< ... >>` dictionary's own top-level content (nested dicts masked).
+     *
+     * @return list<string>
+     */
+    private function extractTopLevelDictBodies(string $structural): array
+    {
+        $bodies = [];
+        $length = strlen($structural);
+        $i = 0;
+        /** @var list<string> $stack */
+        $stack = [];
+
+        while ($i < $length) {
+            $chunkLen = strcspn($structural, '(<>', $i);
+            if ($chunkLen > 0) {
+                if ($stack !== []) {
+                    $stack[count($stack) - 1] .= substr($structural, $i, $chunkLen);
+                }
+                $i += $chunkLen;
+
+                continue;
+            }
+
+            $ch = $structural[$i];
+
+            if ($ch === '(') {
+                $end = $this->skipLiteralString($structural, $i, $length);
+                if ($stack !== []) {
+                    $stack[count($stack) - 1] .= ' ';
+                }
+                $i = $end;
+
+                continue;
+            }
+
+            if ($ch === '<') {
+                if ($i + 1 < $length && $structural[$i + 1] === '<') {
+                    $stack[] = '';
+                    $i += 2;
+
+                    continue;
+                }
+
+                $end = strpos($structural, '>', $i + 1);
+                $i = $end === false ? $length : $end + 1;
+
+                continue;
+            }
+
+            if ($i + 1 < $length && $structural[$i + 1] === '>') {
+                if ($stack !== []) {
+                    $bodies[] = array_pop($stack);
+                    if ($stack !== []) {
+                        $stack[count($stack) - 1] .= ' ';
+                    }
+                }
+                $i += 2;
+
+                continue;
+            }
+
+            if ($stack !== []) {
+                $stack[count($stack) - 1] .= $ch;
+            }
+            $i++;
+        }
+
+        return $bodies;
+    }
+
+    /**
      * Strip binary stream bodies using safe linear offset scanning so regexes never scan image bytes.
      */
     private function stripStreams(string $bytes): string
@@ -283,17 +357,49 @@ final class PurePhpPdfInspector
         $result = '';
 
         while ($cursor < $length) {
-            $streamPos = strpos($bytes, 'stream', $cursor);
+            $nextStream = strpos($bytes, 'stream', $cursor);
+            $nextComment = strpos($bytes, '%', $cursor);
+            $nextParen = strpos($bytes, '(', $cursor);
 
-            if ($streamPos === false) {
+            $earliest = $nextStream;
+            $kind = 'stream';
+
+            if ($nextComment !== false && ($earliest === false || $nextComment < $earliest)) {
+                $earliest = $nextComment;
+                $kind = 'comment';
+            }
+
+            if ($nextParen !== false && ($earliest === false || $nextParen < $earliest)) {
+                $earliest = $nextParen;
+                $kind = 'string';
+            }
+
+            if ($earliest === false) {
                 $result .= substr($bytes, $cursor);
                 break;
             }
 
-            // Ensure "stream" is a standalone keyword, not part of "endstream" or a name.
+            if ($kind === 'comment') {
+                $result .= substr($bytes, $cursor, $earliest - $cursor);
+                $cursor = $earliest + strcspn($bytes, "\r\n", $earliest);
+
+                continue;
+            }
+
+            if ($kind === 'string') {
+                $endString = $this->skipLiteralString($bytes, $earliest, $length);
+                $result .= substr($bytes, $cursor, $endString - $cursor);
+                $cursor = $endString;
+
+                continue;
+            }
+
+            $streamPos = $earliest;
+
+            // Ensure "stream" is a standalone keyword, not part of "endstream", a name, or an identifier.
             $prevChar = $streamPos > 0 ? $bytes[$streamPos - 1] : "\n";
             $afterPos = $streamPos + 6;
-            $validStart = ! ctype_alnum($prevChar) && $prevChar !== '/';
+            $validStart = $prevChar !== '/' && $this->isPdfTokenBoundary($prevChar);
             $validEol = false;
 
             if ($validStart && $afterPos < $length) {
@@ -347,7 +453,6 @@ final class PurePhpPdfInspector
             $objId = (int) $match[1][0];
             $headerEnd = $match[0][1] + strlen($match[0][0]);
 
-            $streamPos = strpos($bytes, 'stream', $headerEnd);
             $endObjPos = strpos($bytes, 'endobj', $headerEnd);
 
             if ($endObjPos === false) {
@@ -355,43 +460,70 @@ final class PurePhpPdfInspector
             }
 
             $hasStream = false;
+            $streamPos = false;
             $dataStart = 0;
-            if ($streamPos !== false && $streamPos < $endObjPos) {
-                $afterStream = $streamPos + 6;
-                if ($afterStream < $length) {
+            $searchCursor = $headerEnd;
+
+            while ($searchCursor < $endObjPos) {
+                $candidate = strpos($bytes, 'stream', $searchCursor);
+                if ($candidate === false || $candidate >= $endObjPos) {
+                    break;
+                }
+
+                $prevChar = $candidate > 0 ? $bytes[$candidate - 1] : "\n";
+                $afterStream = $candidate + 6;
+                $validStart = $prevChar !== '/' && $this->isPdfTokenBoundary($prevChar);
+
+                if ($validStart && $afterStream < $length) {
                     if ($bytes[$afterStream] === "\r" && ($afterStream + 1 < $length) && $bytes[$afterStream + 1] === "\n") {
                         $hasStream = true;
+                        $streamPos = $candidate;
                         $dataStart = $afterStream + 2;
-                    } elseif ($bytes[$afterStream] === "\n" || $bytes[$afterStream] === "\r") {
+                        break;
+                    }
+                    if ($bytes[$afterStream] === "\n" || $bytes[$afterStream] === "\r") {
                         $hasStream = true;
+                        $streamPos = $candidate;
                         $dataStart = $afterStream + 1;
+                        break;
                     }
                 }
+
+                $searchCursor = $afterStream;
             }
 
-            if ($hasStream) {
+            if ($hasStream && $streamPos !== false) {
                 $dictionary = substr($bytes, $headerEnd, $streamPos - $headerEnd);
+                $skipStreamCopy = $this->isNonContentObject($dictionary);
                 $streamData = null;
 
                 // Prefer explicit /Length when integer so binary "endstream" bytes cannot truncate early.
                 if (preg_match('/\/Length\s+(\d+)(?!\s+\d+\s+R)/', $dictionary, $lenMatch) === 1) {
                     $declaredLength = (int) $lenMatch[1];
                     if ($declaredLength >= 0 && $declaredLength <= $this->maxFileBytes && ($dataStart + $declaredLength) <= $length) {
-                        $streamData = substr($bytes, $dataStart, $declaredLength);
+                        if (! $skipStreamCopy) {
+                            $streamData = substr($bytes, $dataStart, $declaredLength);
+                        }
                         $afterStreamData = strpos($bytes, 'endobj', $dataStart + $declaredLength);
                         $cursor = $afterStreamData !== false ? $afterStreamData + 6 : $endObjPos + 6;
+                        $objects[$objId] = [
+                            'dictionary' => $dictionary,
+                            'stream' => $streamData,
+                        ];
+
+                        continue;
                     }
                 }
 
-                if ($streamData === null) {
-                    $endStreamPos = strpos($bytes, 'endstream', $dataStart);
-                    if ($endStreamPos !== false) {
+                $endStreamPos = strpos($bytes, 'endstream', $dataStart);
+                if ($endStreamPos !== false) {
+                    if (! $skipStreamCopy) {
                         $streamData = rtrim(substr($bytes, $dataStart, $endStreamPos - $dataStart), "\r\n");
-                        $afterEndStream = strpos($bytes, 'endobj', $endStreamPos + 9);
-                        $cursor = $afterEndStream !== false ? $afterEndStream + 6 : $endStreamPos + 9;
-                    } else {
-                        $cursor = $endObjPos + 6;
                     }
+                    $afterEndStream = strpos($bytes, 'endobj', $endStreamPos + 9);
+                    $cursor = $afterEndStream !== false ? $afterEndStream + 6 : $endStreamPos + 9;
+                } else {
+                    $cursor = $endObjPos + 6;
                 }
 
                 $objects[$objId] = [

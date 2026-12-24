@@ -4,8 +4,10 @@ declare(strict_types=1);
 
 namespace Phoenixpev\Anagnosis\Actions;
 
+use Illuminate\Container\Container;
 use Illuminate\Contracts\Auth\Authenticatable;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\URL;
@@ -196,12 +198,8 @@ final class RedactScanAction
         );
 
         $ttl = $this->signedPreviewTtlMinutes();
-        $pageRouteName = Route::has('ocr.scans.page.preview')
-            ? 'ocr.scans.page.preview'
-            : (Route::has('api.ocr.scans.page.preview') ? 'api.ocr.scans.page.preview' : null);
-        $docRouteName = Route::has('ocr.scans.redacted_preview')
-            ? 'ocr.scans.redacted_preview'
-            : (Route::has('api.ocr.scans.redacted_preview') ? 'api.ocr.scans.redacted_preview' : null);
+        $pageRouteName = $this->resolveRouteName('ocr.scans.page.preview', 'api.ocr.scans.page.preview');
+        $docRouteName = $this->resolveRouteName('ocr.scans.redacted_preview', 'api.ocr.scans.redacted_preview');
 
         $urls = [];
         if ($pageRouteName !== null) {
@@ -249,6 +247,26 @@ final class RedactScanAction
         }
 
         return [0, 0, 0];
+    }
+
+    private function resolveRouteName(string $webRoute, string $apiRoute): ?string
+    {
+        $container = Container::getInstance();
+        $request = $container->bound('request') ? $container->make('request') : null;
+        $preferApi = $request instanceof Request && $request->routeIs('api.ocr.*');
+
+        $primary = $preferApi ? $apiRoute : $webRoute;
+        $fallback = $preferApi ? $webRoute : $apiRoute;
+
+        if (Route::has($primary)) {
+            return $primary;
+        }
+
+        if (Route::has($fallback)) {
+            return $fallback;
+        }
+
+        return null;
     }
 
     private function signedPreviewTtlMinutes(): int

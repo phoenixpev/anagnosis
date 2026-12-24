@@ -102,19 +102,21 @@ final class MegapixelLimitStage implements PreProcessStage
 
     private function resolveMaxMegapixels(PageImageContext $context): int
     {
-        $override = $context->overrides['max_megapixels'] ?? null;
-        if (is_int($override) || is_numeric($override)) {
-            return max(1, (int) $override);
-        }
+        $configuredMax = max(1, $this->defaultMaxMegapixels);
 
         if (function_exists('config')) {
             $configured = config('ocr.limits.max_image_megapixels', $this->defaultMaxMegapixels);
             if (is_int($configured) || is_numeric($configured)) {
-                return max(1, (int) $configured);
+                $configuredMax = max(1, (int) $configured);
             }
         }
 
-        return max(1, $this->defaultMaxMegapixels);
+        $override = $context->overrides['max_megapixels'] ?? null;
+        if (is_int($override) || is_numeric($override)) {
+            return max(1, min($configuredMax, (int) $override));
+        }
+
+        return $configuredMax;
     }
 
     private function downscaleWithImagick(string $path, int $targetW, int $targetH): bool
@@ -159,6 +161,7 @@ final class MegapixelLimitStage implements PreProcessStage
         }
 
         $src = @imagecreatefromstring($bytes);
+        unset($bytes);
         if (! $src instanceof \GdImage) {
             return false;
         }

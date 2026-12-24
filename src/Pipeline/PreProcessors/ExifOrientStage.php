@@ -36,6 +36,7 @@ final class ExifOrientStage implements PreProcessStage
         }
 
         $image = @imagecreatefromstring($bytes);
+        unset($bytes);
         if (! $image instanceof \GdImage) {
             return $next($context->withStage('exif_orient', ['applied' => false, 'reason' => 'decode_failed']));
         }
