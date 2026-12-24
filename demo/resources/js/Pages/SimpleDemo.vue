@@ -94,6 +94,20 @@ interface MappedDocumentDraft {
   fieldBboxes: Record<string, FieldBboxEntry>
 }
 
+interface MappedSnapshot extends MappedDocumentDraft {
+  result: OcrResult
+  originalRawText: string
+  rawText: string
+  templateName: string
+  hasRescannedDewarped: boolean
+  isRawTextOpen: boolean
+}
+
+interface ClientDewarpOutcome {
+  applied: boolean
+  methodSummary: string
+}
+
 interface ReocrApiResponse {
   page: number
   text: string
@@ -305,6 +319,7 @@ let activeCornerPointerId: number | null = null
 let activeCornerButton: HTMLButtonElement | null = null
 const managedDewarpBlobUrls = new Set<string>()
 const dewarpedBlobsByPage = new Map<string, Blob>()
+let originalMappedSnapshot: MappedSnapshot | null = null
 
 const isBusy = computed(() => isInitializing.value || isScanning.value)
 
@@ -1185,16 +1200,242 @@ function stopCornerPointerTracking(): void {
   activeCornerButton = null
 }
 
-function cancelPendingDewarpOperations(): void {
-  dewarpSeq += 1
+function cloneBbox(bbox: BoundingBox): BoundingBox {
+  return { x: bbox.x, y: bbox.y, w: bbox.w, h: bbox.h }
+}
+
+function cloneLineItems(items: readonly LineItemDraft[]): LineItemDraft[] {
+  return items.map((item) => ({
+    ...item,
+    bbox: item.bbox !== null ? cloneBbox(item.bbox) : null,
+  }))
+}
+
+function cloneFieldBboxes(
+  entries: Readonly<Record<string, FieldBboxEntry>>,
+): Record<string, FieldBboxEntry> {
+  const cloned: Record<string, FieldBboxEntry> = {}
+  for (const [key, entry] of Object.entries(entries)) {
+    cloned[key] = {
+      page: entry.page,
+      label: entry.label,
+      bbox: cloneBbox(entry.bbox),
+    }
+  }
+  return cloned
+}
+
+function cloneOcrPageResult(pageResult: OcrPageResult): OcrPageResult {
+  return {
+    ...pageResult,
+    blocks: pageResult.blocks.map((block) => ({
+      ...block,
+      bbox: cloneBbox(block.bbox),
+      lines: block.lines.map((line) => ({
+        ...line,
+        bbox: cloneBbox(line.bbox),
+        words: line.words.map((word) => ({
+          ...word,
+          bbox: cloneBbox(word.bbox),
+        })),
+      })),
+    })),
+    lines: pageResult.lines.map((line) => ({
+      ...line,
+      bbox: cloneBbox(line.bbox),
+      words: line.words.map((word) => ({
+        ...word,
+        bbox: cloneBbox(word.bbox),
+      })),
+    })),
+    words: pageResult.words.map((word) => ({
+      ...word,
+      bbox: cloneBbox(word.bbox),
+    })),
+  }
+}
+
+function cloneOcrResult(result: OcrResult): OcrResult {
+  return {
+    ...result,
+    pages: result.pages.map(cloneOcrPageResult),
+    warnings: [...result.warnings],
+    barcodes: [...result.barcodes],
+    figures: [...result.figures],
+    extracted_fields: { ...result.extracted_fields },
+  }
+}
+
+function extractPageText(pageResult: OcrPageResult): string {
+  if (pageResult.lines.length > 0) {
+    return pageResult.lines.map((line) => line.text).join('\n').trim()
+  }
+  return pageResult.words.map((word) => word.text).join(' ').trim()
+}
+
+function computeAverageConfidence(pages: readonly OcrPageResult[]): number {
+  let weightedSum = 0
+  let totalWeight = 0
+  let simpleSum = 0
+  let simpleCount = 0
+
+  for (const pg of pages) {
+    const conf = Number.isFinite(pg.average_confidence) ? pg.average_confidence : 0
+    const weight = pg.words.length
+    if (weight > 0) {
+      weightedSum += conf * weight
+      totalWeight += weight
+    }
+    simpleSum += conf
+    simpleCount += 1
+  }
+
+  if (totalWeight > 0) {
+    return weightedSum / totalWeight
+  }
+  return simpleCount > 0 ? simpleSum / simpleCount : 0
+}
+
+function splicePageOcrResult(
+  existing: OcrResult,
+  pageNumber: number,
+  freshPage: OcrPageResult,
+  freshFullText?: string,
+): OcrResult {
+  const normalizedFreshPage: OcrPageResult = {
+    ...cloneOcrPageResult(freshPage),
+    page_number: pageNumber,
+  }
+
+  if (existing.pages.length <= 1) {
+    const nextText =
+      freshFullText !== undefined ? freshFullText : extractPageText(normalizedFreshPage)
+    return {
+      ...existing,
+      text: nextText,
+      average_confidence: Number.isFinite(normalizedFreshPage.average_confidence)
+        ? normalizedFreshPage.average_confidence
+        : existing.average_confidence,
+      pages: [normalizedFreshPage],
+    }
+  }
+
+  const replacedIndex = existing.pages.findIndex((p) => p.page_number === pageNumber)
+  const nextPages =
+    replacedIndex >= 0
+      ? existing.pages.map((p, idx) =>
+          idx === replacedIndex ? normalizedFreshPage : cloneOcrPageResult(p),
+        )
+      : [...existing.pages.map(cloneOcrPageResult), normalizedFreshPage]
+
+  nextPages.sort((a, b) => a.page_number - b.page_number)
+
+  const pageTexts = nextPages
+    .map((p) => {
+      if (p.page_number === pageNumber && freshFullText !== undefined) {
+        return freshFullText.trim()
+      }
+      return extractPageText(p)
+    })
+    .filter((segment) => segment.length > 0)
+
+  return {
+    ...existing,
+    text: pageTexts.join('\n\n'),
+    average_confidence: computeAverageConfidence(nextPages),
+    pages: nextPages,
+  }
+}
+
+function saveOriginalMappedSnapshotIfNeeded(): void {
+  const currentResult = activeScan.value?.result
+  if (originalMappedSnapshot !== null || currentResult === null || currentResult === undefined) {
+    return
+  }
+  originalMappedSnapshot = {
+    result: cloneOcrResult(currentResult),
+    originalRawText: originalRawText.value,
+    rawText: rawText.value,
+    docKind: docKind.value,
+    vendorName: vendorName.value,
+    invoiceNumber: invoiceNumber.value,
+    issuedAt: issuedAt.value,
+    dueAt: dueAt.value,
+    currency: currency.value,
+    taxAmount: taxAmount.value,
+    totalAmount: totalAmount.value,
+    detectedSubtotal: detectedSubtotal.value,
+    lineItems: cloneLineItems(lineItems.value),
+    fieldBboxes: cloneFieldBboxes(fieldBboxes.value),
+    templateName: templateName.value,
+    hasRescannedDewarped: hasRescannedDewarped.value,
+    isRawTextOpen: isRawTextOpen.value,
+  }
+}
+
+function applyMappedFieldsFromResult(result: OcrResult): void {
+  originalRawText.value = result.text
+  rawText.value = result.text
+  const mapped = autoMapOcrResult(result)
+  docKind.value = mapped.docKind
+  vendorName.value = mapped.vendorName
+  invoiceNumber.value = mapped.invoiceNumber
+  issuedAt.value = mapped.issuedAt
+  dueAt.value = mapped.dueAt
+  currency.value = mapped.currency
+  taxAmount.value = mapped.taxAmount
+  totalAmount.value = mapped.totalAmount
+  detectedSubtotal.value = mapped.detectedSubtotal
+  lineItems.value = mapped.lineItems
+  fieldBboxes.value = mapped.fieldBboxes
+  templateName.value = buildDefaultTemplateName(mapped.vendorName, mapped.docKind)
+}
+
+function restoreOriginalMappedSnapshot(snapshot: MappedSnapshot): void {
+  const currentScan = activeScan.value
+  if (currentScan !== null) {
+    activeScan.value = {
+      ...currentScan,
+      result: cloneOcrResult(snapshot.result),
+    }
+  }
+  originalRawText.value = snapshot.originalRawText
+  rawText.value = snapshot.rawText
+  docKind.value = snapshot.docKind
+  vendorName.value = snapshot.vendorName
+  invoiceNumber.value = snapshot.invoiceNumber
+  issuedAt.value = snapshot.issuedAt
+  dueAt.value = snapshot.dueAt
+  currency.value = snapshot.currency
+  taxAmount.value = snapshot.taxAmount
+  totalAmount.value = snapshot.totalAmount
+  detectedSubtotal.value = snapshot.detectedSubtotal
+  lineItems.value = cloneLineItems(snapshot.lineItems)
+  fieldBboxes.value = cloneFieldBboxes(snapshot.fieldBboxes)
+  templateName.value = snapshot.templateName
+  hasRescannedDewarped.value = snapshot.hasRescannedDewarped
+  isRawTextOpen.value = snapshot.isRawTextOpen
+}
+
+function cancelPendingRescan(): void {
+  const shouldCancelBrowserOcr =
+    rescanAbortController !== null || isRescanningDewarped.value
   rescanSeq += 1
-  dewarpAbortController?.abort()
-  dewarpAbortController = null
   rescanAbortController?.abort()
   rescanAbortController = null
+  isRescanningDewarped.value = false
+  if (shouldCancelBrowserOcr) {
+    browserOcr.cancel()
+  }
+}
+
+function cancelPendingDewarpOperations(): void {
+  dewarpSeq += 1
+  dewarpAbortController?.abort()
+  dewarpAbortController = null
   stopCornerPointerTracking()
   isDewarping.value = false
-  isRescanningDewarped.value = false
+  cancelPendingRescan()
 }
 
 function resetDewarpState(clearPreviews = true): void {
@@ -1209,6 +1450,7 @@ function resetDewarpState(clearPreviews = true): void {
   dewarpNotice.value = null
   dewarpError.value = null
   if (clearPreviews) {
+    originalMappedSnapshot = null
     revokeAllDewarpUrls()
   }
 }
@@ -1991,7 +2233,7 @@ async function applyClientDewarp(
   quad: QuadPoints,
   seq: number,
   signal: AbortSignal,
-): Promise<void> {
+): Promise<ClientDewarpOutcome | null> {
   const result = await dewarpImageFromUrl(
     sourceUrl,
     mode === 'auto_flatten'
@@ -2001,7 +2243,35 @@ async function applyClientDewarp(
 
   if (seq !== dewarpSeq || signal.aborted) {
     URL.revokeObjectURL(result.previewUrl)
-    return
+    return null
+  }
+
+  let applied = true
+  let methodSummary = '4-corner perspective dewarp applied.'
+
+  if (mode === 'auto_flatten' && 'method' in result) {
+    dewarpMethod.value = result.method
+    if (result.method === 'coons_patch') {
+      comparePercent.value = 100
+      methodSummary = 'Auto-flattened sheet boundaries (Coons patch).'
+    } else if (result.method === 'both') {
+      comparePercent.value = 100
+      methodSummary = 'Auto-flattened sheet boundaries + curve refinement.'
+    } else if (result.method === 'book_curve') {
+      comparePercent.value = 50
+      methodSummary = `Book-curve dewarp applied (max shift ${Math.round(result.maxShiftPx)} px).`
+    } else {
+      applied = false
+      comparePercent.value = 50
+      methodSummary = 'Page appears flat — no flatten needed.'
+    }
+  } else {
+    dewarpMethod.value = 'perspective'
+    comparePercent.value = 50
+  }
+
+  if (applied) {
+    saveOriginalMappedSnapshotIfNeeded()
   }
 
   setDewarpedPageUrl(pageKey, result.previewUrl, result.blob)
@@ -2011,28 +2281,12 @@ async function applyClientDewarp(
   isPerspectiveMode.value = false
   stopCornerPointerTracking()
 
-  if (mode === 'auto_flatten' && 'method' in result) {
-    dewarpMethod.value = result.method
-    if (result.method === 'coons_patch') {
-      comparePercent.value = 100
-      dewarpNotice.value =
-        'Auto-flattened sheet boundaries (Coons patch) — cropped desk and straightened curved edges.'
-    } else if (result.method === 'both') {
-      comparePercent.value = 100
-      dewarpNotice.value = 'Auto-flattened sheet boundaries + curve refinement.'
-    } else if (result.method === 'book_curve') {
-      comparePercent.value = 50
-      dewarpNotice.value = `Book-curve dewarp applied (max shift ${Math.round(result.maxShiftPx)} px).`
-    } else {
-      comparePercent.value = 50
-      dewarpNotice.value = 'Page appears flat — no flatten needed.'
-    }
-  } else {
-    dewarpMethod.value = 'perspective'
-    comparePercent.value = 50
-    dewarpNotice.value = '4-corner perspective dewarp applied.'
-  }
+  dewarpNotice.value = applied
+    ? `${methodSummary} Running OCR on flattened image…`
+    : methodSummary
   statusAnnouncement.value = dewarpNotice.value
+
+  return { applied, methodSummary }
 }
 
 async function runDewarp(mode: 'auto_flatten' | 'perspective'): Promise<void> {
@@ -2048,6 +2302,7 @@ async function runDewarp(mode: 'auto_flatten' | 'perspective'): Promise<void> {
   const profile: OcrProfile = mode === 'auto_flatten' ? 'book_page' : 'mobile_photo'
   const quadSnapshot = cloneQuad(dewarpQuad.value)
 
+  cancelPendingRescan()
   dewarpSeq += 1
   const seq = dewarpSeq
   dewarpAbortController?.abort()
@@ -2070,82 +2325,106 @@ async function runDewarp(mode: 'auto_flatten' | 'perspective'): Promise<void> {
     scan.result?.trace.driver === 'browser_wasm' ||
     sourceUrl.startsWith('blob:')
 
+  let pendingClientAutoOcr: { methodSummary: string } | null = null
+  let pendingServerAutoOcr: { url: string; methodSummary: string } | null = null
+
   try {
     if (useClientDirectly) {
-      await applyClientDewarp(sourceUrl, pageKey, mode, quadSnapshot, seq, controller.signal)
-      return
-    }
-
-    const bodyPayload: Record<string, unknown> = {
-      page: pageNumber,
-      profile,
-      ...(mode === 'perspective' ? { quad: quadSnapshot } : {}),
-    }
-
-    const { data } = await ocrFetchJson<PreprocessPreviewApiResponse>(
-      joinOcrUrl(
-        DEFAULT_OCR_PREFIX,
-        `/scans/${encodeURIComponent(requestScanId)}/preprocess-preview`,
-      ),
-      {
-        method: 'POST',
-        signal: controller.signal,
-        body: JSON.stringify(bodyPayload),
-      },
-    )
-
-    if (
-      seq !== dewarpSeq ||
-      controller.signal.aborted ||
-      activeScan.value?.scan_id !== requestScanId
-    ) {
-      return
-    }
-
-    if (typeof data.after_preview_url === 'string' && data.after_preview_url.length > 0) {
-      setDewarpedPageUrl(pageKey, data.after_preview_url, null)
-      const nextWidth = typeof data.width_px === 'number' && data.width_px > 0 ? data.width_px : null
-      const nextHeight =
-        typeof data.height_px === 'number' && data.height_px > 0 ? data.height_px : null
-      dewarpedImageSize.value =
-        nextWidth !== null && nextHeight !== null ? { width: nextWidth, height: nextHeight } : null
-      hasRescannedDewarped.value = false
-      isPerspectiveMode.value = false
-      stopCornerPointerTracking()
-
-      if (mode === 'auto_flatten') {
-        const appliedStages = Array.isArray(data.applied_stages) ? data.applied_stages : []
-        const hasAutoFlatten = appliedStages.includes('auto_flatten')
-        const orig = naturalImageSize.value
-        const aspectChanged =
-          orig !== null &&
-          nextWidth !== null &&
-          nextHeight !== null &&
-          orig.width > 0 &&
-          orig.height > 0 &&
-          Math.abs(nextWidth / nextHeight / (orig.width / orig.height) - 1) > 0.03
-        if (hasAutoFlatten && aspectChanged) {
-          dewarpMethod.value = 'coons_patch'
-          comparePercent.value = 100
-          dewarpNotice.value =
-            'Auto-flattened sheet boundaries (Coons patch) — cropped desk and straightened curved edges.'
-        } else {
-          dewarpMethod.value = 'book_curve'
-          comparePercent.value = 50
-          dewarpNotice.value = hasAutoFlatten
-            ? 'Auto-flatten pipeline applied (sheet + book-curve stages) via server.'
-            : 'Book-curve dewarp applied via server pipeline.'
-        }
-      } else {
-        dewarpMethod.value = 'perspective'
-        comparePercent.value = 50
-        dewarpNotice.value = '4-corner perspective dewarp applied via server pipeline.'
+      const outcome = await applyClientDewarp(
+        sourceUrl,
+        pageKey,
+        mode,
+        quadSnapshot,
+        seq,
+        controller.signal,
+      )
+      if (outcome !== null && outcome.applied) {
+        pendingClientAutoOcr = { methodSummary: outcome.methodSummary }
       }
-      statusAnnouncement.value = dewarpNotice.value
-      return
-    }
+    } else {
+      const bodyPayload: Record<string, unknown> = {
+        page: pageNumber,
+        profile,
+        ...(mode === 'perspective' ? { quad: quadSnapshot } : {}),
+      }
 
-    await applyClientDewarp(sourceUrl, pageKey, mode, quadSnapshot, seq, controller.signal)
+      const { data } = await ocrFetchJson<PreprocessPreviewApiResponse>(
+        joinOcrUrl(
+          DEFAULT_OCR_PREFIX,
+          `/scans/${encodeURIComponent(requestScanId)}/preprocess-preview`,
+        ),
+        {
+          method: 'POST',
+          signal: controller.signal,
+          body: JSON.stringify(bodyPayload),
+        },
+      )
+
+      if (
+        seq !== dewarpSeq ||
+        controller.signal.aborted ||
+        activeScan.value?.scan_id !== requestScanId
+      ) {
+        return
+      }
+
+      if (typeof data.after_preview_url === 'string' && data.after_preview_url.length > 0) {
+        saveOriginalMappedSnapshotIfNeeded()
+        setDewarpedPageUrl(pageKey, data.after_preview_url, null)
+        const nextWidth = typeof data.width_px === 'number' && data.width_px > 0 ? data.width_px : null
+        const nextHeight =
+          typeof data.height_px === 'number' && data.height_px > 0 ? data.height_px : null
+        dewarpedImageSize.value =
+          nextWidth !== null && nextHeight !== null ? { width: nextWidth, height: nextHeight } : null
+        hasRescannedDewarped.value = false
+        isPerspectiveMode.value = false
+        stopCornerPointerTracking()
+
+        let methodSummary = '4-corner perspective dewarp applied via server pipeline.'
+        if (mode === 'auto_flatten') {
+          const appliedStages = Array.isArray(data.applied_stages) ? data.applied_stages : []
+          const hasAutoFlatten = appliedStages.includes('auto_flatten')
+          const orig = naturalImageSize.value
+          const aspectChanged =
+            orig !== null &&
+            nextWidth !== null &&
+            nextHeight !== null &&
+            orig.width > 0 &&
+            orig.height > 0 &&
+            Math.abs(nextWidth / nextHeight / (orig.width / orig.height) - 1) > 0.03
+          if (hasAutoFlatten && aspectChanged) {
+            dewarpMethod.value = 'coons_patch'
+            comparePercent.value = 100
+            methodSummary = 'Auto-flattened sheet boundaries (Coons patch).'
+          } else {
+            dewarpMethod.value = 'book_curve'
+            comparePercent.value = 50
+            methodSummary = hasAutoFlatten
+              ? 'Auto-flatten pipeline applied via server.'
+              : 'Book-curve dewarp applied via server pipeline.'
+          }
+        } else {
+          dewarpMethod.value = 'perspective'
+          comparePercent.value = 50
+        }
+
+        dewarpNotice.value = `${methodSummary} Running OCR on flattened image…`
+        statusAnnouncement.value = dewarpNotice.value
+        pendingServerAutoOcr = { url: data.after_preview_url, methodSummary }
+      } else {
+        const outcome = await applyClientDewarp(
+          sourceUrl,
+          pageKey,
+          mode,
+          quadSnapshot,
+          seq,
+          controller.signal,
+        )
+        if (outcome !== null && outcome.applied) {
+          pendingClientAutoOcr = { methodSummary: outcome.methodSummary }
+        }
+      }
+    }
   } catch (cause) {
     if (
       isAbortError(cause) ||
@@ -2162,8 +2441,17 @@ async function runDewarp(mode: 'auto_flatten' | 'perspective'): Promise<void> {
 
     if (isPreviewNotFound) {
       try {
-        await applyClientDewarp(sourceUrl, pageKey, mode, quadSnapshot, seq, controller.signal)
-        return
+        const outcome = await applyClientDewarp(
+          sourceUrl,
+          pageKey,
+          mode,
+          quadSnapshot,
+          seq,
+          controller.signal,
+        )
+        if (outcome !== null && outcome.applied) {
+          pendingClientAutoOcr = { methodSummary: outcome.methodSummary }
+        }
       } catch (fallbackCause) {
         if (isAbortError(fallbackCause) || seq !== dewarpSeq || controller.signal.aborted) {
           return
@@ -2176,22 +2464,48 @@ async function runDewarp(mode: 'auto_flatten' | 'perspective'): Promise<void> {
         statusAnnouncement.value = `Error: ${dewarpError.value}`
         return
       }
+    } else {
+      dewarpError.value =
+        cause instanceof Error ? cause.message : 'Could not dewarp document preview.'
+      dewarpNotice.value = null
+      statusAnnouncement.value = `Error: ${dewarpError.value}`
+      return
     }
-
-    dewarpError.value =
-      cause instanceof Error ? cause.message : 'Could not dewarp document preview.'
-    dewarpNotice.value = null
-    statusAnnouncement.value = `Error: ${dewarpError.value}`
   } finally {
     if (seq === dewarpSeq) {
       dewarpAbortController = null
       isDewarping.value = false
     }
   }
+
+  if (
+    seq !== dewarpSeq ||
+    controller.signal.aborted ||
+    activeScan.value?.scan_id !== requestScanId ||
+    activePage.value !== pageNumber
+  ) {
+    return
+  }
+
+  if (pendingClientAutoOcr !== null) {
+    void rescanDewarped({
+      methodSummary: pendingClientAutoOcr.methodSummary,
+      isAuto: true,
+    })
+  } else if (pendingServerAutoOcr !== null) {
+    void fetchDewarpedBlobAndRescan(
+      pendingServerAutoOcr.url,
+      pageKey,
+      pageNumber,
+      requestScanId,
+      pendingServerAutoOcr.methodSummary,
+    )
+  }
 }
 
 function revertDewarp(): void {
-  const pageKey = String(activePage.value)
+  const pageNumber = activePage.value
+  const pageKey = String(pageNumber)
   cancelPendingDewarpOperations()
 
   const prevUrl = dewarpedPreviewUrlsByPage.value[pageKey]
@@ -2205,103 +2519,246 @@ function revertDewarp(): void {
   dewarpedPreviewUrlsByPage.value = nextUrls
   dewarpBlobVersion.value += 1
 
+  const remainingDewarpedCount = Object.keys(nextUrls).length
+  let restoredOcr = false
+
+  if (originalMappedSnapshot !== null) {
+    if (remainingDewarpedCount === 0) {
+      restoreOriginalMappedSnapshot(originalMappedSnapshot)
+      originalMappedSnapshot = null
+      restoredOcr = true
+    } else {
+      const currentScan = activeScan.value
+      const origPage = originalMappedSnapshot.result.pages.find(
+        (p) => p.page_number === pageNumber,
+      )
+      if (currentScan !== null && currentScan.result !== null && origPage !== undefined) {
+        const restoredResult = splicePageOcrResult(currentScan.result, pageNumber, origPage)
+        activeScan.value = {
+          ...currentScan,
+          result: restoredResult,
+        }
+        applyMappedFieldsFromResult(restoredResult)
+        hasRescannedDewarped.value = false
+        restoredOcr = true
+      }
+    }
+  } else {
+    hasRescannedDewarped.value = false
+  }
+
   isPerspectiveMode.value = false
   comparePercent.value = 50
   dewarpMethod.value = null
   dewarpedImageSize.value = null
-  hasRescannedDewarped.value = false
   dewarpError.value = null
-  dewarpNotice.value = 'Reverted to original page image.'
+  dewarpNotice.value = restoredOcr
+    ? 'Reverted to original page image and OCR result.'
+    : 'Reverted to original page image.'
   statusAnnouncement.value = dewarpNotice.value
 }
 
-async function rescanDewarped(): Promise<void> {
-  const scan = activeScan.value
-  const pageNumber = activePage.value
-  const pageKey = String(pageNumber)
-  const blob = dewarpedBlobsByPage.get(pageKey)
-  if (scan === null || blob === undefined || isDewarping.value || isRescanningDewarped.value) {
+async function executeDewarpRescanWithBlob(
+  blob: Blob,
+  pageNumber: number,
+  requestScanId: string,
+  seq: number,
+  controller: AbortController,
+  options?: { methodSummary?: string; isAuto?: boolean },
+): Promise<void> {
+  const baseName = (activeFilename.value || 'page').replace(/\.[^.]+$/, '') || 'page'
+  const file = new File([blob], `${baseName}-dewarped.jpg`, {
+    type: blob.type || 'image/jpeg',
+  })
+
+  const result = await browserOcr.scanWithBrowserWasm(file, {
+    profile: 'book_page',
+    syncToServer: false,
+    zeroServerImage: true,
+  })
+
+  if (
+    seq !== rescanSeq ||
+    controller.signal.aborted ||
+    activeScan.value?.scan_id !== requestScanId
+  ) {
     return
   }
 
+  if (result === null) {
+    if (browserOcr.status.value === 'cancelled') {
+      return
+    }
+    throw new Error(browserOcr.error.value ?? 'Could not re-scan dewarped image.')
+  }
+
+  const currentScan = activeScan.value
+  if (currentScan === null || currentScan.scan_id !== requestScanId) {
+    return
+  }
+
+  const freshPage = result.pages[0]
+  const nextResult =
+    currentScan.result !== null && currentScan.result.pages.length > 1 && freshPage !== undefined
+      ? splicePageOcrResult(currentScan.result, pageNumber, freshPage, result.text)
+      : result
+
+  activeScan.value = {
+    ...currentScan,
+    result: nextResult,
+  }
+
+  applyMappedFieldsFromResult(nextResult)
+  if (isBookSampleActive.value) {
+    isRawTextOpen.value = true
+  }
+  hasRescannedDewarped.value = true
+
+  const trimmed = result.text.trim()
+  const wordCount =
+    trimmed.length > 0 ? trimmed.split(/\s+/).length : (freshPage?.words.length ?? 0)
+  const rawConf = result.average_confidence
+  const pct = Math.round(
+    Number.isFinite(rawConf) ? (rawConf <= 1 ? rawConf * 100 : rawConf) : 0,
+  )
+  const summaryPrefix = options?.methodSummary ? `${options.methodSummary} ` : ''
+  dewarpError.value = null
+  dewarpNotice.value =
+    options?.isAuto === true
+      ? `${summaryPrefix}OCR updated (${wordCount} word${wordCount === 1 ? '' : 's'}, ${pct}% confidence).`
+      : `Re-scanned dewarped image (${wordCount} word${wordCount === 1 ? '' : 's'}, ${pct}% confidence).`
+  statusAnnouncement.value = dewarpNotice.value
+}
+
+async function fetchDewarpedBlobAndRescan(
+  previewUrl: string,
+  pageKey: string,
+  pageNumber: number,
+  requestScanId: string,
+  methodSummary: string,
+): Promise<void> {
+  const scan = activeScan.value
+  if (scan === null || scan.scan_id !== requestScanId) {
+    return
+  }
+
+  saveOriginalMappedSnapshotIfNeeded()
+
+  const shouldCancelPrior = rescanAbortController !== null || isRescanningDewarped.value
   rescanSeq += 1
   const seq = rescanSeq
   rescanAbortController?.abort()
+  if (shouldCancelPrior) {
+    browserOcr.cancel()
+  }
   const controller = new AbortController()
   rescanAbortController = controller
-  const requestScanId = scan.scan_id
 
   isRescanningDewarped.value = true
   dewarpError.value = null
-  dewarpNotice.value = 'Re-scanning dewarped image in your browser...'
+  dewarpNotice.value = `${methodSummary} Running OCR on flattened image…`
   statusAnnouncement.value = dewarpNotice.value
 
   try {
-    const baseName = (activeFilename.value || 'page').replace(/\.[^.]+$/, '') || 'page'
-    const file = new File([blob], `${baseName}-dewarped.jpg`, {
-      type: blob.type || 'image/jpeg',
+    const response = await fetch(previewUrl, {
+      method: 'GET',
+      credentials: 'same-origin',
+      signal: controller.signal,
     })
-
-    const result = await browserOcr.scanWithBrowserWasm(file, {
-      profile: 'book_page',
-      syncToServer: false,
-      zeroServerImage: true,
-    })
-
+    if (!response.ok) {
+      throw new Error(`Could not fetch dewarped image (HTTP ${response.status}).`)
+    }
+    const blob = await response.blob()
     if (
+      seq !== rescanSeq ||
+      controller.signal.aborted ||
+      activeScan.value?.scan_id !== requestScanId ||
+      activePage.value !== pageNumber
+    ) {
+      return
+    }
+    dewarpedBlobsByPage.set(pageKey, blob)
+    dewarpBlobVersion.value += 1
+
+    await executeDewarpRescanWithBlob(blob, pageNumber, requestScanId, seq, controller, {
+      methodSummary,
+      isAuto: true,
+    })
+  } catch (cause) {
+    if (
+      isAbortError(cause) ||
       seq !== rescanSeq ||
       controller.signal.aborted ||
       activeScan.value?.scan_id !== requestScanId
     ) {
       return
     }
-
-    if (result === null) {
-      if (browserOcr.status.value === 'cancelled') {
-        return
-      }
-      throw new Error(browserOcr.error.value ?? 'Could not re-scan dewarped image.')
+    const msg =
+      cause instanceof Error ? cause.message : 'Unexpected client-side OCR error.'
+    dewarpError.value = `Image dewarped, but automatic OCR failed: ${msg}`
+    dewarpNotice.value = null
+    statusAnnouncement.value = dewarpError.value
+  } finally {
+    if (seq === rescanSeq) {
+      rescanAbortController = null
+      isRescanningDewarped.value = false
     }
+  }
+}
 
-    const currentScan = activeScan.value
-    if (currentScan !== null) {
-      activeScan.value = {
-        ...currentScan,
-        result,
-      }
-    }
+async function rescanDewarped(options?: {
+  methodSummary?: string
+  isAuto?: boolean
+}): Promise<void> {
+  const scan = activeScan.value
+  const pageNumber = activePage.value
+  const pageKey = String(pageNumber)
+  const blob = dewarpedBlobsByPage.get(pageKey)
+  if (scan === null || blob === undefined || isDewarping.value) {
+    return
+  }
+  if (options?.isAuto !== true && isRescanningDewarped.value) {
+    return
+  }
 
-    originalRawText.value = result.text
-    rawText.value = result.text
-    const mapped = autoMapOcrResult(result)
-    docKind.value = mapped.docKind
-    vendorName.value = mapped.vendorName
-    invoiceNumber.value = mapped.invoiceNumber
-    issuedAt.value = mapped.issuedAt
-    dueAt.value = mapped.dueAt
-    currency.value = mapped.currency
-    taxAmount.value = mapped.taxAmount
-    totalAmount.value = mapped.totalAmount
-    detectedSubtotal.value = mapped.detectedSubtotal
-    lineItems.value = mapped.lineItems
-    fieldBboxes.value = mapped.fieldBboxes
-    templateName.value = buildDefaultTemplateName(mapped.vendorName, mapped.docKind)
-    if (isBookSampleActive.value) {
-      isRawTextOpen.value = true
-    }
-    hasRescannedDewarped.value = true
+  saveOriginalMappedSnapshotIfNeeded()
 
-    const wordCount = result.text.trim().length > 0 ? result.text.trim().split(/\s+/).length : 0
-    dewarpNotice.value = `Re-scanned dewarped image (${wordCount} word${wordCount === 1 ? '' : 's'} extracted).`
-    statusAnnouncement.value = dewarpNotice.value
+  const shouldCancelPrior = rescanAbortController !== null || isRescanningDewarped.value
+  rescanSeq += 1
+  const seq = rescanSeq
+  rescanAbortController?.abort()
+  if (shouldCancelPrior) {
+    browserOcr.cancel()
+  }
+  const controller = new AbortController()
+  rescanAbortController = controller
+  const requestScanId = scan.scan_id
+
+  isRescanningDewarped.value = true
+  dewarpError.value = null
+  dewarpNotice.value =
+    options?.isAuto === true && options.methodSummary
+      ? `${options.methodSummary} Running OCR on flattened image…`
+      : 'Re-scanning dewarped image in your browser…'
+  statusAnnouncement.value = dewarpNotice.value
+
+  try {
+    await executeDewarpRescanWithBlob(blob, pageNumber, requestScanId, seq, controller, options)
   } catch (cause) {
-    if (isAbortError(cause) || seq !== rescanSeq || controller.signal.aborted) {
+    if (
+      isAbortError(cause) ||
+      seq !== rescanSeq ||
+      controller.signal.aborted ||
+      activeScan.value?.scan_id !== requestScanId
+    ) {
       return
     }
-    dewarpError.value =
+    const msg =
       cause instanceof Error ? cause.message : 'Failed to re-scan dewarped image.'
+    dewarpError.value =
+      options?.isAuto === true ? `Image dewarped, but automatic OCR failed: ${msg}` : msg
     dewarpNotice.value = null
-    statusAnnouncement.value = `Error: ${dewarpError.value}`
+    statusAnnouncement.value = dewarpError.value
   } finally {
     if (seq === rescanSeq) {
       rescanAbortController = null
@@ -3593,7 +4050,7 @@ onBeforeUnmount(() => {
               <button
                 v-if="activePageIsDewarped"
                 type="button"
-                :disabled="isDewarping || isRescanningDewarped"
+                :disabled="isDewarping"
                 class="ocr-focus-ring inline-flex min-h-[30px] items-center rounded-md border border-(--demo-control-border) bg-(--demo-surface) px-2.5 py-1 text-xs font-medium text-slate-800 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-55 dark:text-slate-100 dark:hover:bg-slate-800"
                 @click="revertDewarp"
               >
@@ -3605,7 +4062,7 @@ onBeforeUnmount(() => {
                 type="button"
                 :disabled="isDewarping || isRescanningDewarped"
                 class="ocr-focus-ring inline-flex min-h-[30px] items-center rounded-md border border-teal-700 bg-teal-50 px-2.5 py-1 text-xs font-semibold text-teal-950 hover:bg-teal-100 disabled:cursor-not-allowed disabled:opacity-55 dark:border-teal-400 dark:bg-teal-950/60 dark:text-teal-100 dark:hover:bg-teal-900/60"
-                @click="rescanDewarped"
+                @click="rescanDewarped()"
               >
                 {{ isRescanningDewarped ? 'Re-scanning...' : 'Re-scan dewarped' }}
               </button>
@@ -3660,9 +4117,14 @@ onBeforeUnmount(() => {
             <p
               v-else-if="dewarpNotice !== null"
               role="status"
-              class="text-xs font-medium text-teal-900 dark:text-teal-200"
+              class="flex items-center gap-2 text-xs font-medium text-teal-900 dark:text-teal-200"
             >
-              {{ dewarpNotice }}
+              <span
+                v-if="isRescanningDewarped"
+                class="h-3 w-3 shrink-0 animate-spin rounded-full border-2 border-teal-700 border-t-transparent dark:border-teal-400"
+                aria-hidden="true"
+              />
+              <span>{{ dewarpNotice }}</span>
             </p>
           </div>
 
