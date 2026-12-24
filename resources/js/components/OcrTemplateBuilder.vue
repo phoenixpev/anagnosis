@@ -6,15 +6,19 @@ import {
 } from '../composables/useOcrTemplateBuilder';
 import type {
   BoundingBox,
+  DriftSuggestedPatch,
   ExtractionStrategy,
   OcrProfile,
   OcrTargetSchema,
   OcrTemplateData,
+  OcrTemplateVariantData,
   OcrTemplateZone,
   OcrWord,
   Point2D,
   ScanResponse,
+  TemplateDriftReport,
   TemplateMode,
+  TemplateSimulationReport,
   TransformType,
   ZoneDirection,
   ZoneTransform,
@@ -37,18 +41,31 @@ const {
   scan,
   template = null,
   targetSchema = null,
+  variants = [],
+  driftReport = null,
+  aiEnabled = false,
+  isDraftingAi = false,
   prefix = DEFAULT_OCR_PREFIX,
   translations = null,
 } = defineProps<{
   scan: ScanResponse | null;
   template?: OcrTemplateData | null;
   targetSchema?: OcrTargetSchema | null;
+  variants?: readonly OcrTemplateVariantData[];
+  driftReport?: TemplateDriftReport | null;
+  aiEnabled?: boolean;
+  isDraftingAi?: boolean;
   prefix?: string;
   translations?: PartialOcrTranslations | null;
 }>();
 
 const emit = defineEmits<{
   saved: [template: OcrTemplateData];
+  simulated: [report: TemplateSimulationReport];
+  'create-variant': [label: string];
+  'delete-variant': [variantId: string];
+  'apply-drift-patch': [patch: DriftSuggestedPatch];
+  'ai-draft': [];
 }>();
 
 const stageRef = useTemplateRef<HTMLElement>('stageEl');
@@ -80,6 +97,7 @@ const packImportDrawerId = useId();
 const regexErrorId = useId();
 const zoneHintId = useId();
 const resizeHintId = useId();
+const variantLabelId = useId();
 
 const t = computed(() => resolveTranslations(translations));
 
@@ -91,6 +109,9 @@ const packImportJson = shallowRef<string>('');
 const packImportErrors = shallowRef<string[]>([]);
 const saveSuccessMessage = shallowRef<string | null>(null);
 const newTransformType = shallowRef<TransformType>('trim');
+const driftHeatmapEnabled = shallowRef<boolean>(false);
+const newVariantLabel = shallowRef<string>('');
+const liveAnnouncement = shallowRef<string>('');
 
 const activePageData = computed(() => {
   const pages = scan?.result?.pages ?? [];
@@ -205,6 +226,34 @@ const visibleZones = computed(() =>
     return zone.page_target === activePage.value;
   }),
 );
+
+const visibleDriftHeatmap = computed(() => {
+  if (!driftHeatmapEnabled.value || !driftReport?.heatmap) {
+    return [];
+  }
+  return driftReport.heatmap.filter((entry) => entry.page === activePage.value);
+});
+
+const driftSuggestedPatches = computed<DriftSuggestedPatch[]>(() => {
+  if (!driftReport?.zones) {
+    return [];
+  }
+  const patches: DriftSuggestedPatch[] = [];
+  for (const zone of driftReport.zones) {
+    if (zone.suggested_patch !== null) {
+      patches.push(zone.suggested_patch);
+    }
+  }
+  return patches;
+});
+
+const selectedZoneDriftPatch = computed<DriftSuggestedPatch | null>(() => {
+  const zone = selectedZone.value;
+  if (!zone || !driftReport?.zones) {
+    return null;
+  }
+  return driftReport.zones.find((item) => item.zone_id === zone.id)?.suggested_patch ?? null;
+});
 
 const availableTargetFieldPaths = computed<string[]>(() => {
   if (!targetSchema) {
@@ -845,8 +894,54 @@ async function handleSave(): Promise<void> {
   const saved = await builder.save();
   if (saved !== null) {
     saveSuccessMessage.value = `Saved "${saved.name}" (v${saved.version}).`;
+    liveAnnouncement.value = saveSuccessMessage.value;
     emit('saved', saved);
   }
+}
+
+async function handleRunSimulation(): Promise<void> {
+  const report = await builder.simulate();
+  if (report !== null) {
+    const count = report.snapshot_count ?? report.tested_count;
+    liveAnnouncement.value = `Simulation finished across ${count} snapshot${count === 1 ? '' : 's'}.`;
+    emit('simulated', report);
+  }
+}
+
+function handleCreateVariant(): void {
+  const label = newVariantLabel.value.trim();
+  if (label.length === 0) {
+    return;
+  }
+  emit('create-variant', label);
+  newVariantLabel.value = '';
+  liveAnnouncement.value = `Requested variant "${label}".`;
+}
+
+function handleDeleteVariant(variant: OcrTemplateVariantData): void {
+  emit('delete-variant', variant.id);
+  liveAnnouncement.value = `Requested deletion of variant "${variant.label}".`;
+}
+
+function handleApplyDriftPatch(patch: DriftSuggestedPatch): void {
+  builder.updateZone(patch.zone_id, {
+    bbox: patch.suggested_bbox,
+    page_target: patch.page,
+  });
+  emit('apply-drift-patch', patch);
+  liveAnnouncement.value = `Updated zone ${patch.zone_id} to suggested bounds.`;
+}
+
+function toggleDriftHeatmap(): void {
+  driftHeatmapEnabled.value = !driftHeatmapEnabled.value;
+  liveAnnouncement.value = driftHeatmapEnabled.value
+    ? 'Drift heatmap overlay enabled.'
+    : 'Drift heatmap overlay hidden.';
+}
+
+function handleAiDraft(): void {
+  emit('ai-draft');
+  liveAnnouncement.value = 'Requested AI template draft.';
 }
 
 onBeforeUnmount(() => {
@@ -937,6 +1032,15 @@ onBeforeUnmount(() => {
           aria-hidden="true"
           @change="handleImportFile"
         />
+        <button
+          v-if="aiEnabled"
+          type="button"
+          class="ocr-btn ocr-btn-sm ocr-focus-ring"
+          :disabled="isDraftingAi"
+          @click="handleAiDraft"
+        >
+          {{ isDraftingAi ? t.templates.ai_drafting : t.templates.ai_draft }}
+        </button>
         <button
           type="button"
           class="ocr-btn ocr-btn-sm ocr-focus-ring"
@@ -1037,6 +1141,33 @@ onBeforeUnmount(() => {
     <p v-if="saveSuccessMessage" class="ocr-banner ocr-banner-info ocr-tb-alert" role="status" aria-live="polite">
       {{ saveSuccessMessage }}
     </p>
+    <p class="ocr-sr-only" aria-live="polite">
+      {{ liveAnnouncement }}
+    </p>
+
+    <!-- Drift suggested patches strip -->
+    <div v-if="driftSuggestedPatches.length > 0" class="ocr-banner ocr-severity-warning ocr-tb-alert" role="status">
+      <strong>Template drift suggestions ({{ driftSuggestedPatches.length }})</strong>
+      <ul class="ocr-tb-warn-list">
+        <li
+          v-for="patch in driftSuggestedPatches"
+          :key="`dp-${patch.zone_id}`"
+          class="ocr-tb-drift-row"
+        >
+          <span class="ocr-tabular">
+            Zone "{{ patch.zone_id }}" ({{ patch.correction_count }} correction{{ patch.correction_count === 1 ? '' : 's' }})
+          </span>
+          <button
+            type="button"
+            class="ocr-btn ocr-btn-sm ocr-focus-ring"
+            :aria-label="`${t.templates.update_zone} ${patch.zone_id}`"
+            @click="handleApplyDriftPatch(patch)"
+          >
+            {{ t.templates.update_zone }}
+          </button>
+        </li>
+      </ul>
+    </div>
 
     <!-- Zone Tool Selector -->
     <div class="ocr-tb-tools" role="group" aria-label="Zone drawing tool">
@@ -1058,6 +1189,16 @@ onBeforeUnmount(() => {
         @click="addDefaultZone"
       >
         Add {{ activeDrawToolLabel }} zone
+      </button>
+
+      <button
+        type="button"
+        class="ocr-btn ocr-btn-sm ocr-focus-ring"
+        :class="{ 'ocr-btn-active': driftHeatmapEnabled }"
+        :aria-pressed="driftHeatmapEnabled"
+        @click="toggleDriftHeatmap"
+      >
+        {{ t.templates.drift_heatmap }}
       </button>
 
       <div v-if="pages.length > 1" class="ocr-tb-page-picker">
@@ -1153,6 +1294,20 @@ onBeforeUnmount(() => {
             :class="zoneCssClass(drawTool)"
             :style="zoneStyle(draftRect)"
           />
+
+          <!-- Drift heatmap overlays -->
+          <div
+            v-for="entry in visibleDriftHeatmap"
+            :key="`hm-${entry.zone_id}`"
+            class="ocr-drift-overlay ocr-tb-drift-overlay"
+            :style="zoneStyle(entry.bbox)"
+            :title="`${entry.field_key}: ${Math.round(entry.override_rate * 100)}% override rate`"
+            aria-hidden="true"
+          >
+            <span class="ocr-tb-drift-tag ocr-tabular">
+              {{ Math.round(entry.override_rate * 100) }}%
+            </span>
+          </div>
         </div>
       </div>
 
@@ -1577,6 +1732,132 @@ onBeforeUnmount(() => {
             x {{ selectedZone.bbox.x.toFixed(3) }}, y {{ selectedZone.bbox.y.toFixed(3) }},
             w {{ selectedZone.bbox.w.toFixed(3) }}, h {{ selectedZone.bbox.h.toFixed(3) }}
           </p>
+
+          <button
+            v-if="selectedZoneDriftPatch"
+            type="button"
+            class="ocr-btn ocr-btn-sm ocr-focus-ring"
+            @click="handleApplyDriftPatch(selectedZoneDriftPatch)"
+          >
+            {{ t.templates.update_zone }} ({{ selectedZoneDriftPatch.correction_count }})
+          </button>
+        </div>
+
+        <!-- Variants list / create / delete -->
+        <div class="ocr-tb-editor">
+          <h3 class="ocr-tb-section-title ocr-tabular">
+            {{ t.templates.variants_title }} ({{ variants.length }})
+          </h3>
+          <p v-if="variants.length === 0" class="ocr-muted ocr-tb-empty-msg">
+            {{ t.templates.variants_empty }}
+          </p>
+          <ul v-else class="ocr-tb-zone-list">
+            <li
+              v-for="variant in variants"
+              :key="variant.id"
+              class="ocr-tb-zone-item"
+            >
+              <span class="ocr-tb-zone-name">{{ variant.label }}</span>
+              <span
+                class="ocr-pill"
+                :class="variant.is_active ? 'ocr-confidence-high' : 'ocr-surface-subtle'"
+              >
+                {{ variant.is_active ? 'Active' : 'Inactive' }}
+              </span>
+              <button
+                type="button"
+                class="ocr-btn ocr-btn-ghost ocr-btn-sm ocr-focus-ring"
+                :aria-label="`${t.templates.delete_variant}: ${variant.label}`"
+                @click="handleDeleteVariant(variant)"
+              >
+                {{ t.templates.delete_variant }}
+              </button>
+            </li>
+          </ul>
+          <form class="ocr-tb-variant-form" @submit.prevent="handleCreateVariant">
+            <label :for="variantLabelId" class="ocr-sr-only">
+              {{ t.templates.variant_label_placeholder }}
+            </label>
+            <input
+              :id="variantLabelId"
+              v-model="newVariantLabel"
+              type="text"
+              class="ocr-input ocr-focus-ring"
+              :placeholder="t.templates.variant_label_placeholder"
+            />
+            <button
+              type="submit"
+              class="ocr-btn ocr-btn-sm ocr-focus-ring"
+              :disabled="!newVariantLabel.trim()"
+            >
+              {{ t.templates.create_variant }}
+            </button>
+          </form>
+        </div>
+
+        <!-- Dry-run Impact Simulator panel -->
+        <div class="ocr-tb-editor">
+          <div class="ocr-tb-sim-head">
+            <h3 class="ocr-tb-section-title ocr-tb-no-margin">{{ t.templates.simulator_title }}</h3>
+            <button
+              type="button"
+              class="ocr-btn ocr-btn-sm ocr-focus-ring"
+              :disabled="!builder.template.value.id || builder.isSimulating.value"
+              @click="handleRunSimulation"
+            >
+              {{ builder.isSimulating.value ? t.templates.simulating : t.templates.run_simulation }}
+            </button>
+          </div>
+          <p v-if="!builder.template.value.id" class="ocr-subtle ocr-tb-empty-msg">
+            Save the template before running a dry-run simulation.
+          </p>
+          <div v-if="builder.simulationReport.value" class="ocr-panel-muted ocr-tb-sim-report">
+            <div class="ocr-tb-sim-pills ocr-tabular">
+              <span class="ocr-pill ocr-surface-subtle">
+                Tested {{ builder.simulationReport.value.snapshot_count ?? builder.simulationReport.value.tested_count }}
+              </span>
+              <span class="ocr-pill ocr-confidence-high">
+                Improved {{ builder.simulationReport.value.counts?.improved ?? builder.simulationReport.value.improved_count }}
+              </span>
+              <span class="ocr-pill ocr-severity-error">
+                Regressed {{ builder.simulationReport.value.counts?.regressed ?? builder.simulationReport.value.regressed_count }}
+              </span>
+              <span
+                v-if="builder.simulationReport.value.counts?.broken"
+                class="ocr-pill ocr-severity-error"
+              >
+                Broken {{ builder.simulationReport.value.counts.broken }}
+              </span>
+              <span class="ocr-pill ocr-surface-subtle">
+                Unchanged {{ builder.simulationReport.value.counts?.unchanged ?? builder.simulationReport.value.unchanged_count }}
+              </span>
+              <span
+                v-if="typeof builder.simulationReport.value.pass_rate === 'number'"
+                class="ocr-pill ocr-confidence-high"
+              >
+                Pass {{ Math.round(builder.simulationReport.value.pass_rate * 100) }}%
+              </span>
+            </div>
+
+            <ul
+              v-if="builder.simulationReport.value.snapshots && builder.simulationReport.value.snapshots.length > 0"
+              class="ocr-tb-zone-list"
+            >
+              <li
+                v-for="snap in builder.simulationReport.value.snapshots"
+                :key="snap.id"
+                class="ocr-tb-zone-item"
+              >
+                <span class="ocr-tb-zone-name">{{ snap.label }}</span>
+                <span
+                  class="ocr-pill"
+                  :class="snap.passed ? 'ocr-confidence-high' : 'ocr-severity-error'"
+                >
+                  {{ snap.passed ? 'Pass' : 'Fail' }}
+                </span>
+              </li>
+            </ul>
+          </div>
         </div>
       </aside>
     </div>
@@ -1968,5 +2249,51 @@ onBeforeUnmount(() => {
 .ocr-tb-coords {
   margin: 0;
   font-size: 0.75rem;
+}
+
+.ocr-tb-drift-overlay {
+  position: absolute;
+  pointer-events: none;
+  border-radius: 2px;
+  z-index: 6;
+}
+
+.ocr-tb-drift-tag {
+  position: absolute;
+  right: 0;
+  top: 0;
+  padding: 0 0.25rem;
+  font-size: 0.625rem;
+  font-weight: 700;
+  background-color: var(--ocr-warning-bg);
+  color: var(--ocr-warning-fg);
+  border-bottom-left-radius: 2px;
+}
+
+.ocr-tb-variant-form {
+  display: flex;
+  gap: 0.375rem;
+  align-items: center;
+}
+
+.ocr-tb-sim-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.375rem;
+}
+
+.ocr-tb-sim-report {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.5rem;
+}
+
+.ocr-tb-sim-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
 }
 </style>

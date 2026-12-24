@@ -11,6 +11,7 @@ export type {
   AiCapabilities,
   AiConsentPayload,
   AiDeltaEventData,
+  AiDiffEventData,
   AiDoneEventData,
   AiErrorEventData,
   AiGroundingEntry,
@@ -19,6 +20,7 @@ export type {
   AiSseEvent,
   AuditAction,
   AuditLogEntry,
+  BatchHeartbeatResponse,
   BatchStatus,
   BoundingBox,
   CanvasAnalysisMetrics,
@@ -26,22 +28,39 @@ export type {
   CanvasWorkerResponse,
   CapabilitiesLimits,
   CapabilitiesPayload,
+  ChunkUploadInitRequest,
+  ChunkUploadInitResponse,
+  ChunkUploadPartResponse,
+  ChunkUploadProgress,
   ContextScope,
   DataLocality,
   DiffHunk,
   DocumentQualityReport,
+  DriftHeatmapEntry,
+  DriftSuggestedPatch,
+  DriftZoneReport,
   DriverCapability,
   ExecutionTrace,
   ExportFormat,
   ExtractionStatus,
   ExtractionStrategy,
+  ImpactSimulationCounts,
+  ImpactSimulationFieldDiff,
+  ImpactSimulationFieldStatus,
+  ImpactSimulationSnapshot,
+  LockConflictInfo,
+  MapperDraftPayload,
   Matrix3x3,
   OcrApiErrorPayload,
   OcrBarcodeResult,
+  OcrBatchSummary,
   OcrBlock,
+  OcrCommandItem,
   OcrDuplicateReference,
+  OcrExtractionItem,
   OcrFieldSchema,
   OcrFigureResult,
+  OcrFontFamily,
   OcrLine,
   OcrPageResult,
   OcrProfile,
@@ -51,6 +70,7 @@ export type {
   OcrTargetSchema,
   OcrTemplateData,
   OcrTemplateDefinition,
+  OcrTemplateVariantData,
   OcrTemplateZone,
   OcrTranslations,
   OcrWarning,
@@ -70,8 +90,10 @@ export type {
   ReadingDirection,
   RedactionBox,
   RelationCandidate,
+  ResolvedOcrTranslations,
   ResolvedRelationResult,
   RetentionPolicy,
+  ReviewerNote,
   SavedPrompt,
   ScanProgress,
   ScanResponse,
@@ -83,6 +105,7 @@ export type {
   TargetSummary,
   TargetValidationRequest,
   TargetValidationResponse,
+  TemplateDriftReport,
   TemplateFallbackRule,
   TemplateMarginMask,
   TemplateMatchCandidate,
@@ -99,6 +122,7 @@ export type {
   TesseractWorkerRequest,
   TesseractWorkerResponse,
   TransformType,
+  TriagePageItem,
   UndoCommitResponse,
   WorkerErrorCode,
   WorkerRequest,
@@ -173,6 +197,42 @@ export {
 } from './utils/canvasRedactor';
 export type { FlattenRedactionOptions, RedactionImageSource } from './utils/canvasRedactor';
 
+export {
+  DEFAULT_DRAFT_DB_NAME,
+  DEFAULT_DRAFT_DB_VERSION,
+  DEFAULT_DRAFT_MAX_ENTRIES,
+  DEFAULT_DRAFT_STORE_NAME,
+  DEFAULT_DRAFT_TTL_MS,
+  clearDrafts,
+  createDraftStore,
+  deleteDraft,
+  getDefaultDraftStore,
+  isIndexedDbAvailable,
+  loadDraft,
+  saveDraft,
+} from './utils/indexedDbDrafts';
+export type {
+  DraftEnvelope,
+  DraftStore,
+  IndexedDbDraftStoreOptions,
+} from './utils/indexedDbDrafts';
+
+export {
+  DEFAULT_CHUNK_MAX_RETRIES,
+  DEFAULT_CHUNK_RETRY_BASE_MS,
+  DEFAULT_CHUNK_SIZE_BYTES,
+  abortChunkUpload,
+  completeChunkUpload,
+  initChunkUpload,
+  uploadChunkPart,
+  uploadFileInChunks,
+} from './utils/chunkUploader';
+export type {
+  ChunkRequestOptions,
+  ChunkUploadCompleteResult,
+  ChunkUploadOptions,
+} from './utils/chunkUploader';
+
 export { analyzeImageData, applyGrayscaleAndContrast } from './workers/canvas.worker';
 
 // Headless Vue 3 composables
@@ -180,11 +240,22 @@ export { useOcr } from './composables/useOcr';
 export type {
   BrowserWasmScanOptions,
   ReocrRegionResponse,
+  UploadChunkedOptions,
   UploadScanOptions,
   UseOcrOptions,
   UseOcrReturn,
   UseOcrStatus,
 } from './composables/useOcr';
+
+export {
+  DEFAULT_HEARTBEAT_INTERVAL_MS,
+  useOcrBatchInbox,
+} from './composables/useOcrBatchInbox';
+export type {
+  ApproveExtractionOverrides,
+  UseOcrBatchInboxOptions,
+  UseOcrBatchInboxReturn,
+} from './composables/useOcrBatchInbox';
 
 export { useOcrCanvas } from './composables/useOcrCanvas';
 export type {
@@ -228,6 +299,7 @@ export type {
 export { useOcrAi } from './composables/useOcrAi';
 export type {
   AiAssistParams,
+  SavePromptInput,
   UseOcrAiOptions,
   UseOcrAiReturn,
 } from './composables/useOcrAi';

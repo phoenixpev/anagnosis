@@ -5,17 +5,25 @@ declare(strict_types=1);
 use Illuminate\Support\Facades\Route;
 use Phoenixpev\Anagnosis\Http\Controllers\AiAssistController;
 use Phoenixpev\Anagnosis\Http\Controllers\AuditLogController;
+use Phoenixpev\Anagnosis\Http\Controllers\BatchController;
 use Phoenixpev\Anagnosis\Http\Controllers\CapabilitiesController;
+use Phoenixpev\Anagnosis\Http\Controllers\ChunkedUploadController;
+use Phoenixpev\Anagnosis\Http\Controllers\DossierController;
+use Phoenixpev\Anagnosis\Http\Controllers\ExtractionController;
+use Phoenixpev\Anagnosis\Http\Controllers\GdprController;
 use Phoenixpev\Anagnosis\Http\Controllers\PreviewController;
+use Phoenixpev\Anagnosis\Http\Controllers\SavedPromptController;
 use Phoenixpev\Anagnosis\Http\Controllers\ScanController;
 use Phoenixpev\Anagnosis\Http\Controllers\TargetController;
 use Phoenixpev\Anagnosis\Http\Controllers\TemplateController;
+use Phoenixpev\Anagnosis\Http\Controllers\TemplateVariantController;
+use Phoenixpev\Anagnosis\Http\Controllers\TemplateWorkflowController;
 use Phoenixpev\Anagnosis\Http\Middleware\EnsureAiProviderActive;
 use Phoenixpev\Anagnosis\Http\Middleware\VerifyScanOwnership;
 
 /*
 |--------------------------------------------------------------------------
-| Anagnosis OCR Web Routes (25 v1.0 routes — spec §3.6)
+| Anagnosis OCR Web Routes (v1.0 + v1.1 Power Workflows)
 |--------------------------------------------------------------------------
 */
 
@@ -23,6 +31,21 @@ $rateLimit = max(1, (int) config('ocr.limits.rate_limit_per_minute', 30));
 
 Route::get('/capabilities', [CapabilitiesController::class, 'show'])
     ->name('ocr.capabilities');
+
+// Chunked uploads must precede `/scans/{scan}` so `chunks` is never captured as `{scan}`.
+Route::post('/scans/chunks', [ChunkedUploadController::class, 'initiate'])
+    ->middleware('throttle:ocr')
+    ->name('ocr.scans.chunks.initiate');
+
+Route::post('/scans/chunks/{uploadId}', [ChunkedUploadController::class, 'append'])
+    ->name('ocr.scans.chunks.append');
+
+Route::post('/scans/chunks/{uploadId}/complete', [ChunkedUploadController::class, 'complete'])
+    ->middleware('throttle:ocr')
+    ->name('ocr.scans.chunks.complete');
+
+Route::delete('/scans/chunks/{uploadId}', [ChunkedUploadController::class, 'abort'])
+    ->name('ocr.scans.chunks.abort');
 
 Route::post('/scans', [ScanController::class, 'store'])
     ->middleware("throttle:{$rateLimit},1")
@@ -49,9 +72,21 @@ Route::post('/scans/{scan}/preprocess-preview', [ScanController::class, 'preproc
     ->middleware(['throttle:ocr', VerifyScanOwnership::class])
     ->name('ocr.scans.preprocess_preview');
 
+Route::post('/scans/{scan}/reocr-region', [ScanController::class, 'reocrRegion'])
+    ->middleware(['throttle:ocr', VerifyScanOwnership::class])
+    ->name('ocr.scans.reocr_region');
+
+Route::post('/scans/{scan}/apply-template', [ScanController::class, 'applyTemplate'])
+    ->middleware(['throttle:ocr', VerifyScanOwnership::class])
+    ->name('ocr.scans.apply_template');
+
 Route::post('/scans/{scan}/redact', [ScanController::class, 'redact'])
     ->middleware(['throttle:ocr', VerifyScanOwnership::class])
     ->name('ocr.scans.redact');
+
+Route::post('/scans/{scan}/redact-pdf', [ScanController::class, 'redactPdf'])
+    ->middleware(['throttle:ocr', VerifyScanOwnership::class])
+    ->name('ocr.scans.redact_pdf');
 
 Route::post('/scans/{scan}/patch-text-layer', [ScanController::class, 'patchTextLayer'])
     ->middleware(['throttle:ocr', VerifyScanOwnership::class])
@@ -69,6 +104,26 @@ if ($registerAiRoutes) {
     Route::post('/scans/{scan}/ai/assist', [AiAssistController::class, 'assist'])
         ->middleware(['throttle:ocr', VerifyScanOwnership::class, EnsureAiProviderActive::class])
         ->name('ocr.scans.ai.assist');
+
+    Route::post('/templates/draft', [TemplateWorkflowController::class, 'draft'])
+        ->middleware(['throttle:ocr', EnsureAiProviderActive::class])
+        ->name('ocr.templates.draft');
+
+    Route::get('/ai/prompts', [SavedPromptController::class, 'index'])
+        ->middleware(EnsureAiProviderActive::class)
+        ->name('ocr.ai.prompts.index');
+
+    Route::post('/ai/prompts', [SavedPromptController::class, 'store'])
+        ->middleware(EnsureAiProviderActive::class)
+        ->name('ocr.ai.prompts.store');
+
+    Route::put('/ai/prompts/{prompt}', [SavedPromptController::class, 'update'])
+        ->middleware(EnsureAiProviderActive::class)
+        ->name('ocr.ai.prompts.update');
+
+    Route::delete('/ai/prompts/{prompt}', [SavedPromptController::class, 'destroy'])
+        ->middleware(EnsureAiProviderActive::class)
+        ->name('ocr.ai.prompts.destroy');
 }
 
 Route::get('/targets/{target}/schema', [TargetController::class, 'schema'])
@@ -100,6 +155,25 @@ Route::get('/templates', [TemplateController::class, 'index'])
 Route::post('/templates', [TemplateController::class, 'store'])
     ->name('ocr.templates.store');
 
+Route::post('/templates/{template}/simulate', [TemplateWorkflowController::class, 'simulate'])
+    ->middleware('throttle:ocr')
+    ->name('ocr.templates.simulate');
+
+Route::get('/templates/{template}/drift', [TemplateWorkflowController::class, 'drift'])
+    ->name('ocr.templates.drift');
+
+Route::get('/templates/{template}/variants', [TemplateVariantController::class, 'index'])
+    ->name('ocr.templates.variants.index');
+
+Route::post('/templates/{template}/variants', [TemplateVariantController::class, 'store'])
+    ->name('ocr.templates.variants.store');
+
+Route::put('/templates/{template}/variants/{variant}', [TemplateVariantController::class, 'update'])
+    ->name('ocr.templates.variants.update');
+
+Route::delete('/templates/{template}/variants/{variant}', [TemplateVariantController::class, 'destroy'])
+    ->name('ocr.templates.variants.destroy');
+
 Route::get('/templates/{template}/export', [TemplateController::class, 'export'])
     ->name('ocr.templates.export');
 
@@ -111,6 +185,63 @@ Route::put('/templates/{template}', [TemplateController::class, 'update'])
 
 Route::delete('/templates/{template}', [TemplateController::class, 'destroy'])
     ->name('ocr.templates.destroy');
+
+Route::get('/batches', [BatchController::class, 'index'])
+    ->name('ocr.batches.index');
+
+Route::post('/batches', [BatchController::class, 'store'])
+    ->middleware('throttle:ocr')
+    ->name('ocr.batches.store');
+
+Route::get('/batches/{batch}', [BatchController::class, 'show'])
+    ->name('ocr.batches.show');
+
+Route::delete('/batches/{batch}', [BatchController::class, 'destroy'])
+    ->name('ocr.batches.destroy');
+
+Route::post('/batches/{batch}/collate-duplex', [BatchController::class, 'collateDuplex'])
+    ->name('ocr.batches.collate_duplex');
+
+Route::get('/extractions', [ExtractionController::class, 'index'])
+    ->name('ocr.extractions.index');
+
+Route::get('/extractions/{extraction}', [ExtractionController::class, 'show'])
+    ->name('ocr.extractions.show');
+
+Route::patch('/extractions/{extraction}', [ExtractionController::class, 'update'])
+    ->name('ocr.extractions.update');
+
+Route::post('/extractions/{extraction}/approve', [ExtractionController::class, 'approve'])
+    ->name('ocr.extractions.approve');
+
+Route::post('/extractions/{extraction}/notes', [ExtractionController::class, 'addNote'])
+    ->name('ocr.extractions.notes.store');
+
+Route::post('/extractions/{extraction}/heartbeat', [ExtractionController::class, 'heartbeat'])
+    ->name('ocr.extractions.heartbeat');
+
+Route::get('/dossiers', [DossierController::class, 'index'])
+    ->name('ocr.dossiers.index');
+
+Route::post('/dossiers', [DossierController::class, 'store'])
+    ->name('ocr.dossiers.store');
+
+Route::get('/dossiers/{dossier}', [DossierController::class, 'show'])
+    ->name('ocr.dossiers.show');
+
+Route::post('/dossiers/{dossier}/documents', [DossierController::class, 'attachDocument'])
+    ->name('ocr.dossiers.documents.attach');
+
+Route::delete('/dossiers/{dossier}', [DossierController::class, 'destroy'])
+    ->name('ocr.dossiers.destroy');
+
+Route::get('/gdpr/export', [GdprController::class, 'export'])
+    ->middleware('throttle:ocr')
+    ->name('ocr.gdpr.export');
+
+Route::post('/gdpr/erase', [GdprController::class, 'erase'])
+    ->middleware('throttle:ocr')
+    ->name('ocr.gdpr.erase');
 
 Route::get('/audit-logs', [AuditLogController::class, 'index'])
     ->name('ocr.audit_logs.index');

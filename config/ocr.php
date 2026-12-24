@@ -47,6 +47,8 @@ return [
         'tesseract' => [
             'binary' => env('TESSERACT_BINARY'),
             'tessdata_dir' => env('TESSDATA_DIR'),
+            'user_words_path' => env('TESSERACT_USER_WORDS_PATH') ?: null,
+            'user_patterns_path' => env('TESSERACT_USER_PATTERNS_PATH') ?: null,
             'languages' => ['eng'],
             'oem' => 3,
             'psm' => 3,
@@ -81,6 +83,9 @@ return [
         ],
         'apple_vision' => [
             'binary' => env('OCR_APPLE_VISION_BINARY'),
+        ],
+        'barcode' => [
+            'zbarimg_binary' => env('ZBARIMG_BINARY') ?: null,
         ],
         'fixture' => [
             'fixtures_path' => env('OCR_FIXTURES_PATH', resource_path('ocr-fixtures')),
@@ -262,5 +267,20 @@ return [
             'application/pdf',
         ],
         'allow_container_uploads' => false, // v2.0: enables application/zip, message/rfc822, .docx
+    ],
+
+    'notifications' => [
+        'channels' => ['database'],
+        'template_drift_channels' => null, // null = inherit notifications.channels
+        'batch_completed_channels' => null, // null = inherit notifications.channels
+        'review_required_channels' => null, // null = inherit notifications.channels
+        'notifiable_resolver' => null, // ?callable(OcrTemplateDriftDetected): (object|iterable<object>|null)
+    ],
+
+    'features' => [
+        'templates' => true,
+        'template_inheritance' => true,
+        'template_drift_detection' => true,
+        'impact_simulator' => true,
     ],
 ];

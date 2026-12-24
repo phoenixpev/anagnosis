@@ -65,6 +65,17 @@ return [
         'preview_not_found' => 'No preview image is available for this page.',
         'redaction_not_found' => 'No redacted output is available for this scan.',
         'no_page_images' => 'No raster page images are available to build a searchable PDF.',
+        'upload_not_found' => 'The requested chunked upload session could not be found.',
+        'variant_not_found' => 'The requested template variant could not be found.',
+        'batch_not_found' => 'The requested OCR batch could not be found.',
+        'extraction_not_found' => 'The requested OCR extraction could not be found.',
+        'dossier_not_found' => 'The requested OCR dossier could not be found.',
+        'prompt_not_found' => 'The requested saved prompt could not be found.',
+        'document_not_found' => 'The requested OCR document could not be found.',
+        'confirmation_required' => 'Explicit confirmation is required to complete this action.',
+        'reocr_unavailable' => 'Region re-OCR is unavailable because no compatible OCR driver binary is installed.',
+        'template_inheritance_error' => 'The template inheritance chain could not be resolved.',
+        'not_a_pdf' => 'This operation requires a PDF document.',
     ],
 
     'quality' => [
