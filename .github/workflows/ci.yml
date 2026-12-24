@@ -256,6 +256,9 @@ jobs:
           pnpm run build
           pnpm --dir demo run build
 
+      - name: Typecheck demo (vue-tsc)
+        run: pnpm --dir demo run typecheck
+
       - name: Bootstrap demo SQLite DB & synthetic samples
         run: |
           [ -f demo/.env ] || cp demo/.env.example demo/.env
@@ -266,7 +269,8 @@ jobs:
           php demo/artisan demo:generate-samples
 
       - name: Run demo Pest Feature tests
-        run: php demo/artisan test
+        working-directory: demo
+        run: php artisan test
 
       - name: Cache Playwright browsers
         id: playwright-cache
@@ -294,3 +298,43 @@ jobs:
             demo/playwright-report/
             demo/test-results/
           retention-days: 7
+
+  security-audit:
+    name: Security Dependency Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup PHP 8.4 (Composer)
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          coverage: none
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node 22.x
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.x'
+
+      # Blocking: known vulnerabilities in PHP lockfiles must fail CI.
+      - name: Audit root Composer lockfile
+        continue-on-error: false
+        run: composer audit --locked
+
+      - name: Audit demo Composer lockfile
+        continue-on-error: false
+        run: composer --working-dir=demo audit --locked
+
+      # Advisory: surfaces high/critical advisories in pnpm-lock.yaml (including
+      # build/test devDependencies) without blocking unrelated PRs while upstream
+      # patches are triaged. Flip to false once verified clean in CI.
+      - name: Audit pnpm lockfile (high and critical advisories)
+        continue-on-error: true
+        run: pnpm audit --audit-level=high
