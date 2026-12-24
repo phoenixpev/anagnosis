@@ -65,6 +65,7 @@ export interface UseOcrBatchInboxReturn {
   approvedCount: ComputedRef<number>;
   rejectedCount: ComputedRef<number>;
   error: Readonly<Ref<string | null>>;
+  errorCode: Readonly<Ref<string | null>>;
   announcement: Readonly<Ref<string>>;
   loadBatch: () => Promise<OcrBatchSummary | null>;
   selectExtraction: (id: string) => void;
@@ -220,6 +221,7 @@ export function useOcrBatchInbox(
   const isSaving = shallowRef<boolean>(false);
   const isHeartbeatActive = shallowRef<boolean>(false);
   const error = shallowRef<string | null>(null);
+  const errorCode = shallowRef<string | null>(null);
   const announcement = shallowRef<string>('');
 
   const activeExtraction = computed<OcrExtractionItem | null>(() => {
@@ -499,6 +501,7 @@ export function useOcrBatchInbox(
     loadController = controller;
     isLoading.value = true;
     error.value = null;
+    errorCode.value = null;
 
     try {
       const { data } = await ocrFetchJson<unknown>(
@@ -544,6 +547,7 @@ export function useOcrBatchInbox(
         return null;
       }
       error.value = cause instanceof Error ? cause.message : 'Failed to load batch queue.';
+      errorCode.value = cause instanceof OcrApiError ? cause.code : null;
       return null;
     } finally {
       if (loadController === controller) {
@@ -565,6 +569,7 @@ export function useOcrBatchInbox(
     actionController = controller;
     isSaving.value = true;
     error.value = null;
+    errorCode.value = null;
 
     try {
       const { data } = await ocrFetchJson<OcrExtractionItem>(
@@ -593,6 +598,7 @@ export function useOcrBatchInbox(
         return null;
       }
       error.value = cause instanceof Error ? cause.message : 'Failed to reload extraction.';
+      errorCode.value = cause instanceof OcrApiError ? cause.code : null;
       return null;
     } finally {
       if (actionController === controller) {
@@ -616,6 +622,7 @@ export function useOcrBatchInbox(
     actionController = controller;
     isSaving.value = true;
     error.value = null;
+    errorCode.value = null;
 
     const targetKey = overrides.target_key ?? toValue(options.targetKey) ?? current.target_key;
     const requestBody: Record<string, unknown> = {
@@ -680,11 +687,13 @@ export function useOcrBatchInbox(
         return null;
       }
       if (cause instanceof OcrApiError && cause.status === 409) {
+        errorCode.value = cause.code;
         lockConflict.value = extractConflictFromError(current.id, cause);
         stopHeartbeat();
         announcement.value = 'Optimistic lock conflict. Reload latest before approving.';
         return null;
       }
+      errorCode.value = cause instanceof OcrApiError ? cause.code : null;
       error.value = cause instanceof Error ? cause.message : 'Failed to approve extraction.';
       return null;
     } finally {
@@ -707,6 +716,7 @@ export function useOcrBatchInbox(
     actionController = controller;
     isSaving.value = true;
     error.value = null;
+    errorCode.value = null;
 
     const nextIdBeforeDelete = findNextExtractionId(current.id, true);
 
@@ -747,11 +757,13 @@ export function useOcrBatchInbox(
         return false;
       }
       if (cause instanceof OcrApiError && cause.status === 409) {
+        errorCode.value = cause.code;
         lockConflict.value = extractConflictFromError(current.id, cause);
         stopHeartbeat();
         announcement.value = 'Optimistic lock conflict. Reload latest before deleting.';
         return false;
       }
+      errorCode.value = cause instanceof OcrApiError ? cause.code : null;
       error.value = cause instanceof Error ? cause.message : 'Failed to delete extraction.';
       return false;
     } finally {
@@ -789,6 +801,7 @@ export function useOcrBatchInbox(
     actionController = controller;
     isSaving.value = true;
     error.value = null;
+    errorCode.value = null;
 
     try {
       const { data } = await ocrFetchJson<unknown>(
@@ -872,11 +885,13 @@ export function useOcrBatchInbox(
         return null;
       }
       if (cause instanceof OcrApiError && cause.status === 409) {
+        errorCode.value = cause.code;
         lockConflict.value = extractConflictFromError(targetId, cause);
         stopHeartbeat();
         announcement.value = 'Optimistic lock conflict while saving note.';
         return null;
       }
+      errorCode.value = cause instanceof OcrApiError ? cause.code : null;
       error.value = cause instanceof Error ? cause.message : 'Failed to save reviewer note.';
       return null;
     } finally {
@@ -911,6 +926,7 @@ export function useOcrBatchInbox(
     actionController = controller;
     isSaving.value = true;
     error.value = null;
+    errorCode.value = null;
 
     const requestBody: Record<string, unknown> = {
       version_lock: current.version_lock,
@@ -936,17 +952,21 @@ export function useOcrBatchInbox(
         return null;
       }
 
+      const latestCurrent = extractions.value.find((item) => item.id === targetId) ?? current;
       const returned = isPlainRecord(data.extraction) ? data.extraction : data;
       const incoming = returned as Partial<OcrExtractionItem>;
-      const updated = mergeExtractionPreservingDisplay(current, {
-        ...current,
+      const incomingVersion =
+        typeof incoming.version_lock === 'number' ? incoming.version_lock : null;
+      const nextVersion =
+        incomingVersion !== null && incomingVersion >= latestCurrent.version_lock
+          ? incomingVersion
+          : Math.max(latestCurrent.version_lock, current.version_lock + 1);
+      const updated = mergeExtractionPreservingDisplay(latestCurrent, {
+        ...latestCurrent,
         ...incoming,
-        id: current.id,
+        id: latestCurrent.id,
         status: incoming.status ?? defaultStatus,
-        version_lock:
-          typeof incoming.version_lock === 'number'
-            ? incoming.version_lock
-            : current.version_lock + 1,
+        version_lock: nextVersion,
       });
 
       replaceExtraction(updated);
@@ -963,18 +983,36 @@ export function useOcrBatchInbox(
       if (isAbortError(cause) || seq !== actionSeq) {
         return null;
       }
-      if (cause instanceof OcrApiError && cause.status === 409) {
+      if (
+        cause instanceof OcrApiError &&
+        cause.status === 409 &&
+        cause.code === 'optimistic_lock_conflict'
+      ) {
+        errorCode.value = cause.code;
         lockConflict.value = extractConflictFromError(current.id, cause);
         stopHeartbeat();
         announcement.value = 'Optimistic lock conflict. Reload latest before continuing.';
         return null;
       }
-      if (cause instanceof OcrApiError && cause.status === 403) {
-        error.value =
-          cause.message || 'Self-approval is forbidden under four-eyes dual control.';
+      if (cause instanceof OcrApiError) {
+        errorCode.value = cause.code;
+        if (cause.status === 403) {
+          error.value =
+            cause.message || 'Self-approval is forbidden under four-eyes dual control.';
+          announcement.value = error.value;
+          return null;
+        }
+        if (cause.status === 409 && cause.code === 'invalid_extraction_state') {
+          error.value =
+            cause.message || 'This extraction cannot perform that action in its current state.';
+          announcement.value = error.value;
+          return null;
+        }
+        error.value = cause.message || 'Dual-control approval action failed.';
         announcement.value = error.value;
         return null;
       }
+      errorCode.value = null;
       error.value = cause instanceof Error ? cause.message : 'Dual-control approval action failed.';
       return null;
     } finally {
@@ -1035,11 +1073,18 @@ export function useOcrBatchInbox(
     () => toValue(batchId),
     (nextId, prevId) => {
       if (prevId !== undefined && nextId !== prevId) {
+        loadSeq += 1;
+        actionSeq += 1;
         stopHeartbeat();
         loadController?.abort();
+        loadController = null;
         actionController?.abort();
+        actionController = null;
+        isLoading.value = false;
+        isSaving.value = false;
         lockConflict.value = null;
         error.value = null;
+        errorCode.value = null;
         notifiedCompletedBatchId = null;
       }
     },
@@ -1087,6 +1132,7 @@ export function useOcrBatchInbox(
     approvedCount,
     rejectedCount,
     error: readonly(error),
+    errorCode: readonly(errorCode),
     announcement: readonly(announcement),
     loadBatch,
     selectExtraction,

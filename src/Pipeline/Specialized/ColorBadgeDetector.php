@@ -56,6 +56,8 @@ final class ColorBadgeDetector
             return $fallback;
         }
 
+        imagepalettetotruecolor($image);
+
         try {
             $imgW = imagesx($image);
             $imgH = imagesy($image);

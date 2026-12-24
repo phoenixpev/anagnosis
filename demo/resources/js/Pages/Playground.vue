@@ -17,7 +17,7 @@ import {
   OcrMobileCameraCapture,
   OcrPipelineInspector,
 } from '@phoenixpev/anagnosis/components'
-import { computed, onBeforeUnmount, ref, shallowRef, useId, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, shallowRef, useId, useTemplateRef, watch } from 'vue'
 import DemoLayout from '@/Layouts/DemoLayout.vue'
 import {
   LOCALITY_META,
@@ -28,6 +28,10 @@ import {
 
 defineOptions({ layout: DemoLayout })
 
+interface PlaygroundTargetSchema extends OcrTargetSchema {
+  field_rules?: Readonly<Record<string, readonly string[]>>
+}
+
 const {
   targets = [],
   pipelineTrace = null,
@@ -35,7 +39,7 @@ const {
   pipelineSnapshots = [],
   debugEnabled = false,
 } = defineProps<{
-  targets?: readonly OcrTargetSchema[]
+  targets?: readonly PlaygroundTargetSchema[]
   pipelineTrace?: ExecutionTrace | null
   stageSnapshots?: readonly PipelineStageSnapshot[]
   pipelineSnapshots?: readonly PipelineStageSnapshot[]
@@ -95,7 +99,7 @@ interface CapturedCameraSummary {
   selectedFrameIndex: number
 }
 
-const DEFAULT_TARGET_KEYS: readonly string[] = ['invoice', 'contact_quick_fill']
+const DEFAULT_TARGET_KEYS: readonly string[] = ['invoice', 'contact']
 
 function pickDefaultSampleId(): string {
   const list = demoState.value.samples
@@ -118,13 +122,13 @@ let shareLinkAbortController: AbortController | null = null
 let copyTimer: ReturnType<typeof setTimeout> | null = null
 
 // Live OcrTarget Playground state
-const fetchedTargets = ref<OcrTargetSchema[]>([])
+const fetchedTargets = ref<PlaygroundTargetSchema[]>([])
 const isLoadingTarget = shallowRef(false)
 const targetError = shallowRef<string | null>(null)
 const targetStatus = shallowRef<string | null>(null)
 
-const availableTargets = computed<readonly OcrTargetSchema[]>(() => {
-  const byKey = new Map<string, OcrTargetSchema>()
+const availableTargets = computed<readonly PlaygroundTargetSchema[]>(() => {
+  const byKey = new Map<string, PlaygroundTargetSchema>()
   for (const item of targets) {
     byKey.set(item.key, item)
   }
@@ -140,17 +144,30 @@ const selectedTargetKey = shallowRef<string>(
   targets[0]?.key ?? DEFAULT_TARGET_KEYS[0] ?? 'invoice',
 )
 
-const activeTargetSchema = computed<OcrTargetSchema | null>(
+const activeTargetSchema = computed<PlaygroundTargetSchema | null>(
   () => availableTargets.value.find((item) => item.key === selectedTargetKey.value) ?? null,
 )
 
 const targetButtonKeys = computed<readonly string[]>(() => {
-  const keys = new Set<string>(availableTargets.value.map((item) => item.key))
-  for (const fallback of DEFAULT_TARGET_KEYS) {
-    keys.add(fallback)
+  if (availableTargets.value.length === 0) {
+    return DEFAULT_TARGET_KEYS
   }
-  return Array.from(keys)
+  return availableTargets.value.map((item) => item.key)
 })
+
+function resolveFieldRules(
+  schema: PlaygroundTargetSchema,
+  field: PlaygroundTargetSchema['fields'][number],
+): readonly string[] {
+  if (field.rules && field.rules.length > 0) {
+    return field.rules
+  }
+  const fromSchema = schema.field_rules?.[field.key]
+  if (Array.isArray(fromSchema) && fromSchema.length > 0) {
+    return fromSchema
+  }
+  return []
+}
 
 watch(
   () => targets,
@@ -191,14 +208,27 @@ watch(
 )
 
 // QR Handoff & Guest Drop-Link state
-const shareTargetKey = shallowRef<string>('invoice')
+const shareTargetKey = shallowRef<string>(targetButtonKeys.value[0] ?? 'invoice')
 const shareExpiryMinutes = shallowRef<number>(15)
 const shareMaxUploads = shallowRef<number>(5)
 const isCreatingShareLink = shallowRef<'handoff' | 'drop_link' | null>(null)
 const shareLinkError = shallowRef<string | null>(null)
 const shareLinkStatus = shallowRef<string | null>(null)
 const copyAnnouncement = shallowRef<string>('')
+const copyFailed = shallowRef(false)
 const activeShareLink = shallowRef<ShareLinkSummary | null>(null)
+
+const urlInputRef = useTemplateRef<HTMLInputElement>('shareUrlInputEl')
+const cameraToggleRef = useTemplateRef<HTMLButtonElement>('cameraToggleEl')
+
+watch(
+  targetButtonKeys,
+  (keys) => {
+    if (shareTargetKey.value !== '' && !keys.includes(shareTargetKey.value)) {
+      shareTargetKey.value = keys[0] ?? ''
+    }
+  },
+)
 
 // Collapsible camera capture preview (closed by default so permissions are never requested on mount)
 const cameraPanelOpen = shallowRef(false)
@@ -223,15 +253,22 @@ function isExecutionTrace(value: unknown): value is ExecutionTrace {
     return false
   }
   const timings = value['stage_timings_ms']
-  return (
+  const isEmptyTimingsArray = Array.isArray(timings) && timings.length === 0
+  const validTimings =
+    isEmptyTimingsArray ||
+    (isPlainRecord(timings) &&
+      Object.values(timings).every((entry) => typeof entry === 'number' && Number.isFinite(entry)))
+  const valid =
     typeof value['engine'] === 'string' &&
     typeof value['driver'] === 'string' &&
     isDataLocality(value['data_locality']) &&
-    isPlainRecord(timings) &&
-    Object.values(timings).every((entry) => typeof entry === 'number' && Number.isFinite(entry)) &&
+    validTimings &&
     typeof value['cache_hit'] === 'boolean' &&
     typeof value['retry_count'] === 'number'
-  )
+  if (valid && isEmptyTimingsArray) {
+    value['stage_timings_ms'] = {}
+  }
+  return valid
 }
 
 function isPipelineStageSnapshotList(value: unknown): value is PipelineStageSnapshot[] {
@@ -468,6 +505,9 @@ async function selectTarget(key: string): Promise<void> {
   targetError.value = null
 
   if (availableTargets.value.some((item) => item.key === key)) {
+    targetAbortController?.abort()
+    targetAbortController = null
+    isLoadingTarget.value = false
     targetStatus.value = `Inspecting ${key} target schema.`
     return
   }
@@ -497,9 +537,10 @@ async function selectTarget(key: string): Promise<void> {
     const schema = {
       ...data,
       relations: rawRelations,
-    } as unknown as OcrTargetSchema
+    } as unknown as PlaygroundTargetSchema
     const withoutPrev = fetchedTargets.value.filter((item) => item.key !== schema.key)
     fetchedTargets.value = [...withoutPrev, schema]
+    selectedTargetKey.value = schema.key
     targetStatus.value = `Loaded "${schema.label}" schema (${schema.fields.length} fields, ${schema.relations.length} relations).`
   } catch (cause) {
     if (isAbortError(cause)) {
@@ -528,6 +569,7 @@ async function handleCreateShareLink(kind: 'handoff' | 'drop_link'): Promise<voi
   isCreatingShareLink.value = kind
   shareLinkError.value = null
   copyAnnouncement.value = ''
+  copyFailed.value = false
   shareLinkStatus.value =
     kind === 'handoff'
       ? 'Creating mobile QR handoff link...'
@@ -606,21 +648,26 @@ async function handleCopyShareUrl(): Promise<void> {
   try {
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
       await navigator.clipboard.writeText(url)
+      copyFailed.value = false
       copyAnnouncement.value = 'Signed link copied to clipboard.'
     } else {
       throw new Error('Clipboard API unavailable.')
     }
   } catch {
+    copyFailed.value = true
     copyAnnouncement.value = 'Clipboard unavailable. Select and copy the signed URL from the input field.'
+    urlInputRef.value?.focus()
+    urlInputRef.value?.select()
   }
 
   copyTimer = setTimeout(() => {
     copyAnnouncement.value = ''
+    copyFailed.value = false
     copyTimer = null
   }, 4000)
 }
 
-function handleCameraCaptured(blob: Blob, qualityMeta: CameraCaptureQualityMeta): void {
+async function handleCameraCaptured(blob: Blob, qualityMeta: CameraCaptureQualityMeta): Promise<void> {
   lastCaptureSummary.value = {
     sizeBytes: blob.size,
     mimeType: blob.type || 'image/jpeg',
@@ -632,11 +679,15 @@ function handleCameraCaptured(blob: Blob, qualityMeta: CameraCaptureQualityMeta)
   }
   cameraStatus.value = `Captured ${formatBytes(blob.size)} (${qualityMeta.source}, frame ${qualityMeta.selected_frame_index + 1} of ${qualityMeta.burst_frames_evaluated}).`
   cameraPanelOpen.value = false
+  await nextTick()
+  cameraToggleRef.value?.focus()
 }
 
-function handleCameraCancel(): void {
+async function handleCameraCancel(): Promise<void> {
   cameraPanelOpen.value = false
   cameraStatus.value = 'Camera capture preview closed.'
+  await nextTick()
+  cameraToggleRef.value?.focus()
 }
 
 onBeforeUnmount(() => {
@@ -898,7 +949,7 @@ onBeforeUnmount(() => {
                   aria-valuemin="0"
                   aria-valuemax="100"
                   :aria-valuenow="scoreBarPct(candidate[metric.key])"
-                  class="h-2.5 w-full overflow-hidden rounded-full border border-(--demo-control-border)/40 bg-slate-200 dark:bg-slate-800"
+                  class="h-2.5 w-full overflow-hidden rounded-full border border-(--demo-control-border) bg-slate-200 dark:bg-slate-800"
                 >
                   <div
                     class="h-full rounded-full transition-[width] duration-200"
@@ -981,8 +1032,7 @@ onBeforeUnmount(() => {
             :key="key"
             type="button"
             :aria-pressed="selectedTargetKey === key"
-            :disabled="isLoadingTarget"
-            class="ocr-focus-ring inline-flex min-h-8 items-center rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-60"
+            class="ocr-focus-ring inline-flex min-h-8 items-center rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors"
             :class="
               selectedTargetKey === key
                 ? 'border-teal-700 bg-teal-50 text-teal-950 dark:border-teal-400 dark:bg-teal-950/60 dark:text-teal-100'
@@ -1090,6 +1140,9 @@ onBeforeUnmount(() => {
 
         <div class="overflow-x-auto rounded-lg border border-(--demo-border)">
           <table class="w-full min-w-[640px] border-collapse text-left text-xs">
+            <caption class="sr-only">
+              Target schema fields, types, attributes, and validation rules for {{ activeTargetSchema.label }}
+            </caption>
             <thead class="border-b border-(--demo-border) bg-(--demo-surface-inset) font-semibold text-slate-700 dark:text-slate-300">
               <tr>
                 <th scope="col" class="px-4 py-2.5">Field</th>
@@ -1108,14 +1161,14 @@ onBeforeUnmount(() => {
                 v-for="field in activeTargetSchema.fields"
                 :key="field.key"
               >
-                <td class="px-4 py-2.5 align-top">
+                <th scope="row" class="px-4 py-2.5 align-top font-normal text-left">
                   <div class="font-semibold text-slate-900 dark:text-slate-50">
                     {{ field.label }}
                   </div>
                   <code class="font-mono text-[11px] text-slate-600 dark:text-slate-400">
                     {{ field.path ?? field.key }}
                   </code>
-                </td>
+                </th>
                 <td class="px-4 py-2.5 align-top font-mono text-slate-700 dark:text-slate-300">
                   {{ field.type }}
                 </td>
@@ -1160,9 +1213,9 @@ onBeforeUnmount(() => {
                   </div>
                 </td>
                 <td class="px-4 py-2.5 align-top">
-                  <div v-if="field.rules && field.rules.length > 0" class="flex flex-wrap gap-1">
+                  <div v-if="resolveFieldRules(activeTargetSchema, field).length > 0" class="flex flex-wrap gap-1">
                     <code
-                      v-for="(rule, ruleIdx) in field.rules"
+                      v-for="(rule, ruleIdx) in resolveFieldRules(activeTargetSchema, field)"
                       :key="`${field.key}-rule-${ruleIdx}`"
                       class="rounded border border-(--demo-border) bg-(--demo-surface-inset) px-1.5 py-0.5 font-mono text-[10px] text-slate-800 dark:text-slate-200"
                     >
@@ -1302,8 +1355,13 @@ onBeforeUnmount(() => {
             v-model="shareTargetKey"
             class="demo-control-input min-h-8 px-2.5 py-1.5 text-xs font-medium"
           >
-            <option value="invoice">invoice</option>
-            <option value="contact">contact</option>
+            <option
+              v-for="key in targetButtonKeys"
+              :key="key"
+              :value="key"
+            >
+              {{ key }}
+            </option>
             <option value="">None (raw scan)</option>
           </select>
         </div>
@@ -1365,9 +1423,10 @@ onBeforeUnmount(() => {
         </button>
 
         <button
+          ref="cameraToggleEl"
           type="button"
           :aria-expanded="cameraPanelOpen"
-          :aria-controls="cameraPanelId"
+          :aria-controls="cameraPanelOpen ? cameraPanelId : undefined"
           class="ocr-focus-ring inline-flex min-h-8 items-center rounded-lg border border-(--demo-control-border) bg-(--demo-surface-inset) px-3.5 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800"
           @click="cameraPanelOpen = !cameraPanelOpen"
         >
@@ -1405,7 +1464,6 @@ onBeforeUnmount(() => {
         >
           {{ cameraStatus }}
         </p>
-        <p class="sr-only" role="status">{{ copyAnnouncement }}</p>
       </div>
 
       <!-- Copyable Signed URL Card (no external QR lib) -->
@@ -1461,6 +1519,7 @@ onBeforeUnmount(() => {
             <div class="flex flex-wrap items-center gap-2">
               <input
                 :id="shareUrlInputId"
+                ref="shareUrlInputEl"
                 type="text"
                 readonly
                 :value="activeShareLink.url"
@@ -1473,6 +1532,14 @@ onBeforeUnmount(() => {
               >
                 Copy signed URL
               </button>
+              <span
+                v-if="copyAnnouncement"
+                role="status"
+                class="text-xs font-medium"
+                :class="copyFailed ? 'text-amber-900 dark:text-amber-200' : 'text-emerald-800 dark:text-emerald-300'"
+              >
+                {{ copyAnnouncement }}
+              </span>
             </div>
           </div>
 
@@ -1628,6 +1695,9 @@ onBeforeUnmount(() => {
       <div class="demo-workspace-surface overflow-hidden">
         <div class="overflow-x-auto">
           <table class="w-full min-w-[600px] border-collapse text-left text-sm">
+            <caption class="sr-only">
+              AI provider privacy profiles, data locality, consent requirements, and runtime status
+            </caption>
             <thead class="border-b border-(--demo-border) bg-(--demo-surface-inset) text-xs font-semibold text-slate-700 dark:text-slate-300">
               <tr>
                 <th scope="col" class="px-5 py-3">Provider</th>
@@ -1647,9 +1717,9 @@ onBeforeUnmount(() => {
                 v-for="provider in demoState.availableAiProviders"
                 :key="provider.key"
               >
-                <td class="px-5 py-3 font-medium text-slate-900 dark:text-slate-50">
+                <th scope="row" class="px-5 py-3 text-left font-medium text-slate-900 dark:text-slate-50">
                   {{ provider.label }}
-                </td>
+                </th>
                 <td class="px-5 py-3 font-mono text-xs text-slate-600 dark:text-slate-400">
                   {{ provider.key }}
                 </td>

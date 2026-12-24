@@ -7,20 +7,31 @@ namespace Phoenixpev\Anagnosis\Actions;
 use Carbon\CarbonImmutable;
 use Illuminate\Container\Container;
 use Illuminate\Contracts\Auth\Authenticatable;
+use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Request;
 use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\URL;
 use Illuminate\Support\Str;
 use Phoenixpev\Anagnosis\Contracts\WorkspaceStore;
 use Phoenixpev\Anagnosis\Data\OcrDocumentInput;
+use Phoenixpev\Anagnosis\Enums\OcrProfile;
+use Phoenixpev\Anagnosis\Enums\RetentionPolicy;
 use Phoenixpev\Anagnosis\Exceptions\OcrException;
+use Phoenixpev\Anagnosis\Exceptions\PdfPasswordRequiredException;
+use Phoenixpev\Anagnosis\Exceptions\SecurityViolationException;
+use Phoenixpev\Anagnosis\Exceptions\UnsupportedFormatException;
+use Phoenixpev\Anagnosis\Jobs\ProcessOcrDocument;
 use Phoenixpev\Anagnosis\Models\OcrBatch;
 use Phoenixpev\Anagnosis\Models\OcrDropLink;
+use Phoenixpev\Anagnosis\Pdf\PurePhpPdfInspector;
 use Phoenixpev\Anagnosis\Storage\FileSecurityValidator;
+use Phoenixpev\Anagnosis\Support\LogRedactor;
 use Phoenixpev\Anagnosis\Support\OcrSchema;
 
 /**
@@ -29,9 +40,34 @@ use Phoenixpev\Anagnosis\Support\OcrSchema;
  */
 final class DropLinkAction
 {
+    /** @var list<string> */
+    private const array DEFAULT_ALLOWED_MIME_TYPES = [
+        'image/png',
+        'image/jpeg',
+        'image/bmp',
+        'image/gif',
+        'image/webp',
+        'image/tiff',
+        'image/heic',
+        'image/heif',
+        'application/pdf',
+    ];
+
+    /** @var array<string, string> */
+    private const array MIME_NORMALIZATION = [
+        'image/x-ms-bmp' => 'image/bmp',
+        'image/x-bmp' => 'image/bmp',
+        'image/jpg' => 'image/jpeg',
+        'image/pjpeg' => 'image/jpeg',
+        'image/x-png' => 'image/png',
+        'image/x-tiff' => 'image/tiff',
+        'application/x-pdf' => 'application/pdf',
+    ];
+
     public function __construct(
         private readonly FileSecurityValidator $securityValidator = new FileSecurityValidator,
         private readonly ?WorkspaceStore $workspaceStore = null,
+        private readonly PurePhpPdfInspector $pdfInspector = new PurePhpPdfInspector,
     ) {}
 
     /**
@@ -226,6 +262,15 @@ final class DropLinkAction
         string $source,
         string $errorPrefix,
     ): array {
+        if ($this->workspaceStore === null) {
+            throw new OcrException(
+                message: 'Workspace store is unavailable.',
+                errorCode: 'workspace_store_unavailable',
+                httpStatus: 500,
+            );
+        }
+
+        $workspaceStore = $this->workspaceStore;
         $link = $this->findByToken($token, $errorPrefix);
 
         if ($link->isExpired()) {
@@ -245,7 +290,7 @@ final class DropLinkAction
         }
 
         $realPath = $file->getRealPath();
-        if (! is_string($realPath) || $realPath === '') {
+        if (! is_string($realPath) || $realPath === '' || ! is_file($realPath)) {
             throw new OcrException(
                 message: 'Uploaded file could not be read.',
                 errorCode: 'upload_path_invalid',
@@ -253,29 +298,56 @@ final class DropLinkAction
             );
         }
 
-        $originalFilename = $this->sanitizeFilename($file->getClientOriginalName());
+        // Cheap pre-lock DoS defense: reject empty, oversized, and disallowed-MIME files before hashing, PDF parsing, or AV hooks.
+        $sizeBytes = @filesize($realPath);
+        if (! is_int($sizeBytes) || $sizeBytes <= 0) {
+            throw new SecurityViolationException(
+                'The uploaded document is empty or unreadable.',
+                'file_empty',
+            );
+        }
+
+        $rawMaxKb = config('ocr.limits.max_file_size_kb', 25600);
+        $maxSizeKb = is_int($rawMaxKb) || is_numeric($rawMaxKb) ? max(1, (int) $rawMaxKb) : 25600;
+        if ($sizeBytes > $maxSizeKb * 1024) {
+            throw new SecurityViolationException(
+                "The uploaded document exceeds the maximum allowed size of {$maxSizeKb} KB.",
+                'file_size_exceeded',
+                ['max_file_size_kb' => $maxSizeKb, 'actual_size_bytes' => $sizeBytes],
+            );
+        }
+
         $sniffedMime = $this->securityValidator->detectMagicMimeType($realPath);
-        $input = OcrDocumentInput::fromPath(
-            path: $realPath,
-            originalFilename: $originalFilename,
-            mimeType: $sniffedMime,
-        );
+        if (! in_array($sniffedMime, $this->allowedMimeTypes(), true)) {
+            throw new UnsupportedFormatException(
+                "Detected MIME type '{$sniffedMime}' is not allowed.",
+                $sniffedMime,
+            );
+        }
 
-        // Enforce magic-byte MIME, size, megapixels, PDF page limit, and AV scanner BEFORE consuming quota.
-        $verifiedMime = $this->securityValidator->validate($input);
-        $safeExt = $this->securityValidator->safeExtensionForMime($verifiedMime);
+        $originalFilename = $this->sanitizeFilename($file->getClientOriginalName());
+        $updatedLink = null;
+        $verifiedMime = $sniffedMime;
+        $safeExt = 'bin';
+        $estimatedPages = 1;
+        $fileHash = '';
 
-        // Atomically reserve one upload slot so concurrent requests cannot exceed max_uploads or expiry.
-        $updatedLink = DB::connection(OcrSchema::connection())->transaction(function () use ($link, $errorPrefix): OcrDropLink {
-            $affected = OcrDropLink::query()
-                ->whereKey($link->id)
-                ->where('expires_at', '>', CarbonImmutable::now())
-                ->whereColumn('upload_count', '<', 'max_uploads')
-                ->increment('upload_count');
-
-            if ($affected === 0) {
-                $fresh = OcrDropLink::query()->find($link->id);
-                if (! $fresh instanceof OcrDropLink) {
+        try {
+            Cache::lock("anagnosis:drop_link:{$link->id}", 10)->block(5, function () use (
+                $link,
+                $errorPrefix,
+                $realPath,
+                $originalFilename,
+                $sniffedMime,
+                $sizeBytes,
+                &$updatedLink,
+                &$verifiedMime,
+                &$safeExt,
+                &$estimatedPages,
+                &$fileHash,
+            ): void {
+                $freshLink = OcrDropLink::query()->find($link->id);
+                if (! $freshLink instanceof OcrDropLink) {
                     throw new OcrException(
                         message: (string) __("anagnosis::ocr.errors.{$errorPrefix}_not_found"),
                         errorCode: "{$errorPrefix}_not_found",
@@ -283,7 +355,7 @@ final class DropLinkAction
                     );
                 }
 
-                if ($fresh->isExpired()) {
+                if ($freshLink->isExpired()) {
                     throw new OcrException(
                         message: (string) __("anagnosis::ocr.errors.{$errorPrefix}_expired"),
                         errorCode: "{$errorPrefix}_expired",
@@ -291,24 +363,99 @@ final class DropLinkAction
                     );
                 }
 
-                throw new OcrException(
-                    message: (string) __("anagnosis::ocr.errors.{$errorPrefix}_quota_exceeded"),
-                    errorCode: "{$errorPrefix}_quota_exceeded",
-                    httpStatus: 429,
-                );
-            }
+                if (! $freshLink->hasRemainingUploads()) {
+                    throw new OcrException(
+                        message: (string) __("anagnosis::ocr.errors.{$errorPrefix}_quota_exceeded"),
+                        errorCode: "{$errorPrefix}_quota_exceeded",
+                        httpStatus: 429,
+                    );
+                }
 
-            $fresh = OcrDropLink::query()->find($link->id);
-            if (! $fresh instanceof OcrDropLink) {
-                throw new OcrException(
-                    message: (string) __("anagnosis::ocr.errors.{$errorPrefix}_not_found"),
-                    errorCode: "{$errorPrefix}_not_found",
-                    httpStatus: 404,
+                $input = new OcrDocumentInput(
+                    path: $realPath,
+                    originalFilename: $originalFilename,
+                    mimeType: $sniffedMime,
+                    fileHash: '',
+                    sizeBytes: $sizeBytes,
                 );
-            }
 
-            return $fresh;
-        });
+                // Enforce magic-byte MIME, size, megapixels, PDF page limit, and AV scanner BEFORE consuming quota.
+                $verifiedMime = $this->securityValidator->validate($input);
+                $safeExt = $this->securityValidator->safeExtensionForMime($verifiedMime);
+
+                if ($verifiedMime === 'application/pdf') {
+                    if ($this->pdfInspector->isEncrypted($realPath)) {
+                        throw new PdfPasswordRequiredException(
+                            message: (string) __('anagnosis::ocr.errors.pdf_password_required'),
+                        );
+                    }
+
+                    $estimatedPages = max(1, $this->pdfInspector->pageCount($realPath));
+                }
+
+                $computedHash = hash_file('sha256', $realPath);
+                $fileHash = is_string($computedHash) ? $computedHash : '';
+
+                // Atomically reserve one upload slot so concurrent requests cannot exceed max_uploads or expiry.
+                $updatedLink = DB::connection(OcrSchema::connection())->transaction(function () use ($link, $errorPrefix): OcrDropLink {
+                    $affected = OcrDropLink::query()
+                        ->whereKey($link->id)
+                        ->where('expires_at', '>', CarbonImmutable::now())
+                        ->whereColumn('upload_count', '<', 'max_uploads')
+                        ->increment('upload_count');
+
+                    if ($affected === 0) {
+                        $fresh = OcrDropLink::query()->find($link->id);
+                        if (! $fresh instanceof OcrDropLink) {
+                            throw new OcrException(
+                                message: (string) __("anagnosis::ocr.errors.{$errorPrefix}_not_found"),
+                                errorCode: "{$errorPrefix}_not_found",
+                                httpStatus: 404,
+                            );
+                        }
+
+                        if ($fresh->isExpired()) {
+                            throw new OcrException(
+                                message: (string) __("anagnosis::ocr.errors.{$errorPrefix}_expired"),
+                                errorCode: "{$errorPrefix}_expired",
+                                httpStatus: 410,
+                            );
+                        }
+
+                        throw new OcrException(
+                            message: (string) __("anagnosis::ocr.errors.{$errorPrefix}_quota_exceeded"),
+                            errorCode: "{$errorPrefix}_quota_exceeded",
+                            httpStatus: 429,
+                        );
+                    }
+
+                    $fresh = OcrDropLink::query()->find($link->id);
+                    if (! $fresh instanceof OcrDropLink) {
+                        throw new OcrException(
+                            message: (string) __("anagnosis::ocr.errors.{$errorPrefix}_not_found"),
+                            errorCode: "{$errorPrefix}_not_found",
+                            httpStatus: 404,
+                        );
+                    }
+
+                    return $fresh;
+                });
+            });
+        } catch (LockTimeoutException) {
+            throw new OcrException(
+                message: (string) __("anagnosis::ocr.errors.{$errorPrefix}_quota_exceeded"),
+                errorCode: "{$errorPrefix}_busy",
+                httpStatus: 429,
+            );
+        }
+
+        if (! $updatedLink instanceof OcrDropLink) {
+            throw new OcrException(
+                message: 'Failed to reserve upload slot.',
+                errorCode: "{$errorPrefix}_reservation_failed",
+                httpStatus: 500,
+            );
+        }
 
         $scanId = (string) Str::uuid();
         $diskName = is_string(config('ocr.storage.temp_disk')) && config('ocr.storage.temp_disk') !== ''
@@ -316,7 +463,8 @@ final class DropLinkAction
             : 'local';
         $storedPath = "anagnosis/scans/{$scanId}/original.{$safeExt}";
         $disk = Storage::disk($diskName);
-        $fileWritten = false;
+        $writeStarted = false;
+        $scanPersisted = false;
 
         try {
             $stream = @fopen($realPath, 'rb');
@@ -328,6 +476,7 @@ final class DropLinkAction
                 );
             }
 
+            $writeStarted = true;
             try {
                 $stored = $disk->put($storedPath, $stream);
             } finally {
@@ -342,22 +491,32 @@ final class DropLinkAction
                 );
             }
 
-            $fileWritten = true;
+            $driverValue = config('ocr.default', 'tesseract');
+            $driverName = is_string($driverValue) && trim($driverValue) !== '' ? trim($driverValue) : 'tesseract';
+            $profileValue = config('ocr.default_profile', OcrProfile::Balanced->value);
+            $profile = (is_string($profileValue) ? OcrProfile::tryFrom(trim($profileValue)) : null) ?? OcrProfile::Balanced;
+            $retentionValue = config('ocr.storage.retention.default_policy', RetentionPolicy::Ephemeral->value);
+            $retentionPolicy = is_string($retentionValue) && trim($retentionValue) !== ''
+                ? trim($retentionValue)
+                : RetentionPolicy::Ephemeral->value;
 
             $meta = [
                 'scanId' => $scanId,
                 'status' => 'queued',
-                'progress' => ['processed_pages' => 0, 'total_pages' => 0, 'percent' => 0],
+                'progress' => ['processed_pages' => 0, 'total_pages' => $estimatedPages, 'percent' => 0],
                 'ownerType' => $updatedLink->owner_type,
                 'ownerId' => $updatedLink->owner_id !== null ? (string) $updatedLink->owner_id : null,
                 'sessionId' => null,
                 'originalFilename' => $originalFilename,
                 'mimeType' => $verifiedMime,
-                'fileHash' => $input->fileHash,
+                'fileHash' => $fileHash,
                 'disk' => $diskName,
                 'originalPath' => $storedPath,
-                'pageCount' => 0,
+                'pageCount' => $estimatedPages,
+                'driver' => $driverName,
+                'profile' => $profile->value,
                 'targetKey' => $updatedLink->target_key,
+                'retentionPolicy' => $retentionPolicy,
                 'source' => $source,
                 'dropLinkId' => $updatedLink->id,
                 'batchId' => $updatedLink->batch_id,
@@ -365,29 +524,85 @@ final class DropLinkAction
                 'createdAt' => CarbonImmutable::now()->toIso8601String(),
             ];
 
-            $this->workspaceStore?->putScan($scanId, $meta);
+            $scanPersisted = true;
+            $workspaceStore->putScan($scanId, $meta);
+
+            dispatch(new ProcessOcrDocument(
+                scanId: $scanId,
+                driver: $driverName,
+                profile: $profile->value,
+                targetKey: $updatedLink->target_key,
+                userId: $updatedLink->created_by_user_id !== null ? (string) $updatedLink->created_by_user_id : null,
+                batchId: $updatedLink->batch_id,
+            ));
         } catch (\Throwable $e) {
-            if ($fileWritten) {
+            if ($writeStarted) {
                 try {
                     $disk->delete($storedPath);
-                } catch (\Throwable) {
-                    // Best-effort cleanup of partially persisted upload.
+                } catch (\Throwable $cleanupErr) {
+                    $this->logEvent('warning', 'anagnosis.drop_link_cleanup_failed', [
+                        'scan_id' => $scanId,
+                        'drop_link_id' => $updatedLink->id,
+                        'source' => $source,
+                        'stage' => 'file_delete',
+                        'exception' => $cleanupErr::class,
+                        'error' => $cleanupErr->getMessage(),
+                    ]);
                 }
             }
 
-            OcrDropLink::query()
-                ->whereKey($updatedLink->id)
-                ->where('upload_count', '>', 0)
-                ->decrement('upload_count');
+            if ($scanPersisted) {
+                try {
+                    $workspaceStore->deleteScan($scanId);
+                } catch (\Throwable $cleanupErr) {
+                    $this->logEvent('warning', 'anagnosis.drop_link_cleanup_failed', [
+                        'scan_id' => $scanId,
+                        'drop_link_id' => $updatedLink->id,
+                        'source' => $source,
+                        'stage' => 'workspace_delete',
+                        'exception' => $cleanupErr::class,
+                        'error' => $cleanupErr->getMessage(),
+                    ]);
+                }
+            }
+
+            try {
+                OcrDropLink::query()
+                    ->whereKey($updatedLink->id)
+                    ->where('upload_count', '>', 0)
+                    ->decrement('upload_count');
+            } catch (\Throwable $cleanupErr) {
+                $this->logEvent('error', 'anagnosis.drop_link_quota_rollback_failed', [
+                    'scan_id' => $scanId,
+                    'drop_link_id' => $updatedLink->id,
+                    'source' => $source,
+                    'exception' => $cleanupErr::class,
+                    'error' => $cleanupErr->getMessage(),
+                ]);
+            }
 
             throw $e;
         }
+
+        $remainingUploads = max(0, $updatedLink->max_uploads - $updatedLink->upload_count);
+
+        $this->logEvent('info', 'anagnosis.drop_link_upload_queued', [
+            'scan_id' => $scanId,
+            'drop_link_id' => $updatedLink->id,
+            'source' => $source,
+            'driver' => $driverName,
+            'profile' => $profile->value,
+            'mime_type' => $verifiedMime,
+            'page_count' => $estimatedPages,
+            'upload_count' => $updatedLink->upload_count,
+            'remaining_uploads' => $remainingUploads,
+        ]);
 
         return [
             'scan_id' => $scanId,
             'status' => 'queued',
             'upload_count' => $updatedLink->upload_count,
-            'remaining_uploads' => max(0, $updatedLink->max_uploads - $updatedLink->upload_count),
+            'remaining_uploads' => $remainingUploads,
         ];
     }
 
@@ -458,10 +673,12 @@ final class DropLinkAction
     private function resolveExpiresAt(array $params, int $defaultMinutes, int $maxMinutes): CarbonImmutable
     {
         $now = CarbonImmutable::now();
+        $tz = $now->getTimezone();
 
         if (is_string($params['expires_at'] ?? null) && trim($params['expires_at']) !== '') {
+            $trimmed = trim($params['expires_at']);
             try {
-                $parsed = CarbonImmutable::parse(trim($params['expires_at']));
+                $parsed = CarbonImmutable::parse($trimmed, $tz)->setTimezone($tz);
             } catch (\Throwable) {
                 throw new OcrException(
                     message: (string) __('anagnosis::ocr.errors.invalid_date_filter'),
@@ -592,5 +809,54 @@ final class DropLinkAction
         }
 
         return null;
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function allowedMimeTypes(): array
+    {
+        $configured = config('ocr.security.allowed_mime_types', self::DEFAULT_ALLOWED_MIME_TYPES);
+        if (! is_array($configured)) {
+            return self::DEFAULT_ALLOWED_MIME_TYPES;
+        }
+
+        $result = [];
+        foreach ($configured as $mime) {
+            if (is_string($mime) && trim($mime) !== '') {
+                $normalized = strtolower(trim($mime));
+                $result[] = self::MIME_NORMALIZATION[$normalized] ?? $normalized;
+            }
+        }
+
+        return $result !== [] ? array_values(array_unique($result)) : self::DEFAULT_ALLOWED_MIME_TYPES;
+    }
+
+    /**
+     * @param  'info'|'warning'|'error'  $level
+     * @param  array<string, mixed>  $context
+     */
+    private function logEvent(string $level, string $event, array $context): void
+    {
+        try {
+            $redacted = (new LogRedactor)->redact($context);
+            $channel = config('ocr.security.log_channel');
+
+            if (is_string($channel) && $channel !== '') {
+                match ($level) {
+                    'error' => Log::channel($channel)->error($event, $redacted),
+                    'warning' => Log::channel($channel)->warning($event, $redacted),
+                    default => Log::channel($channel)->info($event, $redacted),
+                };
+            } else {
+                match ($level) {
+                    'error' => Log::error($event, $redacted),
+                    'warning' => Log::warning($event, $redacted),
+                    default => Log::info($event, $redacted),
+                };
+            }
+        } catch (\Throwable) {
+            // Never let logging failures mask upload errors or responses.
+        }
     }
 }

@@ -35,7 +35,7 @@ final class CheckDateTriggersCommand extends Command
 
         $prefix = $dryRun ? '[DRY RUN] ' : '';
         $this->components->info(
-            "{$prefix}Checked date triggers as of {$summary['as_of']}: {$summary['due']} due, {$summary['fired']} fired, {$summary['skipped']} skipped.",
+            "{$prefix}Checked date triggers as of {$summary['as_of']}: {$summary['due']} due, {$summary['fired']} fired, {$summary['skipped']} skipped, {$summary['notification_failures']} notification failure(s).",
         );
 
         return self::SUCCESS;

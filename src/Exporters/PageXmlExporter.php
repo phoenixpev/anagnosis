@@ -65,7 +65,7 @@ final class PageXmlExporter implements OcrExporter
             $pageH = max(1, $page->heightPx > 0 ? $page->heightPx : 1754);
 
             $xml->startElement('Page');
-            $xml->writeAttribute('imageFilename', sprintf('%s_p%d', $result->id !== '' ? $result->id : 'page', $page->pageNumber));
+            $xml->writeAttribute('imageFilename', $this->stripInvalidXmlChars(sprintf('%s_p%d', $result->id !== '' ? $result->id : 'page', $page->pageNumber)));
             $xml->writeAttribute('imageWidth', (string) $pageW);
             $xml->writeAttribute('imageHeight', (string) $pageH);
 
@@ -74,14 +74,14 @@ final class PageXmlExporter implements OcrExporter
                 $blocks = [new OcrBlock(
                     text: $page->text(),
                     confidence: $page->averageConfidence,
-                    bbox: $page->lines[0]->bbox,
+                    bbox: $this->unionBboxes(array_map(static fn (OcrLine $l): BoundingBox => $l->bbox, $page->lines)),
                     lines: $page->lines,
                 )];
             } elseif ($blocks === [] && $page->words !== []) {
                 $line = new OcrLine(
                     text: implode(' ', array_map(static fn (OcrWord $w): string => $w->text, $page->words)),
                     confidence: $page->averageConfidence,
-                    bbox: $page->words[0]->bbox,
+                    bbox: $this->unionBboxes(array_map(static fn (OcrWord $w): BoundingBox => $w->bbox, $page->words)),
                     words: $page->words,
                 );
                 $blocks = [new OcrBlock(
@@ -168,7 +168,30 @@ final class PageXmlExporter implements OcrExporter
     {
         $xml->startElement('TextEquiv');
         $xml->writeAttribute('conf', sprintf('%.4F', max(0.0, min(1.0, $confidence))));
-        $xml->writeElement('Unicode', $text);
+        $xml->writeElement('Unicode', $this->stripInvalidXmlChars($text));
         $xml->endElement();
+    }
+
+    /**
+     * @param  list<BoundingBox>  $bboxes
+     */
+    private function unionBboxes(array $bboxes): BoundingBox
+    {
+        if ($bboxes === []) {
+            return new BoundingBox(0.0, 0.0, 0.0, 0.0);
+        }
+
+        $result = $bboxes[0];
+        $count = count($bboxes);
+        for ($i = 1; $i < $count; $i++) {
+            $result = $result->union($bboxes[$i]);
+        }
+
+        return $result->clamp();
+    }
+
+    private function stripInvalidXmlChars(string $value): string
+    {
+        return (string) preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/', '', $value);
     }
 }

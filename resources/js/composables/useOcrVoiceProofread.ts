@@ -13,6 +13,8 @@ import {
 } from 'vue';
 import type { ComputedRef, Ref } from 'vue';
 import type { OcrWord } from '../types';
+import { formatTranslation, resolveTranslations } from '../utils/i18n';
+import type { PartialOcrTranslations } from '../utils/i18n';
 
 export const DEFAULT_VOICE_RATE = 1.0 as const;
 export const MIN_VOICE_RATE = 0.5 as const;
@@ -23,6 +25,7 @@ export interface UseOcrVoiceProofreadOptions {
   lang?: string;
   pitch?: number;
   volume?: number;
+  translations?: PartialOcrTranslations | null;
 }
 
 export interface UseOcrVoiceProofreadReturn {
@@ -160,6 +163,7 @@ function findWordIndexForChar(spans: readonly WordSpan[], charIndex: number): nu
 export function useOcrVoiceProofread(
   options: UseOcrVoiceProofreadOptions = {},
 ): UseOcrVoiceProofreadReturn {
+  const t = resolveTranslations(options.translations);
   const isSpeaking = shallowRef<boolean>(false);
   const isPaused = shallowRef<boolean>(false);
   const activeWordIndex = shallowRef<number | null>(null);
@@ -170,6 +174,8 @@ export function useOcrVoiceProofread(
 
   let playbackSeq = 0;
   let activeUtterance: SpeechSynthesisUtterance | null = null;
+  let activeWords: readonly (string | OcrWord)[] = [];
+  let rateDirtyWhilePaused = false;
 
   const detachUtteranceHandlers = (utterance: SpeechSynthesisUtterance | null): void => {
     if (utterance === null) {
@@ -183,18 +189,22 @@ export function useOcrVoiceProofread(
     utterance.onerror = null;
   };
 
-  const resetPlaybackState = (): void => {
+  const resetPlaybackState = (clearWords = true): void => {
     detachUtteranceHandlers(activeUtterance);
     activeUtterance = null;
     isSpeaking.value = false;
     isPaused.value = false;
     activeWordIndex.value = null;
+    if (clearWords) {
+      activeWords = [];
+      rateDirtyWhilePaused = false;
+    }
   };
 
   const stop = (): void => {
     playbackSeq += 1;
     const synth = getSpeechSynthesis();
-    resetPlaybackState();
+    resetPlaybackState(true);
 
     if (synth !== null) {
       try {
@@ -203,10 +213,6 @@ export function useOcrVoiceProofread(
         // Ignore synthesis cancellation errors in restricted browsers.
       }
     }
-  };
-
-  const setRate = (nextRate: number): void => {
-    rate.value = clampRate(nextRate);
   };
 
   const pause = (): void => {
@@ -222,24 +228,7 @@ export function useOcrVoiceProofread(
       synth.pause();
       isPaused.value = true;
     } catch (cause) {
-      error.value = cause instanceof Error ? cause.message : 'Unable to pause speech synthesis.';
-    }
-  };
-
-  const resume = (): void => {
-    if (!isSpeaking.value || !isPaused.value) {
-      return;
-    }
-    const synth = getSpeechSynthesis();
-    if (synth === null) {
-      return;
-    }
-
-    try {
-      synth.resume();
-      isPaused.value = false;
-    } catch (cause) {
-      error.value = cause instanceof Error ? cause.message : 'Unable to resume speech synthesis.';
+      error.value = cause instanceof Error ? cause.message : t.voice.pause_error;
     }
   };
 
@@ -247,7 +236,7 @@ export function useOcrVoiceProofread(
     error.value = null;
     const synth = getSpeechSynthesis();
     if (synth === null || typeof SpeechSynthesisUtterance === 'undefined') {
-      error.value = 'Speech synthesis is not supported in this browser.';
+      error.value = t.voice.unsupported;
       return false;
     }
 
@@ -257,6 +246,8 @@ export function useOcrVoiceProofread(
       return false;
     }
 
+    activeWords = [...words];
+    rateDirtyWhilePaused = false;
     playbackSeq += 1;
     const seq = playbackSeq;
     detachUtteranceHandlers(activeUtterance);
@@ -316,7 +307,7 @@ export function useOcrVoiceProofread(
       if (seq !== playbackSeq) {
         return;
       }
-      resetPlaybackState();
+      resetPlaybackState(true);
     };
 
     utterance.onerror = (event: SpeechSynthesisErrorEvent) => {
@@ -325,9 +316,9 @@ export function useOcrVoiceProofread(
       }
       const errCode = event.error;
       if (errCode !== 'canceled' && errCode !== 'interrupted') {
-        error.value = `Speech synthesis error: ${errCode || 'unknown'}.`;
+        error.value = formatTranslation(t.voice.synthesis_error, { code: errCode || 'unknown' });
       }
-      resetPlaybackState();
+      resetPlaybackState(true);
     };
 
     activeUtterance = utterance;
@@ -339,9 +330,44 @@ export function useOcrVoiceProofread(
       synth.speak(utterance);
       return true;
     } catch (cause) {
-      resetPlaybackState();
-      error.value = cause instanceof Error ? cause.message : 'Unable to start speech synthesis.';
+      resetPlaybackState(true);
+      error.value = cause instanceof Error ? cause.message : t.voice.start_error;
       return false;
+    }
+  };
+
+  const setRate = (nextRate: number): void => {
+    const previousRate = rate.value;
+    const clamped = clampRate(nextRate);
+    rate.value = clamped;
+    if (clamped === previousRate || !isSpeaking.value || activeWords.length === 0) {
+      return;
+    }
+    if (isPaused.value) {
+      rateDirtyWhilePaused = true;
+      return;
+    }
+    play(activeWords, activeWordIndex.value ?? 0);
+  };
+
+  const resume = (): void => {
+    if (!isSpeaking.value || !isPaused.value) {
+      return;
+    }
+    if (rateDirtyWhilePaused && activeWords.length > 0) {
+      play(activeWords, activeWordIndex.value ?? 0);
+      return;
+    }
+    const synth = getSpeechSynthesis();
+    if (synth === null) {
+      return;
+    }
+
+    try {
+      synth.resume();
+      isPaused.value = false;
+    } catch (cause) {
+      error.value = cause instanceof Error ? cause.message : t.voice.resume_error;
     }
   };
 

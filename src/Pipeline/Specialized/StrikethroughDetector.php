@@ -38,6 +38,8 @@ final class StrikethroughDetector
             return false;
         }
 
+        imagepalettetotruecolor($image);
+
         try {
             return $this->detectOnImage($image, $bbox, $minCoverage);
         } finally {
@@ -70,6 +72,8 @@ final class StrikethroughDetector
         if (! $image instanceof \GdImage) {
             return $words;
         }
+
+        imagepalettetotruecolor($image);
 
         try {
             return array_map(
@@ -106,6 +110,8 @@ final class StrikethroughDetector
         if (! $image instanceof \GdImage) {
             return $page;
         }
+
+        imagepalettetotruecolor($image);
 
         /** @var array<string, bool> $cache */
         $cache = [];
@@ -191,11 +197,15 @@ final class StrikethroughDetector
             return false;
         }
 
+        $stepX = max(1, intdiv($boxW, 200));
+        $stepY = max(1, intdiv($boxH, 100));
+        $sampledCols = intdiv($x2 - $x1, $stepX) + 1;
+
         // Estimate background threshold adaptively from the 85th-percentile luminance.
         $hist = array_fill(0, 256, 0);
         $total = 0;
-        for ($y = $y1; $y <= $y2; $y++) {
-            for ($x = $x1; $x <= $x2; $x++) {
+        for ($y = $y1; $y <= $y2; $y += $stepY) {
+            for ($x = $x1; $x <= $x2; $x += $stepX) {
                 $rgb = imagecolorat($image, $x, $y);
                 if (! is_int($rgb)) {
                     continue;
@@ -227,9 +237,9 @@ final class StrikethroughDetector
         $bandBottom = min($y2, max($bandTop, $bandBottom));
 
         $rowRatios = [];
-        for ($y = $y1; $y <= $y2; $y++) {
+        for ($y = $y1; $y <= $y2; $y += $stepY) {
             $ink = 0;
-            for ($x = $x1; $x <= $x2; $x++) {
+            for ($x = $x1; $x <= $x2; $x += $stepX) {
                 $rgb = imagecolorat($image, $x, $y);
                 if (! is_int($rgb)) {
                     continue;
@@ -239,7 +249,7 @@ final class StrikethroughDetector
                     $ink++;
                 }
             }
-            $rowRatios[$y] = $ink / $boxW;
+            $rowRatios[$y] = $ink / $sampledCols;
         }
 
         $safeThreshold = max(0.50, min(0.98, $minCoverage));
@@ -259,7 +269,8 @@ final class StrikethroughDetector
         // Confirm surrounding vertical band is not solidly filled (avoid flagging dark inverted boxes).
         $flankRatios = [];
         $gap = max(2, (int) ceil($boxH * 0.18));
-        foreach ([$peakY - $gap, $peakY + $gap] as $sampleY) {
+        foreach ([$peakY - $gap, $peakY + $gap] as $rawSampleY) {
+            $sampleY = $y1 + (int) (round(($rawSampleY - $y1) / $stepY) * $stepY);
             if ($sampleY >= $y1 && $sampleY <= $y2 && isset($rowRatios[$sampleY])) {
                 $flankRatios[] = $rowRatios[$sampleY];
             }

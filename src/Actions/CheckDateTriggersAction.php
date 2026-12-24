@@ -20,6 +20,8 @@ use Phoenixpev\Anagnosis\Support\OcrSchema;
  */
 final class CheckDateTriggersAction
 {
+    private const int MAX_RETURNED_TRIGGER_IDS = 1000;
+
     /**
      * @return array{
      *     as_of: string,
@@ -27,6 +29,7 @@ final class CheckDateTriggersAction
      *     due: int,
      *     fired: int,
      *     skipped: int,
+     *     notification_failures: int,
      *     trigger_ids: list<string>
      * }
      */
@@ -35,12 +38,18 @@ final class CheckDateTriggersAction
         $cutoff = $this->parseCutoff($asOfDate);
 
         if (! Schema::connection(OcrSchema::connection())->hasTable('ocr_date_triggers')) {
+            $this->logEvent('warning', 'anagnosis.date_triggers_table_missing', [
+                'as_of' => $cutoff->toIso8601String(),
+                'dry_run' => $dryRun,
+            ]);
+
             return [
                 'as_of' => $cutoff->toIso8601String(),
                 'dry_run' => $dryRun,
                 'due' => 0,
                 'fired' => 0,
                 'skipped' => 0,
+                'notification_failures' => 0,
                 'trigger_ids' => [],
             ];
         }
@@ -48,6 +57,7 @@ final class CheckDateTriggersAction
         $due = 0;
         $fired = 0;
         $skipped = 0;
+        $notificationFailures = 0;
         /** @var list<string> $triggerIds */
         $triggerIds = [];
 
@@ -56,16 +66,20 @@ final class CheckDateTriggersAction
             ->where('trigger_at', '<=', $cutoff)
             ->orderBy('id');
 
-        if (! $dryRun) {
+        if ($dryRun) {
+            $query->select(['id']);
+        } else {
             $query->with(['extraction:id,committed_model_type,committed_model_id', 'owner']);
         }
 
-        $query->chunkById(100, function ($triggers) use ($dryRun, &$due, &$fired, &$skipped, &$triggerIds): void {
+        $query->chunkById(100, function ($triggers) use ($dryRun, &$due, &$fired, &$skipped, &$notificationFailures, &$triggerIds): void {
             foreach ($triggers as $trigger) {
                 $due++;
 
                 if ($dryRun) {
-                    $triggerIds[] = $trigger->id;
+                    if (count($triggerIds) < self::MAX_RETURNED_TRIGGER_IDS) {
+                        $triggerIds[] = $trigger->id;
+                    }
 
                     continue;
                 }
@@ -86,24 +100,39 @@ final class CheckDateTriggersAction
                 }
 
                 $fired++;
-                $triggerIds[] = $trigger->id;
+                if (count($triggerIds) < self::MAX_RETURNED_TRIGGER_IDS) {
+                    $triggerIds[] = $trigger->id;
+                }
 
                 $metadata = is_array($trigger->payload) ? $trigger->payload : [];
                 $extraction = $trigger->extraction;
 
-                OcrDateTriggerFired::dispatch(
-                    $trigger->id,
-                    $trigger->field_key,
-                    $trigger->target_date,
-                    $trigger->offset_days,
-                    $trigger->document_id,
-                    $trigger->extraction_id,
-                    $extraction?->committed_model_type,
-                    $extraction?->committed_model_id,
-                    $metadata,
-                );
+                try {
+                    OcrDateTriggerFired::dispatch(
+                        $trigger->id,
+                        $trigger->field_key,
+                        $trigger->target_date,
+                        $trigger->offset_days,
+                        $trigger->document_id,
+                        $trigger->extraction_id,
+                        $extraction?->committed_model_type,
+                        $extraction?->committed_model_id,
+                        $metadata,
+                    );
+                } catch (\Throwable $e) {
+                    $this->logEvent('error', 'anagnosis.date_trigger_dispatch_failed', [
+                        'trigger_id' => $trigger->id,
+                        'document_id' => $trigger->document_id,
+                        'extraction_id' => $trigger->extraction_id,
+                        'field_key' => $trigger->field_key,
+                        'exception' => $e::class,
+                        'error' => $e->getMessage(),
+                    ]);
+                }
 
-                $this->notifyOwnerIfSupported($trigger, $metadata);
+                if (! $this->notifyOwnerIfSupported($trigger, $metadata)) {
+                    $notificationFailures++;
+                }
             }
         }, 'id');
 
@@ -113,6 +142,7 @@ final class CheckDateTriggersAction
             'due' => $due,
             'fired' => $fired,
             'skipped' => $skipped,
+            'notification_failures' => $notificationFailures,
             'trigger_ids' => $triggerIds,
         ];
     }
@@ -124,9 +154,10 @@ final class CheckDateTriggersAction
         }
 
         $trimmed = trim($asOfDate);
+        $tz = CarbonImmutable::now()->getTimezone();
 
         try {
-            $parsed = CarbonImmutable::parse($trimmed);
+            $parsed = CarbonImmutable::parse($trimmed, $tz)->setTimezone($tz);
 
             return preg_match('/^\d{4}-\d{2}-\d{2}$/', $trimmed) === 1
                 ? $parsed->endOfDay()
@@ -143,17 +174,37 @@ final class CheckDateTriggersAction
     /**
      * @param  array<string, mixed>  $metadata
      */
-    private function notifyOwnerIfSupported(OcrDateTrigger $trigger, array $metadata): void
+    private function notifyOwnerIfSupported(OcrDateTrigger $trigger, array $metadata): bool
     {
         try {
+            if ($trigger->owner_id === null) {
+                return true;
+            }
+
             $owner = $trigger->owner;
             if (! is_object($owner)) {
-                return;
+                $this->logEvent('warning', 'anagnosis.date_trigger_owner_missing', [
+                    'trigger_id' => $trigger->id,
+                    'document_id' => $trigger->document_id,
+                    'extraction_id' => $trigger->extraction_id,
+                    'field_key' => $trigger->field_key,
+                    'owner_type' => $trigger->owner_type,
+                ]);
+
+                return true;
             }
 
             $notify = [$owner, 'notify'];
             if (! is_callable($notify)) {
-                return;
+                $this->logEvent('warning', 'anagnosis.date_trigger_owner_not_notifiable', [
+                    'trigger_id' => $trigger->id,
+                    'document_id' => $trigger->document_id,
+                    'extraction_id' => $trigger->extraction_id,
+                    'field_key' => $trigger->field_key,
+                    'owner_type' => $trigger->owner_type,
+                ]);
+
+                return true;
             }
 
             $notify(new OcrDateTriggerDueNotification(
@@ -165,22 +216,48 @@ final class CheckDateTriggersAction
                 extractionId: $trigger->extraction_id,
                 metadata: $metadata,
             ));
+
+            return true;
         } catch (\Throwable $e) {
             try {
-                $channel = config('ocr.security.log_channel');
-                $redactor = new LogRedactor;
-                $context = $redactor->redact([
-                    'trigger_id' => $trigger->id,
-                    'exception' => $e::class,
-                ]);
-                if (is_string($channel) && $channel !== '') {
-                    Log::channel($channel)->warning('anagnosis.date_trigger_notification_failed', $context);
-                } else {
-                    Log::warning('anagnosis.date_trigger_notification_failed', $context);
-                }
+                report($e);
             } catch (\Throwable) {
-                // Never disrupt trigger processing due to notification/logging failures.
+                // Never disrupt trigger processing if the exception reporter fails.
             }
+
+            $this->logEvent('error', 'anagnosis.date_trigger_notification_failed', [
+                'trigger_id' => $trigger->id,
+                'document_id' => $trigger->document_id,
+                'extraction_id' => $trigger->extraction_id,
+                'field_key' => $trigger->field_key,
+                'exception' => $e::class,
+                'error' => $e->getMessage(),
+            ]);
+
+            return false;
+        }
+    }
+
+    /**
+     * @param  'warning'|'error'  $level
+     * @param  array<string, mixed>  $context
+     */
+    private function logEvent(string $level, string $event, array $context): void
+    {
+        try {
+            $channel = config('ocr.security.log_channel');
+            $redacted = (new LogRedactor)->redact($context);
+            if (is_string($channel) && $channel !== '') {
+                $level === 'error'
+                    ? Log::channel($channel)->error($event, $redacted)
+                    : Log::channel($channel)->warning($event, $redacted);
+            } else {
+                $level === 'error'
+                    ? Log::error($event, $redacted)
+                    : Log::warning($event, $redacted);
+            }
+        } catch (\Throwable) {
+            // Never disrupt trigger processing due to logging failures.
         }
     }
 }

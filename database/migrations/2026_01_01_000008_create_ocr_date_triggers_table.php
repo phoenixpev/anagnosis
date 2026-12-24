@@ -26,6 +26,7 @@ return new class extends Migration
 
             $table->index('document_id');
             $table->index('extraction_id');
+            $table->index(['fired_at', 'trigger_at', 'id']);
         });
     }
 

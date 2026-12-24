@@ -88,17 +88,6 @@ interface ExportFormatDescriptor {
   available?: boolean
 }
 
-interface AiCompareProviderDescriptor {
-  key: string
-  label?: string
-  locality?: string
-  requires_consent?: boolean
-  endpoint_region?: string | null
-  privacy_policy_url?: string | null
-  pricing_hint?: string | null
-  consent_policy_hash?: string | null
-}
-
 function extractExportFormatKeys(
   entries: readonly (ExportFormat | ExportFormatDescriptor)[],
 ): Set<string> {
@@ -130,11 +119,12 @@ const {
   targetKey = 'invoice',
   templates = [],
   availableExportFormats = undefined,
+  zeroServerImageDefault = false,
 } = defineProps<{
   targetKey?: string
   templates?: DemoTemplateItem[]
   availableExportFormats?: readonly (ExportFormat | ExportFormatDescriptor)[]
-  aiCompareProviders?: readonly (string | AiCompareProviderDescriptor)[]
+  zeroServerImageDefault?: boolean
 }>()
 
 const voice = useOcrVoiceProofread()
@@ -187,6 +177,7 @@ const savedTemplateNotice = shallowRef<string | null>(null)
 
 const localError = shallowRef<string | null>(null)
 const statusMessage = shallowRef<string | null>(null)
+const voiceAnnouncement = shallowRef('')
 const copiedHint = shallowRef(false)
 const copyAnnouncement = shallowRef('')
 const exportingFormat = shallowRef<ExportFormat | null>(null)
@@ -201,6 +192,7 @@ const mapperRef = useTemplateRef<InstanceType<typeof OcrModelMapper>>('mapperEl'
 
 let sampleAbortController: AbortController | null = null
 let reocrAbortController: AbortController | null = null
+let exportAbortController: AbortController | null = null
 let revokeDownloadTimer: ReturnType<typeof setTimeout> | null = null
 let pendingDownloadUrl: string | null = null
 let copyResetTimer: ReturnType<typeof setTimeout> | null = null
@@ -310,28 +302,43 @@ watch(
   () => {
     if (voice.isSpeaking.value) {
       voice.stop()
+      voiceAnnouncement.value = 'Stopped'
     }
   },
 )
 
 function handleVoicePlay(): void {
+  if (voice.isPaused.value) {
+    voice.resume()
+    voiceAnnouncement.value = 'Resumed'
+    return
+  }
   if (currentPageTokens.value.length === 0) {
     statusMessage.value = 'Load or scan a document before using read-aloud.'
     return
   }
-  voice.play(currentPageTokens.value, 0)
+  const started = voice.play(currentPageTokens.value, 0)
+  if (started) {
+    voiceAnnouncement.value = 'Started reading aloud'
+  }
 }
 
 function handleVoicePauseResume(): void {
   if (voice.isPaused.value) {
     voice.resume()
+    voiceAnnouncement.value = 'Resumed'
   } else {
     voice.pause()
+    voiceAnnouncement.value = 'Paused'
   }
 }
 
 function handleVoiceStop(): void {
+  const wasSpeaking = voice.isSpeaking.value
   voice.stop()
+  if (wasSpeaking) {
+    voiceAnnouncement.value = 'Stopped'
+  }
 }
 
 function onVoiceRateChange(event: Event): void {
@@ -342,6 +349,7 @@ function onVoiceRateChange(event: Event): void {
   const parsed = Number(target.value)
   if (Number.isFinite(parsed)) {
     voice.setRate(parsed)
+    voiceAnnouncement.value = `Rate changed to ${parsed}×`
   }
 }
 
@@ -382,6 +390,9 @@ const triagePages = computed<TriagePageItem[]>(() => {
 function resetTriageForScan(scan: ScanResponse | null): void {
   reocrAbortController?.abort()
   reocrAbortController = null
+  exportAbortController?.abort()
+  exportAbortController = null
+  exportingFormat.value = null
   isReocringRegion.value = false
   reocrResultSummary.value = null
   skippedPages.value = []
@@ -812,13 +823,27 @@ async function handleExport(format: ExportFormat): Promise<void> {
   localError.value = null
   exportingFormat.value = format
 
+  if (scan.result?.trace.driver === 'browser_wasm' && Object.keys(scan.preview_urls).length === 0) {
+    localError.value =
+      'Server export requires a server-side scan. Switch OCR driver to Fixture or PDF native to export all formats.'
+    exportingFormat.value = null
+    return
+  }
+
+  exportAbortController?.abort()
+  const controller = new AbortController()
+  exportAbortController = controller
+
   try {
     const url = joinOcrUrl(
       DEFAULT_OCR_PREFIX,
       `/scans/${encodeURIComponent(scan.scan_id)}/export/${encodeURIComponent(format)}`,
     )
-    const response = await ocrFetch(url, { method: 'GET' })
+    const response = await ocrFetch(url, { method: 'GET', signal: controller.signal })
     const blob = await response.blob()
+    if (controller.signal.aborted) {
+      return
+    }
     revokeDownloadUrl()
     const downloadUrl = URL.createObjectURL(blob)
     pendingDownloadUrl = downloadUrl
@@ -840,10 +865,16 @@ async function handleExport(format: ExportFormat): Promise<void> {
 
     statusMessage.value = `Exported ${format.toUpperCase()} artifact.`
   } catch (cause) {
+    if (isAbortError(cause)) {
+      return
+    }
     localError.value =
       cause instanceof Error ? cause.message : `Export to ${format.toUpperCase()} failed.`
   } finally {
-    exportingFormat.value = null
+    if (exportAbortController === controller) {
+      exportAbortController = null
+      exportingFormat.value = null
+    }
   }
 }
 
@@ -880,6 +911,8 @@ onBeforeUnmount(() => {
   sampleAbortController = null
   reocrAbortController?.abort()
   reocrAbortController = null
+  exportAbortController?.abort()
+  exportAbortController = null
   revokeDownloadUrl()
   if (copyResetTimer !== null) {
     clearTimeout(copyResetTimer)
@@ -1075,6 +1108,7 @@ onBeforeUnmount(() => {
       :target-key="targetKey"
       :driver="demoState.ocrDriver"
       :capabilities="ocrCapabilities"
+      :zero-server-image-default="zeroServerImageDefault"
       @scanned="handleScanned"
       @error="handleScanError"
     />
@@ -1185,6 +1219,7 @@ onBeforeUnmount(() => {
 
     <!-- Split Workspace: OCR Result Split View + Model Mapper -->
     <section aria-label="Invoice mapping split workspace" class="grid grid-cols-1 gap-5 xl:grid-cols-12">
+      <h2 class="sr-only">Document proofreading and field mapping</h2>
       <div class="flex min-w-0 flex-col gap-3 xl:col-span-7">
         <!-- Viewer Display Controls -->
         <div
@@ -1315,7 +1350,7 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
-            <div aria-live="polite" class="flex flex-wrap items-center gap-2 text-xs">
+            <div class="flex flex-wrap items-center gap-2 text-xs">
               <span
                 v-if="voice.isSpeaking.value && activeSpokenWordText !== null"
                 class="inline-flex items-center gap-1.5 rounded border px-2 py-0.5 font-semibold"
@@ -1339,6 +1374,10 @@ onBeforeUnmount(() => {
                 }}
               </span>
             </div>
+
+            <p class="sr-only" aria-live="polite" aria-atomic="true">
+              {{ voiceAnnouncement }}
+            </p>
 
             <p v-if="voice.error.value" role="alert" class="ocr-severity-error rounded px-2.5 py-1.5 text-xs">
               {{ voice.error.value }}

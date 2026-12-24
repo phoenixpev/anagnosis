@@ -15,6 +15,8 @@ use Phoenixpev\Anagnosis\Data\PageImageContext;
  */
 final class BookSpineCurvatureStage implements PreProcessStage
 {
+    private const int MAX_PIXELS = 50_000_000;
+
     public function __construct(
         private readonly int $columnBands = 16,
         private readonly float $maxShiftRatio = 0.08,
@@ -32,6 +34,11 @@ final class BookSpineCurvatureStage implements PreProcessStage
 
         if (! extension_loaded('gd')) {
             return $next($context->withStage('book_spine_curvature', ['skipped' => true, 'reason' => 'gd_unavailable']));
+        }
+
+        $info = @getimagesize($context->imagePath);
+        if (is_array($info) && $info[0] > 0 && $info[1] > 0 && ($info[0] * $info[1]) > self::MAX_PIXELS) {
+            return $next($context->withStage('book_spine_curvature', ['applied' => false, 'reason' => 'exceeds_pixel_budget']));
         }
 
         $bytes = @file_get_contents($context->imagePath);
@@ -53,9 +60,15 @@ final class BookSpineCurvatureStage implements PreProcessStage
             $width = imagesx($src);
             $height = imagesy($src);
 
+            if (($width * $height) > self::MAX_PIXELS) {
+                return $next($context->withStage('book_spine_curvature', ['applied' => false, 'reason' => 'exceeds_pixel_budget']));
+            }
+
             if ($width < 80 || $height < 80) {
                 return $next($context->withStage('book_spine_curvature', ['applied' => false, 'reason' => 'too_small']));
             }
+
+            imagepalettetotruecolor($src);
 
             $bandCount = max(4, min(32, $this->columnBands));
             $shifts = $this->estimateBandShifts($src, $width, $height, $bandCount);

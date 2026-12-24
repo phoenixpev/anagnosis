@@ -4,6 +4,10 @@ declare(strict_types=1);
 
 use Illuminate\Auth\Middleware\Authenticate;
 use Illuminate\Auth\Middleware\EnsureEmailIsVerified;
+use Illuminate\Foundation\Http\Middleware\ValidateCsrfToken;
+use Illuminate\Foundation\Http\Middleware\VerifyCsrfToken;
+use Illuminate\Routing\Middleware\ThrottleRequests;
+use Illuminate\Routing\Middleware\ValidateSignature;
 use Illuminate\Support\Facades\Route;
 use Phoenixpev\Anagnosis\Http\Controllers\AiAssistController;
 use Phoenixpev\Anagnosis\Http\Controllers\AiCompareController;
@@ -176,6 +180,7 @@ Route::post('/templates/{template}/simulate', [TemplateWorkflowController::class
     ->name('api.ocr.templates.simulate');
 
 Route::post('/templates/{template}/learn', [TemplateLearnController::class, 'learn'])
+    ->middleware('throttle:ocr')
     ->name('api.ocr.templates.learn');
 
 Route::get('/templates/{template}/drift', [TemplateWorkflowController::class, 'drift'])
@@ -294,6 +299,21 @@ $configuredAuthMiddleware = is_array($configuredMiddleware)
     ))
     : [];
 
+$configuredGuestStrip = config('ocr.routes.guest_strip_middleware', []);
+$safeGuestStrip = is_array($configuredGuestStrip)
+    ? array_values(array_filter(
+        $configuredGuestStrip,
+        static fn (mixed $middleware): bool => is_string($middleware)
+            && $middleware !== ''
+            && $middleware !== 'signed'
+            && ! str_starts_with($middleware, 'signed:')
+            && $middleware !== 'throttle'
+            && ! str_starts_with($middleware, 'throttle:')
+            && $middleware !== ValidateSignature::class
+            && $middleware !== ThrottleRequests::class,
+    ))
+    : [];
+
 $publicAuthMiddleware = array_values(array_unique([
     'auth',
     'auth:sanctum',
@@ -302,6 +322,13 @@ $publicAuthMiddleware = array_values(array_unique([
     'verified',
     EnsureEmailIsVerified::class,
     ...$configuredAuthMiddleware,
+    ...$safeGuestStrip,
+]));
+
+$publicPostStripMiddleware = array_values(array_unique([
+    ...$publicAuthMiddleware,
+    ValidateCsrfToken::class,
+    VerifyCsrfToken::class,
 ]));
 
 // Guest signed handoff & drop-link endpoints sit outside auth middleware, gated by signed + throttle:ocr.
@@ -312,7 +339,7 @@ Route::get('/handoff/{token}', [HandoffController::class, 'show'])
 
 Route::post('/handoff/{token}', [HandoffController::class, 'upload'])
     ->middleware(['signed', 'throttle:ocr'])
-    ->withoutMiddleware($publicAuthMiddleware)
+    ->withoutMiddleware($publicPostStripMiddleware)
     ->name('api.ocr.handoff.upload');
 
 Route::get('/drop/{token}', [DropLinkController::class, 'show'])
@@ -322,5 +349,5 @@ Route::get('/drop/{token}', [DropLinkController::class, 'show'])
 
 Route::post('/drop/{token}', [DropLinkController::class, 'upload'])
     ->middleware(['signed', 'throttle:ocr'])
-    ->withoutMiddleware($publicAuthMiddleware)
+    ->withoutMiddleware($publicPostStripMiddleware)
     ->name('api.ocr.drop.upload');

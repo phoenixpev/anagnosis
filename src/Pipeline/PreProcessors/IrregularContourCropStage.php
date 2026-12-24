@@ -16,6 +16,8 @@ use Phoenixpev\Anagnosis\Data\PageImageContext;
  */
 final class IrregularContourCropStage implements PreProcessStage
 {
+    private const int MAX_PIXELS = 50_000_000;
+
     public function __construct(
         private readonly float $darkBorderThreshold = 140.0,
         private readonly float $paddingRatio = 0.01,
@@ -34,6 +36,11 @@ final class IrregularContourCropStage implements PreProcessStage
 
         if (! extension_loaded('gd')) {
             return $next($context->withStage('irregular_contour_crop', ['skipped' => true, 'reason' => 'gd_unavailable']));
+        }
+
+        $info = @getimagesize($context->imagePath);
+        if (is_array($info) && $info[0] > 0 && $info[1] > 0 && ($info[0] * $info[1]) > self::MAX_PIXELS) {
+            return $next($context->withStage('irregular_contour_crop', ['applied' => false, 'reason' => 'exceeds_pixel_budget']));
         }
 
         $bytes = @file_get_contents($context->imagePath);
@@ -55,6 +62,10 @@ final class IrregularContourCropStage implements PreProcessStage
         try {
             $width = imagesx($src);
             $height = imagesy($src);
+            if (($width * $height) > self::MAX_PIXELS) {
+                return $next($context->withStage('irregular_contour_crop', ['applied' => false, 'reason' => 'exceeds_pixel_budget']));
+            }
+
             if ($width < 32 || $height < 32) {
                 return $next($context->withStage('irregular_contour_crop', ['applied' => false, 'reason' => 'too_small']));
             }
@@ -115,9 +126,9 @@ final class IrregularContourCropStage implements PreProcessStage
             return null;
         }
 
-        $gridW = min(240, $width);
-        $scale = $gridW / $width;
-        $gridH = max(24, (int) round($height * $scale));
+        $scale = min(1.0, 240 / max($width, $height));
+        $gridW = max(1, (int) round($width * $scale));
+        $gridH = max(1, (int) round($height * $scale));
 
         $thumb = imagecreatetruecolor($gridW, $gridH);
         if (! $thumb instanceof \GdImage) {
