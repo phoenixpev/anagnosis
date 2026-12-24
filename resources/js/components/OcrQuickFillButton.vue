@@ -36,6 +36,7 @@ const emit = defineEmits<{
 
 const triggerRef = useTemplateRef<HTMLButtonElement>('triggerEl');
 const dialogRef = useTemplateRef<HTMLElement>('dialogEl');
+const reviewHeadingRef = useTemplateRef<HTMLElement>('reviewHeadingEl');
 
 const titleId = useId();
 const descId = useId();
@@ -68,16 +69,27 @@ const previewRows = computed(() => {
     return {
       field,
       displayValue:
+        rawValue !== undefined && rawValue !== null ? String(rawValue) : '',
+      normalizedHint:
         parsed?.parsed_ok && parsed.normalized !== null && parsed.normalized !== undefined
           ? String(parsed.normalized)
-          : rawValue !== undefined && rawValue !== null
-            ? String(rawValue)
-            : '',
+          : null,
       errors: fieldErrors,
       warnings: fieldWarnings,
     };
   });
 });
+
+function fieldDescribedBy(
+  fieldKey: string,
+  errors: readonly string[],
+  warnings: readonly unknown[],
+): string | undefined {
+  const ids: string[] = [];
+  errors.forEach((_, idx) => ids.push(`qf-err-${titleId}-${fieldKey}-${idx}`));
+  warnings.forEach((_, idx) => ids.push(`qf-warn-${titleId}-${fieldKey}-${idx}`));
+  return ids.length > 0 ? ids.join(' ') : undefined;
+}
 
 const needsWarningAck = computed(
   () => mapper.hasWarnings.value || mapper.requiresWarningAcknowledgement.value,
@@ -185,16 +197,28 @@ watch(open, async (isOpen) => {
       document.body.style.overflow = 'hidden';
     }
     await nextTick();
-    const first = getFocusableElements()[0];
-    if (first !== undefined) {
-      first.focus();
-    } else {
-      dialogRef.value?.focus();
-    }
+    dialogRef.value?.focus();
     return;
   }
 
   detachEffects();
+});
+
+watch(step, async (nextStep) => {
+  if (!open.value) {
+    return;
+  }
+  await nextTick();
+  if (nextStep === 'review') {
+    reviewHeadingRef.value?.focus();
+    return;
+  }
+  const first = getFocusableElements()[0];
+  if (first !== undefined) {
+    first.focus();
+  } else {
+    dialogRef.value?.focus();
+  }
 });
 
 onBeforeUnmount(() => {
@@ -319,7 +343,7 @@ function handleApplyFill(): void {
             <button
               type="button"
               class="ocr-btn ocr-btn-ghost ocr-btn-sm ocr-focus-ring"
-              :aria-label="t.actions.cancel"
+              aria-label="Close dialog"
               @click="closeModal"
             >
               Close
@@ -339,6 +363,10 @@ function handleApplyFill(): void {
             />
 
             <div v-else class="ocr-qf-review">
+              <h3 ref="reviewHeadingEl" tabindex="-1" class="ocr-sr-only">
+                Review extracted fields
+              </h3>
+
               <div v-if="mapper.isValidating.value" class="ocr-qf-loading" role="status">
                 Validating extracted fields…
               </div>
@@ -390,14 +418,32 @@ function handleApplyFill(): void {
                       'ocr-input-warning': row.errors.length === 0 && row.warnings.length > 0,
                     }"
                     :value="row.displayValue"
+                    :aria-required="row.field.required ? 'true' : undefined"
                     :aria-invalid="row.errors.length > 0 ? 'true' : undefined"
+                    :aria-describedby="fieldDescribedBy(row.field.key, row.errors, row.warnings)"
                     @input="onFieldInput(row.field.key, $event)"
                     @blur="mapper.validateField(row.field.key)"
                   />
-                  <p v-for="(err, idx) in row.errors" :key="`e-${idx}`" class="ocr-qf-msg-error">
+                  <p
+                    v-if="row.normalizedHint !== null && row.normalizedHint !== row.displayValue"
+                    class="ocr-qf-hint ocr-subtle ocr-mono"
+                  >
+                    Normalized: {{ row.normalizedHint }}
+                  </p>
+                  <p
+                    v-for="(err, idx) in row.errors"
+                    :id="`qf-err-${titleId}-${row.field.key}-${idx}`"
+                    :key="`e-${idx}`"
+                    class="ocr-qf-msg-error"
+                  >
                     {{ err }}
                   </p>
-                  <p v-for="(warn, idx) in row.warnings" :key="`w-${idx}`" class="ocr-qf-msg-warning">
+                  <p
+                    v-for="(warn, idx) in row.warnings"
+                    :id="`qf-warn-${titleId}-${row.field.key}-${idx}`"
+                    :key="`w-${idx}`"
+                    class="ocr-qf-msg-warning"
+                  >
                     {{ warn.message }}
                   </p>
                 </div>
@@ -540,6 +586,11 @@ function handleApplyFill(): void {
 .ocr-qf-required {
   color: var(--ocr-error-fg);
   margin-left: 0.125rem;
+}
+
+.ocr-qf-hint {
+  margin: 0.25rem 0 0;
+  font-size: 0.75rem;
 }
 
 .ocr-qf-msg-error {

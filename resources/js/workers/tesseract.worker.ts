@@ -12,15 +12,35 @@ import type {
   OcrPageResult,
   OcrProfile,
   OcrWord,
+  PageSourceType,
+  ReadingDirection,
+  TesseractWorkerRequest,
+  TesseractWorkerResponse,
+  WorkerErrorCode,
   WorkerRequest,
   WorkerResponse,
 } from '../types';
 
-export type { WorkerRequest, WorkerResponse };
+export type {
+  BoundingBox,
+  OcrBlock,
+  OcrLine,
+  OcrPageResult,
+  OcrProfile,
+  OcrWord,
+  PageSourceType,
+  ReadingDirection,
+  TesseractWorkerRequest,
+  TesseractWorkerResponse,
+  WorkerErrorCode,
+  WorkerRequest,
+  WorkerResponse,
+};
 
 const TESSDATA_DB_NAME = 'anagnosis-tessdata-cache';
 const TESSDATA_STORE_NAME = 'traineddata';
 const TESSDATA_DB_VERSION = 1;
+const TESSDATA_FETCH_TIMEOUT_MS = 30_000;
 
 interface CachedLangEntry {
   key: string;
@@ -207,7 +227,13 @@ async function resolveCachedLanguages(
     }
 
     try {
-      const response = await fetch(`${baseUrl}/${lang}${extension}`);
+      const fetchSignal =
+        typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+          ? AbortSignal.timeout(TESSDATA_FETCH_TIMEOUT_MS)
+          : undefined;
+      const response = await fetch(`${baseUrl}/${lang}${extension}`, {
+        signal: fetchSignal,
+      });
       if (!response.ok) {
         return { langsArg: [...languages], cacheHit: false };
       }
@@ -383,7 +409,12 @@ if (workerScope !== null) {
   let activeLanguages: string[] = [];
   let activeRequestId: string | null = null;
   let activePageNumber = 1;
+  let terminated = false;
+  let operationQueue: Promise<void> = Promise.resolve();
   const cancelledIds = new Set<string>();
+  const enqueueOperation = (task: () => Promise<void>): void => {
+    operationQueue = operationQueue.then(task, task);
+  };
   const recordCancelled = (requestId: string): void => {
     cancelledIds.add(requestId);
     if (cancelledIds.size > 64) {
@@ -423,6 +454,11 @@ if (workerScope !== null) {
   const handleInit = async (
     request: Extract<WorkerRequest, { type: 'init' }>,
   ): Promise<void> => {
+    if (terminated || cancelledIds.has(request.request_id)) {
+      workerScope.postMessage({ type: 'cancelled', request_id: request.request_id });
+      return;
+    }
+
     activeRequestId = request.request_id;
     activePageNumber = 0;
 
@@ -438,7 +474,7 @@ if (workerScope !== null) {
       useIndexedDb,
     );
 
-    if (cancelledIds.has(request.request_id)) {
+    if (terminated || cancelledIds.has(request.request_id)) {
       workerScope.postMessage({ type: 'cancelled', request_id: request.request_id });
       return;
     }
@@ -449,7 +485,7 @@ if (workerScope !== null) {
       gzip,
       cacheMethod: useIndexedDb ? 'none' : 'write',
       logger: (message) => {
-        if (activeRequestId === null || cancelledIds.has(activeRequestId)) {
+        if (terminated || activeRequestId === null || cancelledIds.has(activeRequestId)) {
           return;
         }
 
@@ -480,7 +516,7 @@ if (workerScope !== null) {
     );
     activeLanguages = [...requestedLangs];
 
-    if (cancelledIds.has(request.request_id)) {
+    if (terminated || cancelledIds.has(request.request_id)) {
       await disposeWorker();
       workerScope.postMessage({ type: 'cancelled', request_id: request.request_id });
       return;
@@ -498,15 +534,25 @@ if (workerScope !== null) {
   const handleRecognize = async (
     request: Extract<WorkerRequest, { type: 'recognize' }>,
   ): Promise<void> => {
+    if (terminated || cancelledIds.has(request.request_id)) {
+      workerScope.postMessage({ type: 'cancelled', request_id: request.request_id });
+      return;
+    }
+
     const tesseract = await import('tesseract.js');
     activeRequestId = request.request_id;
     activePageNumber = request.page_number;
+
+    if (terminated || cancelledIds.has(request.request_id)) {
+      workerScope.postMessage({ type: 'cancelled', request_id: request.request_id });
+      return;
+    }
 
     if (activeWorker === null) {
       const initLangs = request.languages && request.languages.length > 0 ? request.languages : ['eng'];
       activeWorker = await tesseract.createWorker(initLangs, tesseract.OEM.LSTM_ONLY, {
         logger: (message) => {
-          if (activeRequestId === null || cancelledIds.has(activeRequestId)) {
+          if (terminated || activeRequestId === null || cancelledIds.has(activeRequestId)) {
             return;
           }
 
@@ -529,7 +575,8 @@ if (workerScope !== null) {
       activeLanguages = [...request.languages];
     }
 
-    if (cancelledIds.has(request.request_id)) {
+    if (terminated || cancelledIds.has(request.request_id)) {
+      await disposeWorker();
       workerScope.postMessage({ type: 'cancelled', request_id: request.request_id });
       return;
     }
@@ -550,7 +597,7 @@ if (workerScope !== null) {
       blocks: true,
     });
 
-    if (cancelledIds.has(request.request_id)) {
+    if (terminated || cancelledIds.has(request.request_id)) {
       workerScope.postMessage({ type: 'cancelled', request_id: request.request_id });
       return;
     }
@@ -573,6 +620,11 @@ if (workerScope !== null) {
   const handleRenderPdfPage = async (
     request: Extract<WorkerRequest, { type: 'render_pdf_page' }>,
   ): Promise<void> => {
+    if (terminated || cancelledIds.has(request.request_id)) {
+      workerScope.postMessage({ type: 'cancelled', request_id: request.request_id });
+      return;
+    }
+
     if (typeof OffscreenCanvas === 'undefined') {
       postError(
         request.request_id,
@@ -596,7 +648,7 @@ if (workerScope !== null) {
     try {
       const pdfDoc = await loadingTask.promise;
       try {
-        if (cancelledIds.has(request.request_id)) {
+        if (terminated || cancelledIds.has(request.request_id)) {
           workerScope.postMessage({ type: 'cancelled', request_id: request.request_id });
           return;
         }
@@ -622,7 +674,7 @@ if (workerScope !== null) {
             viewport,
           }).promise;
 
-          if (cancelledIds.has(request.request_id)) {
+          if (terminated || cancelledIds.has(request.request_id)) {
             workerScope.postMessage({ type: 'cancelled', request_id: request.request_id });
             return;
           }
@@ -647,7 +699,7 @@ if (workerScope !== null) {
         }
       }
     } catch (error) {
-      if (cancelledIds.has(request.request_id)) {
+      if (terminated || cancelledIds.has(request.request_id)) {
         workerScope.postMessage({ type: 'cancelled', request_id: request.request_id });
         return;
       }
@@ -693,8 +745,14 @@ if (workerScope !== null) {
         return;
 
       case 'terminate':
+        terminated = true;
+        if (activeRequestId !== null) {
+          recordCancelled(activeRequestId);
+        }
         recordCancelled(payload.request_id);
-        void disposeWorker().finally(() => {
+        enqueueOperation(async () => {
+          await disposeWorker();
+          activeRequestId = null;
           workerScope.postMessage({
             type: 'cancelled',
             request_id: payload.request_id,
@@ -703,35 +761,59 @@ if (workerScope !== null) {
         return;
 
       case 'init':
+        if (terminated) {
+          workerScope.postMessage({ type: 'cancelled', request_id: payload.request_id });
+          return;
+        }
         cancelledIds.delete(payload.request_id);
-        void handleInit(payload).catch((error: unknown) => {
-          postError(
-            payload.request_id,
-            'engine_error',
-            error instanceof Error ? error.message : 'Failed to initialize browser WASM OCR worker.',
-          );
+        enqueueOperation(async () => {
+          try {
+            await handleInit(payload);
+          } catch (error: unknown) {
+            postError(
+              payload.request_id,
+              'engine_error',
+              error instanceof Error ? error.message : 'Failed to initialize browser WASM OCR worker.',
+            );
+          }
         });
         return;
 
       case 'recognize':
+        if (terminated) {
+          workerScope.postMessage({ type: 'cancelled', request_id: payload.request_id });
+          return;
+        }
         cancelledIds.delete(payload.request_id);
-        void handleRecognize(payload).catch((error: unknown) => {
-          postError(
-            payload.request_id,
-            'engine_error',
-            error instanceof Error ? error.message : 'Browser WASM OCR recognition failed.',
-          );
+        enqueueOperation(async () => {
+          try {
+            await handleRecognize(payload);
+          } catch (error: unknown) {
+            postError(
+              payload.request_id,
+              'engine_error',
+              error instanceof Error ? error.message : 'Browser WASM OCR recognition failed.',
+            );
+          }
         });
         return;
 
       case 'render_pdf_page':
+        if (terminated) {
+          workerScope.postMessage({ type: 'cancelled', request_id: payload.request_id });
+          return;
+        }
         cancelledIds.delete(payload.request_id);
-        void handleRenderPdfPage(payload).catch((error: unknown) => {
-          postError(
-            payload.request_id,
-            'engine_error',
-            error instanceof Error ? error.message : 'Failed to render PDF page in worker.',
-          );
+        enqueueOperation(async () => {
+          try {
+            await handleRenderPdfPage(payload);
+          } catch (error: unknown) {
+            postError(
+              payload.request_id,
+              'engine_error',
+              error instanceof Error ? error.message : 'Failed to render PDF page in worker.',
+            );
+          }
         });
         return;
 

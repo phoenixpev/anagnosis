@@ -103,7 +103,6 @@ const accessibleLabel = computed<string>(() => {
     :aria-label="accessibleLabel"
     :data-locality="effectiveLocality"
     :data-requires-consent="needsConsent ? 'true' : 'false'"
-    role="status"
   >
     <!-- Browser only: device shield icon -->
     <svg
