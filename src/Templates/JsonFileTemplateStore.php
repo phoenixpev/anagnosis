@@ -197,15 +197,16 @@ final class JsonFileTemplateStore implements TemplateStore
         $directory = $this->scopeDirectory($ownerScopeKey);
 
         if (TemplatePackValidator::isValidSlug($idOrSlug)) {
-            $directPath = $this->safeTargetPath($directory, $idOrSlug);
-            $this->unlinkIfSafe($directPath);
+            $deleted = $this->unlinkIfSafe($this->safeTargetPath($directory, $idOrSlug));
 
             // Clean up legacy flat global file only when deleting from global scope.
             if ($ownerScopeKey === OcrSchema::GLOBAL_OWNER_SCOPE_KEY) {
-                $this->unlinkIfSafe($this->safeTargetPath($this->basePath(), $idOrSlug));
+                $deleted = $this->unlinkIfSafe($this->safeTargetPath($this->basePath(), $idOrSlug)) || $deleted;
             }
 
-            return;
+            if ($deleted) {
+                return;
+            }
         }
 
         // Fall back to ID lookup within the caller's own scope only.
@@ -423,13 +424,13 @@ final class JsonFileTemplateStore implements TemplateStore
         }
     }
 
-    private function unlinkIfSafe(string $path): void
+    private function unlinkIfSafe(string $path): bool
     {
         if (! $this->isPathWithinBase($path) || is_link($path) || ! is_file($path)) {
-            return;
+            return false;
         }
 
-        @unlink($path);
+        return @unlink($path);
     }
 
     private function scopeDirectory(string $ownerScopeKey): string

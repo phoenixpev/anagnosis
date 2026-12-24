@@ -9,6 +9,7 @@ use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Query\Builder as QueryBuilder;
+use Illuminate\Database\Query\Grammars\SqlServerGrammar;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\Rules\Exists;
 use Phoenixpev\Anagnosis\Targets\OcrRelation;
@@ -52,7 +53,7 @@ final class BelongsToResolver
                 'allow_create' => $relation->allowsCreate(),
                 'create_payload' => null,
                 'exists_rule' => $existsRule,
-                'error' => $relation->isRequired()
+                'error' => ($relation->kind() === OcrRelation::KIND_BELONGS_TO && $relation->isRequired())
                     ? "The {$relation->getLabel()} relation is required."
                     : null,
             ];
@@ -115,7 +116,7 @@ final class BelongsToResolver
             'allow_create' => $relation->allowsCreate(),
             'create_payload' => null,
             'exists_rule' => $existsRule,
-            'error' => $relation->isRequired()
+            'error' => ($relation->kind() === OcrRelation::KIND_BELONGS_TO && $relation->isRequired())
                 ? "The {$relation->getLabel()} relation is required."
                 : null,
         ];
@@ -145,12 +146,13 @@ final class BelongsToResolver
         $builder = $this->scopedQuery($modelClass, $relation, $user);
 
         if ($needle !== '') {
-            $escaped = self::escapeLike(mb_strtolower($needle, 'UTF-8'), '!');
-            $pattern = '%'.$escaped.'%';
+            $lowerNeedle = mb_strtolower($needle, 'UTF-8');
 
-            $builder->where(static function (Builder $sub) use ($searchColumns, $pattern): void {
+            $builder->where(static function (Builder $sub) use ($searchColumns, $lowerNeedle): void {
                 $query = $sub->getQuery();
                 $grammar = $query->getGrammar();
+                $escaped = self::escapeLike($lowerNeedle, '!', $grammar instanceof SqlServerGrammar);
+                $pattern = '%'.$escaped.'%';
                 $wheres = [];
                 $bindings = [];
 
@@ -323,9 +325,17 @@ final class BelongsToResolver
     /**
      * Escape LIKE metacharacters for safe parameterized wildcard queries.
      */
-    public static function escapeLike(string $value, string $escape = '\\'): string
+    public static function escapeLike(string $value, string $escape = '\\', bool $escapeBrackets = false): string
     {
-        return str_replace([$escape, '%', '_'], [$escape.$escape, $escape.'%', $escape.'_'], $value);
+        $search = [$escape, '%', '_'];
+        $replace = [$escape.$escape, $escape.'%', $escape.'_'];
+
+        if ($escapeBrackets) {
+            $search[] = '[';
+            $replace[] = $escape.'[';
+        }
+
+        return str_replace($search, $replace, $value);
     }
 
     /**
@@ -431,7 +441,7 @@ final class BelongsToResolver
             'allow_create' => $relation->allowsCreate(),
             'create_payload' => null,
             'exists_rule' => $existsRule,
-            'error' => ($selectedId === null && $relation->isRequired())
+            'error' => ($selectedId === null && $relation->kind() === OcrRelation::KIND_BELONGS_TO && $relation->isRequired())
                 ? "The {$relation->getLabel()} relation is required."
                 : null,
         ];

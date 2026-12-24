@@ -7,6 +7,7 @@ namespace Phoenixpev\Anagnosis\Actions;
 use Illuminate\Container\Container;
 use Illuminate\Contracts\Auth\Access\Gate as GateContract;
 use Illuminate\Contracts\Auth\Authenticatable;
+use Illuminate\Support\Str;
 use Phoenixpev\Anagnosis\Contracts\FieldTypeRegistry as FieldTypeRegistryContract;
 use Phoenixpev\Anagnosis\Exceptions\OcrException;
 use Phoenixpev\Anagnosis\Targets\OcrTarget;
@@ -49,7 +50,9 @@ final class GetTargetSchemaAction
 
     private function canUpdate(OcrTarget $target, ?Authenticatable $user): bool
     {
-        if (! $target->hasCustomAuthorizeHandler()) {
+        $customAbility = $target->authorizeAbility();
+
+        if (! $target->hasCustomAuthorizeHandler() || $customAbility !== null) {
             $modelClass = $target->getModelClass();
             $container = Container::getInstance();
 
@@ -57,11 +60,12 @@ final class GetTargetSchemaAction
                 /** @var GateContract $gate */
                 $gate = $container->make(GateContract::class);
                 $policy = $gate->getPolicyFor($modelClass);
+                $policyMethod = Str::camel($customAbility ?? 'update');
 
-                if (is_object($policy) && method_exists($policy, 'update')) {
-                    $method = new \ReflectionMethod($policy, 'update');
+                if (is_object($policy) && method_exists($policy, $policyMethod)) {
+                    $method = new \ReflectionMethod($policy, $policyMethod);
                     if ($method->getNumberOfRequiredParameters() >= 2) {
-                        // Instance-level policy requires a model record; never invoke update(Model::class).
+                        // Instance-level policy requires a model record; never invoke policy(Model::class).
                         return false;
                     }
                 }
