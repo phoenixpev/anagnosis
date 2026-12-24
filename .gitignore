@@ -1,0 +1,57 @@
+# Dependencies
+/vendor/
+/demo/vendor/
+node_modules/
+
+# Build & compiled artifacts
+/dist/
+/build/
+/demo/public/build/
+/demo/public/hot
+/demo/bootstrap/cache/*.php
+!/demo/bootstrap/cache/.gitignore
+
+# Test, coverage & static analysis caches
+.phpunit.cache/
+.phpunit.result.cache
+.phpstan.cache/
+coverage/
+/demo/playwright-report/
+/demo/test-results/
+/demo/blob-report/
+/demo/playwright/.cache/
+
+# Environment & local secrets
+.env
+.env.*
+!.env.example
+/demo/.env
+/demo/.env.*
+!/demo/.env.example
+
+# SQLite databases & journals
+*.sqlite
+*.sqlite-journal
+*.sqlite-shm
+*.sqlite-wal
+/demo/database/database.sqlite
+
+# Storage, scratch & generated demo samples
+/demo/storage/app/ocr-scratch/
+/demo/storage/samples/
+/demo/storage/framework/cache/*
+/demo/storage/framework/sessions/*
+/demo/storage/framework/views/*
+/demo/storage/logs/*
+!/demo/storage/logs/.gitignore
+
+# Logs, OS & editor files
+*.log
+npm-debug.log*
+pnpm-debug.log*
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo

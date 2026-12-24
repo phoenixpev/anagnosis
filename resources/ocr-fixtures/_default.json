@@ -1,0 +1,130 @@
+{
+  "schema_version": 1,
+  "driver": "fixture",
+  "text": "SAMPLE DOCUMENT",
+  "confidence": 0.98,
+  "pages": [
+    {
+      "page_number": 1,
+      "width_px": 1240,
+      "height_px": 1754,
+      "source_type": "ocr_image",
+      "orientation_degrees": 0,
+      "ink_coverage_ratio": 0.08,
+      "is_blank_candidate": false,
+      "words": [
+        {
+          "text": "SAMPLE",
+          "confidence": 0.99,
+          "x": 0.08,
+          "y": 0.05,
+          "w": 0.14,
+          "h": 0.03,
+          "is_handwritten_suspect": false,
+          "is_strikethrough": false,
+          "is_inverted": false,
+          "font_size_estimate": 24,
+          "is_bold_estimate": true,
+          "reading_direction": "ltr"
+        },
+        {
+          "text": "DOCUMENT",
+          "confidence": 0.97,
+          "x": 0.24,
+          "y": 0.05,
+          "w": 0.19,
+          "h": 0.03,
+          "is_handwritten_suspect": false,
+          "is_strikethrough": false,
+          "is_inverted": false,
+          "font_size_estimate": 24,
+          "is_bold_estimate": true,
+          "reading_direction": "ltr"
+        }
+      ],
+      "lines": [
+        {
+          "text": "SAMPLE DOCUMENT",
+          "confidence": 0.98,
+          "x": 0.08,
+          "y": 0.05,
+          "w": 0.35,
+          "h": 0.03
+        }
+      ],
+      "blocks": [
+        {
+          "text": "SAMPLE DOCUMENT",
+          "confidence": 0.98,
+          "x": 0.08,
+          "y": 0.05,
+          "w": 0.35,
+          "h": 0.03
+        }
+      ]
+    }
+  ],
+  "words": [
+    {
+      "text": "SAMPLE",
+      "confidence": 0.99,
+      "x": 0.08,
+      "y": 0.05,
+      "w": 0.14,
+      "h": 0.03,
+      "is_handwritten_suspect": false,
+      "is_strikethrough": false,
+      "is_inverted": false,
+      "font_size_estimate": 24,
+      "is_bold_estimate": true,
+      "reading_direction": "ltr"
+    },
+    {
+      "text": "DOCUMENT",
+      "confidence": 0.97,
+      "x": 0.24,
+      "y": 0.05,
+      "w": 0.19,
+      "h": 0.03,
+      "is_handwritten_suspect": false,
+      "is_strikethrough": false,
+      "is_inverted": false,
+      "font_size_estimate": 24,
+      "is_bold_estimate": true,
+      "reading_direction": "ltr"
+    }
+  ],
+  "lines": [
+    {
+      "text": "SAMPLE DOCUMENT",
+      "confidence": 0.98,
+      "x": 0.08,
+      "y": 0.05,
+      "w": 0.35,
+      "h": 0.03
+    }
+  ],
+  "blocks": [
+    {
+      "text": "SAMPLE DOCUMENT",
+      "confidence": 0.98,
+      "x": 0.08,
+      "y": 0.05,
+      "w": 0.35,
+      "h": 0.03
+    }
+  ],
+  "barcodes": [],
+  "structured_payload": null,
+  "quality_report": {
+    "overall_score": 92,
+    "estimated_dpi": 300,
+    "skew_angle_degrees": 0.0,
+    "contrast_ratio": 0.88,
+    "lighting_variance": 0.05,
+    "blur_score": 0.92,
+    "ink_coverage_ratio": 0.08,
+    "tips": []
+  },
+  "warnings": []
+}

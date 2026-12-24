@@ -1,0 +1,354 @@
+@source "../js/components";
+
+/* ==========================================================================
+   @phoenixpev/anagnosis — Design Tokens & Color-Blind-Safe Utility Styles
+   Tailwind CSS v4 library stylesheet (host application imports Tailwind).
+   All tokens are WCAG 2.1 AA contrast-checked for light (:root) and .dark.
+   ========================================================================== */
+
+:root {
+  /* Surfaces */
+  --ocr-surface: #ffffff;
+  --ocr-surface-muted: #f8fafc;
+  --ocr-surface-subtle: #f1f5f9;
+  --ocr-surface-elevated: #ffffff;
+  --ocr-surface-overlay: rgba(15, 23, 42, 0.56);
+  --ocr-canvas-bg: #e2e8f0;
+
+  /* Borders */
+  --ocr-border: #cbd5e1;
+  --ocr-border-subtle: #e2e8f0;
+  --ocr-border-strong: #64748b;
+
+  /* Typography */
+  --ocr-text: #0f172a;
+  --ocr-text-muted: #475569;
+  --ocr-text-subtle: #526277;
+  --ocr-text-inverse: #ffffff;
+
+  /* Accent */
+  --ocr-accent: #1d4ed8;
+  --ocr-accent-hover: #1e40af;
+  --ocr-accent-soft: #eff6ff;
+  --ocr-accent-border: #93c5fd;
+  --ocr-accent-contrast: #ffffff;
+
+  /* Focus ring */
+  --ocr-focus-ring: #1d4ed8;
+  --ocr-focus-ring-offset: #ffffff;
+  --ocr-focus-ring-width: 2px;
+
+  /* Privacy locality badges */
+  --ocr-locality-browser-bg: #ecfdf5;
+  --ocr-locality-browser-fg: #065f46;
+  --ocr-locality-browser-border: #059669;
+  --ocr-locality-browser-solid: #047857;
+
+  --ocr-locality-local-server-bg: #eff6ff;
+  --ocr-locality-local-server-fg: #1e40af;
+  --ocr-locality-local-server-border: #2563eb;
+  --ocr-locality-local-server-solid: #1d4ed8;
+
+  --ocr-locality-self-hosted-bg: #f5f3ff;
+  --ocr-locality-self-hosted-fg: #5b21b6;
+  --ocr-locality-self-hosted-border: #7c3aed;
+  --ocr-locality-self-hosted-solid: #6d28d9;
+
+  --ocr-locality-external-bg: #fff7ed;
+  --ocr-locality-external-fg: #9a3412;
+  --ocr-locality-external-border: #c2410c;
+  --ocr-locality-external-solid: #c2410c;
+
+  /* Confidence tiers */
+  --ocr-confidence-high-bg: #ecfdf5;
+  --ocr-confidence-high-fg: #065f46;
+  --ocr-confidence-high-border: #059669;
+  --ocr-confidence-high-solid: #047857;
+  --ocr-confidence-high-overlay: rgba(5, 150, 105, 0.14);
+
+  --ocr-confidence-medium-bg: #fffbeb;
+  --ocr-confidence-medium-fg: #92400e;
+  --ocr-confidence-medium-border: #d97706;
+  --ocr-confidence-medium-solid: #b45309;
+  --ocr-confidence-medium-overlay: rgba(217, 119, 6, 0.18);
+
+  --ocr-confidence-low-bg: #fef2f2;
+  --ocr-confidence-low-fg: #991b1b;
+  --ocr-confidence-low-border: #dc2626;
+  --ocr-confidence-low-solid: #b91c1c;
+  --ocr-confidence-low-overlay: rgba(220, 38, 38, 0.18);
+
+  /* Validation severity: hard error vs soft warning */
+  --ocr-error-bg: #fef2f2;
+  --ocr-error-fg: #991b1b;
+  --ocr-error-border: #dc2626;
+  --ocr-error-solid: #b91c1c;
+  --ocr-error-contrast: #ffffff;
+
+  --ocr-warning-bg: #fffbeb;
+  --ocr-warning-fg: #92400e;
+  --ocr-warning-border: #d97706;
+  --ocr-warning-solid: #b45309;
+  --ocr-warning-contrast: #ffffff;
+
+  /* Redaction overlay */
+  --ocr-redaction-bg: #0f172a;
+  --ocr-redaction-overlay: rgba(15, 23, 42, 0.88);
+  --ocr-redaction-border: #e11d48;
+  --ocr-redaction-stripe: rgba(255, 255, 255, 0.16);
+  --ocr-redaction-text: #f8fafc;
+
+  /* Radii & elevation */
+  --ocr-radius-sm: 0.375rem;
+  --ocr-radius-md: 0.5rem;
+  --ocr-radius-lg: 0.75rem;
+  --ocr-shadow-sm: 0 1px 2px 0 rgba(15, 23, 42, 0.06);
+  --ocr-shadow-md: 0 4px 12px -2px rgba(15, 23, 42, 0.1);
+  --ocr-shadow-lg: 0 12px 28px -6px rgba(15, 23, 42, 0.18);
+
+  /* Motion */
+  --ocr-transition-fast: 120ms;
+  --ocr-transition-normal: 200ms;
+  --ocr-transition-slow: 320ms;
+  --ocr-ease-standard: cubic-bezier(0.2, 0, 0, 1);
+}
+
+.dark {
+  /* Surfaces */
+  --ocr-surface: #0f172a;
+  --ocr-surface-muted: #1e293b;
+  --ocr-surface-subtle: #162032;
+  --ocr-surface-elevated: #1e293b;
+  --ocr-surface-overlay: rgba(2, 6, 23, 0.72);
+  --ocr-canvas-bg: #020617;
+
+  /* Borders */
+  --ocr-border: #334155;
+  --ocr-border-subtle: #1e293b;
+  --ocr-border-strong: #64748b;
+
+  /* Typography */
+  --ocr-text: #f8fafc;
+  --ocr-text-muted: #cbd5e1;
+  --ocr-text-subtle: #94a3b8;
+  --ocr-text-inverse: #0f172a;
+
+  /* Accent */
+  --ocr-accent: #60a5fa;
+  --ocr-accent-hover: #93c5fd;
+  --ocr-accent-soft: #172554;
+  --ocr-accent-border: #3b82f6;
+  --ocr-accent-contrast: #0f172a;
+
+  /* Focus ring */
+  --ocr-focus-ring: #93c5fd;
+  --ocr-focus-ring-offset: #0f172a;
+  --ocr-focus-ring-width: 2px;
+
+  /* Privacy locality badges */
+  --ocr-locality-browser-bg: #064e3b;
+  --ocr-locality-browser-fg: #a7f3d0;
+  --ocr-locality-browser-border: #34d399;
+  --ocr-locality-browser-solid: #10b981;
+
+  --ocr-locality-local-server-bg: #172554;
+  --ocr-locality-local-server-fg: #bfdbfe;
+  --ocr-locality-local-server-border: #60a5fa;
+  --ocr-locality-local-server-solid: #3b82f6;
+
+  --ocr-locality-self-hosted-bg: #2e1065;
+  --ocr-locality-self-hosted-fg: #ddd6fe;
+  --ocr-locality-self-hosted-border: #a78bfa;
+  --ocr-locality-self-hosted-solid: #8b5cf6;
+
+  --ocr-locality-external-bg: #431407;
+  --ocr-locality-external-fg: #fed7aa;
+  --ocr-locality-external-border: #fb923c;
+  --ocr-locality-external-solid: #f97316;
+
+  /* Confidence tiers */
+  --ocr-confidence-high-bg: #064e3b;
+  --ocr-confidence-high-fg: #a7f3d0;
+  --ocr-confidence-high-border: #34d399;
+  --ocr-confidence-high-solid: #10b981;
+  --ocr-confidence-high-overlay: rgba(52, 211, 153, 0.2);
+
+  --ocr-confidence-medium-bg: #451a03;
+  --ocr-confidence-medium-fg: #fde68a;
+  --ocr-confidence-medium-border: #fbbf24;
+  --ocr-confidence-medium-solid: #f59e0b;
+  --ocr-confidence-medium-overlay: rgba(251, 191, 36, 0.22);
+
+  --ocr-confidence-low-bg: #450a0a;
+  --ocr-confidence-low-fg: #fecaca;
+  --ocr-confidence-low-border: #f87171;
+  --ocr-confidence-low-solid: #ef4444;
+  --ocr-confidence-low-overlay: rgba(248, 113, 113, 0.22);
+
+  /* Validation severity: hard error vs soft warning */
+  --ocr-error-bg: #450a0a;
+  --ocr-error-fg: #fecaca;
+  --ocr-error-border: #f87171;
+  --ocr-error-solid: #ef4444;
+  --ocr-error-contrast: #0f172a;
+
+  --ocr-warning-bg: #451a03;
+  --ocr-warning-fg: #fde68a;
+  --ocr-warning-border: #fbbf24;
+  --ocr-warning-solid: #f59e0b;
+  --ocr-warning-contrast: #0f172a;
+
+  /* Redaction overlay */
+  --ocr-redaction-bg: #020617;
+  --ocr-redaction-overlay: rgba(2, 6, 23, 0.92);
+  --ocr-redaction-border: #fb7185;
+  --ocr-redaction-stripe: rgba(248, 250, 252, 0.14);
+  --ocr-redaction-text: #f8fafc;
+
+  /* Elevation */
+  --ocr-shadow-sm: 0 1px 2px 0 rgba(2, 6, 23, 0.45);
+  --ocr-shadow-md: 0 4px 12px -2px rgba(2, 6, 23, 0.55);
+  --ocr-shadow-lg: 0 14px 32px -6px rgba(2, 6, 23, 0.7);
+}
+
+/* ==========================================================================
+   Accessible Focus Ring
+   ========================================================================== */
+
+.ocr-focus-ring:focus-visible {
+  outline: var(--ocr-focus-ring-width) solid var(--ocr-focus-ring);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 2px var(--ocr-focus-ring-offset);
+}
+
+/* ==========================================================================
+   Color-Blind-Safe Overlay & Border Patterns
+   Pairs texture / stroke style with hue so status never relies on color alone.
+   ========================================================================== */
+
+.ocr-pattern-diagonal {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    transparent,
+    transparent 6px,
+    currentColor 6px,
+    currentColor 7px
+  );
+}
+
+.ocr-pattern-dots {
+  background-image: radial-gradient(currentColor 1px, transparent 1px);
+  background-size: 8px 8px;
+}
+
+.ocr-pattern-crosshatch {
+  background-image:
+    repeating-linear-gradient(
+      45deg,
+      transparent,
+      transparent 7px,
+      currentColor 7px,
+      currentColor 8px
+    ),
+    repeating-linear-gradient(
+      -45deg,
+      transparent,
+      transparent 7px,
+      currentColor 7px,
+      currentColor 8px
+    );
+}
+
+.ocr-pattern-redacted {
+  background-color: var(--ocr-redaction-overlay);
+  background-image: repeating-linear-gradient(
+    -45deg,
+    var(--ocr-redaction-stripe),
+    var(--ocr-redaction-stripe) 6px,
+    transparent 6px,
+    transparent 12px
+  );
+  border: 2px solid var(--ocr-redaction-border);
+  color: var(--ocr-redaction-text);
+}
+
+/* Locality badge cues (color + distinct border style) */
+.ocr-locality-browser {
+  background-color: var(--ocr-locality-browser-bg);
+  color: var(--ocr-locality-browser-fg);
+  border: 1px solid var(--ocr-locality-browser-border);
+}
+
+.ocr-locality-local-server {
+  background-color: var(--ocr-locality-local-server-bg);
+  color: var(--ocr-locality-local-server-fg);
+  border: 1px solid var(--ocr-locality-local-server-border);
+}
+
+.ocr-locality-self-hosted {
+  background-color: var(--ocr-locality-self-hosted-bg);
+  color: var(--ocr-locality-self-hosted-fg);
+  border: 1px dashed var(--ocr-locality-self-hosted-border);
+}
+
+.ocr-locality-external {
+  background-color: var(--ocr-locality-external-bg);
+  color: var(--ocr-locality-external-fg);
+  border: 2px double var(--ocr-locality-external-border);
+}
+
+/* Confidence tier cues (color + distinct stroke style) */
+.ocr-confidence-high {
+  background-color: var(--ocr-confidence-high-bg);
+  color: var(--ocr-confidence-high-fg);
+  border: 1px solid var(--ocr-confidence-high-border);
+}
+
+.ocr-confidence-medium {
+  background-color: var(--ocr-confidence-medium-bg);
+  color: var(--ocr-confidence-medium-fg);
+  border: 1px dashed var(--ocr-confidence-medium-border);
+}
+
+.ocr-confidence-low {
+  background-color: var(--ocr-confidence-low-bg);
+  color: var(--ocr-confidence-low-fg);
+  border: 1px dotted var(--ocr-confidence-low-border);
+}
+
+/* Hard error vs soft warning cues */
+.ocr-severity-error {
+  background-color: var(--ocr-error-bg);
+  color: var(--ocr-error-fg);
+  border: 2px solid var(--ocr-error-border);
+}
+
+.ocr-severity-warning {
+  background-color: var(--ocr-warning-bg);
+  color: var(--ocr-warning-fg);
+  border: 2px dashed var(--ocr-warning-border);
+}
+
+/* ==========================================================================
+   Reduced Motion Support
+   ========================================================================== */
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --ocr-transition-fast: 0.01ms;
+    --ocr-transition-normal: 0.01ms;
+    --ocr-transition-slow: 0.01ms;
+  }
+
+  .ocr-root,
+  .ocr-root *,
+  [data-ocr-root],
+  [data-ocr-root] *,
+  .ocr-motion,
+  .ocr-transition {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
