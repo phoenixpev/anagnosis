@@ -10,6 +10,7 @@ use Illuminate\Contracts\Cache\Repository as CacheRepository;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Facade;
+use Illuminate\Support\Facades\Log;
 use Phoenixpev\Anagnosis\Ai\Actions\AiActionRegistry;
 use Phoenixpev\Anagnosis\Ai\Privacy\AiConsentValidator;
 use Phoenixpev\Anagnosis\Ai\Privacy\AuditLogger;
@@ -282,15 +283,15 @@ final class OcrAiManager
     public function run(
         AiRequest $request,
         ?string $providerKey = null,
-        array $consentMeta = [],
-        array $sensitiveValues = [],
+        #[\SensitiveParameter] array $consentMeta = [],
+        #[\SensitiveParameter] array $sensitiveValues = [],
         ?Authenticatable $user = null,
         array $redactionZones = [],
         ?OcrResult $ocrResult = null,
         ?string $scanId = null,
         ?string $fileHash = null,
         ?Model $owner = null,
-        ?string $ipAddress = null,
+        #[\SensitiveParameter] ?string $ipAddress = null,
     ): AiResponse {
         $prepared = $this->prepareExecution(
             request: $request,
@@ -320,7 +321,7 @@ final class OcrAiManager
             $this->circuitBreaker($prepared['provider_key'])?->recordSuccess($prepared['provider_key']);
         } catch (\Throwable $e) {
             if ($this->shouldTripBreaker($e)) {
-                $this->circuitBreaker($prepared['provider_key'])?->recordFailure($prepared['provider_key']);
+                $this->recordBreakerFailure($prepared['provider_key'], $e instanceof OcrException ? $e->errorCode : 'ai_provider_error');
             }
 
             if ($prepared['used_fallback'] || ! $this->canAttemptFallbackAfterError($e)) {
@@ -345,6 +346,15 @@ final class OcrAiManager
                 previous: $e,
             );
 
+            $this->logEvent('warning', 'anagnosis.ai.failover', [
+                'primary_provider' => $prepared['primary_key'],
+                'fallback_provider' => $fallback['provider_key'],
+                'primary_locality' => $prepared['primary_profile']->locality->value,
+                'fallback_locality' => $fallback['profile']->locality->value,
+                'reason' => $e instanceof OcrException ? $e->errorCode : $e::class,
+                'scan_id' => $scanId,
+            ]);
+
             if ($fallback['consent'] !== null) {
                 $this->dispatchConsentGranted(
                     providerKey: $fallback['provider_key'],
@@ -362,7 +372,7 @@ final class OcrAiManager
                 $prepared = $fallback;
             } catch (\Throwable $fallbackError) {
                 if ($this->shouldTripBreaker($fallbackError)) {
-                    $this->circuitBreaker($fallback['provider_key'])?->recordFailure($fallback['provider_key']);
+                    $this->recordBreakerFailure($fallback['provider_key'], $fallbackError instanceof OcrException ? $fallbackError->errorCode : 'ai_provider_error');
                 }
 
                 throw $this->toSafeException($fallbackError, $fallback['provider_key']);
@@ -425,15 +435,15 @@ final class OcrAiManager
     public function stream(
         AiRequest $request,
         ?string $providerKey = null,
-        array $consentMeta = [],
-        array $sensitiveValues = [],
+        #[\SensitiveParameter] array $consentMeta = [],
+        #[\SensitiveParameter] array $sensitiveValues = [],
         ?Authenticatable $user = null,
         array $redactionZones = [],
         ?OcrResult $ocrResult = null,
         ?string $scanId = null,
         ?string $fileHash = null,
         ?Model $owner = null,
-        ?string $ipAddress = null,
+        #[\SensitiveParameter] ?string $ipAddress = null,
     ): \Generator {
         $prepared = $this->prepareExecution(
             request: $request,
@@ -462,7 +472,7 @@ final class OcrAiManager
             $upstreamStream = $prepared['provider']->stream($prepared['request']);
         } catch (\Throwable $e) {
             if ($this->shouldTripBreaker($e)) {
-                $this->circuitBreaker($prepared['provider_key'])?->recordFailure($prepared['provider_key']);
+                $this->recordBreakerFailure($prepared['provider_key'], $e instanceof OcrException ? $e->errorCode : 'ai_provider_error');
             }
 
             if ($prepared['used_fallback'] || ! $this->canAttemptFallbackAfterError($e)) {
@@ -487,6 +497,15 @@ final class OcrAiManager
                 previous: $e,
             );
 
+            $this->logEvent('warning', 'anagnosis.ai.failover', [
+                'primary_provider' => $prepared['primary_key'],
+                'fallback_provider' => $fallback['provider_key'],
+                'primary_locality' => $prepared['primary_profile']->locality->value,
+                'fallback_locality' => $fallback['profile']->locality->value,
+                'reason' => $e instanceof OcrException ? $e->errorCode : $e::class,
+                'scan_id' => $scanId,
+            ]);
+
             if ($fallback['consent'] !== null) {
                 $this->dispatchConsentGranted(
                     providerKey: $fallback['provider_key'],
@@ -503,7 +522,7 @@ final class OcrAiManager
                 $prepared = $fallback;
             } catch (\Throwable $fallbackError) {
                 if ($this->shouldTripBreaker($fallbackError)) {
-                    $this->circuitBreaker($fallback['provider_key'])?->recordFailure($fallback['provider_key']);
+                    $this->recordBreakerFailure($fallback['provider_key'], $fallbackError instanceof OcrException ? $fallbackError->errorCode : 'ai_provider_error');
                 }
 
                 throw $this->toSafeException($fallbackError, $fallback['provider_key']);
@@ -551,7 +570,7 @@ final class OcrAiManager
         ?Model $owner,
         ?string $scanId,
         ?string $fileHash,
-        ?string $ipAddress,
+        #[\SensitiveParameter] ?string $ipAddress,
     ): \Generator {
         $modelHint = $this->resolveModelHint($prepared['provider_key']);
         $estimatedInputTokens = $prepared['request']->estimateInputTokens();
@@ -575,6 +594,10 @@ final class OcrAiManager
         $inputTokens = null;
         $outputTokens = null;
         $finishReason = null;
+        $streamStatus = 'completed';
+        $errorCode = null;
+        $completedLoop = false;
+        $auditLogId = null;
 
         try {
             foreach ($upstreamStream as $chunk) {
@@ -613,7 +636,14 @@ final class OcrAiManager
                 }
 
                 if ($chunk->event === 'error') {
-                    $this->circuitBreaker($prepared['provider_key'])?->recordFailure($prepared['provider_key']);
+                    $streamStatus = 'error';
+                    $errorCode = is_string($chunk->data['code'] ?? null) ? $chunk->data['code'] : 'ai_stream_error';
+                    $this->recordBreakerFailure($prepared['provider_key'], $errorCode);
+                    $this->logEvent('warning', 'anagnosis.ai.stream_error', [
+                        'provider' => $prepared['provider_key'],
+                        'error_code' => $errorCode,
+                        'scan_id' => $scanId,
+                    ]);
 
                     yield $chunk;
 
@@ -621,13 +651,23 @@ final class OcrAiManager
                 }
             }
 
+            $completedLoop = true;
             $this->circuitBreaker($prepared['provider_key'])?->recordSuccess($prepared['provider_key']);
         } catch (\Throwable $e) {
+            $streamStatus = 'error';
+            $safe = $this->toSafeException($e, $prepared['provider_key']);
+            $errorCode = $safe->errorCode;
+
             if ($this->shouldTripBreaker($e)) {
-                $this->circuitBreaker($prepared['provider_key'])?->recordFailure($prepared['provider_key']);
+                $this->recordBreakerFailure($prepared['provider_key'], $errorCode);
             }
 
-            $safe = $this->toSafeException($e, $prepared['provider_key']);
+            $this->logEvent('error', 'anagnosis.ai.stream_exception', [
+                'provider' => $prepared['provider_key'],
+                'error_code' => $errorCode,
+                'exception' => $e::class,
+                'scan_id' => $scanId,
+            ]);
 
             yield new AiStreamChunk(
                 event: 'error',
@@ -640,26 +680,43 @@ final class OcrAiManager
             );
 
             return;
+        } finally {
+            $finalInputTokens = $inputTokens ?? $estimatedInputTokens;
+            $finalOutputTokens = $outputTokens ?? (int) ceil(strlen($accumulated) / 4);
+
+            if ($streamStatus === 'completed' && ! $completedLoop) {
+                $streamStatus = 'aborted';
+            }
+
+            try {
+                $auditLogId = $this->recordUsageAndAudit(
+                    providerKey: $prepared['provider_key'],
+                    model: $modelHint,
+                    profile: $prepared['profile'],
+                    request: $prepared['request'],
+                    consent: $prepared['consent'],
+                    inputTokens: $finalInputTokens,
+                    outputTokens: $finalOutputTokens,
+                    userId: $userId,
+                    owner: $owner,
+                    scanId: $scanId,
+                    fileHash: $fileHash,
+                    ipAddress: $ipAddress,
+                    usedFallback: $prepared['used_fallback'],
+                    streamStatus: $streamStatus,
+                    errorCode: $errorCode,
+                );
+            } catch (\Throwable $auditError) {
+                $this->logEvent('error', 'anagnosis.ai.audit_record_failed', [
+                    'provider' => $prepared['provider_key'],
+                    'exception' => $auditError::class,
+                    'scan_id' => $scanId,
+                ]);
+            }
         }
 
         $finalInputTokens = $inputTokens ?? $estimatedInputTokens;
         $finalOutputTokens = $outputTokens ?? (int) ceil(strlen($accumulated) / 4);
-
-        $auditLogId = $this->recordUsageAndAudit(
-            providerKey: $prepared['provider_key'],
-            model: $modelHint,
-            profile: $prepared['profile'],
-            request: $prepared['request'],
-            consent: $prepared['consent'],
-            inputTokens: $finalInputTokens,
-            outputTokens: $finalOutputTokens,
-            userId: $userId,
-            owner: $owner,
-            scanId: $scanId,
-            fileHash: $fileHash,
-            ipAddress: $ipAddress,
-            usedFallback: $prepared['used_fallback'],
-        );
 
         yield new AiStreamChunk(
             event: 'done',
@@ -695,8 +752,8 @@ final class OcrAiManager
     private function prepareExecution(
         AiRequest $request,
         ?string $providerKey,
-        array $consentMeta,
-        array $sensitiveValues,
+        #[\SensitiveParameter] array $consentMeta,
+        #[\SensitiveParameter] array $sensitiveValues,
         array $redactionZones,
         ?OcrResult $ocrResult,
         bool $forceStream,
@@ -732,10 +789,10 @@ final class OcrAiManager
         $baseRequest = $this->applyActionDefaults($request, $forceStream);
 
         $primaryBreaker = $this->circuitBreaker($primaryKey);
-        if ($primaryBreaker !== null && $primaryBreaker->isOpen($primaryKey)) {
+        if ($primaryBreaker !== null && ! $primaryBreaker->allowRequest($primaryKey)) {
             $fallbackKey = $this->fallbackProviderKey();
             if ($fallbackKey !== null && $fallbackKey !== $primaryKey) {
-                return $this->prepareFallback(
+                $fallback = $this->prepareFallback(
                     primaryKey: $primaryKey,
                     primaryProfile: $primaryProfile,
                     fallbackKey: $fallbackKey,
@@ -747,6 +804,16 @@ final class OcrAiManager
                     forceStream: $forceStream,
                     previous: null,
                 );
+
+                $this->logEvent('warning', 'anagnosis.ai.failover', [
+                    'primary_provider' => $primaryKey,
+                    'fallback_provider' => $fallbackKey,
+                    'primary_locality' => $primaryProfile->locality->value,
+                    'fallback_locality' => $fallback['profile']->locality->value,
+                    'reason' => 'circuit_open',
+                ]);
+
+                return $fallback;
             }
 
             throw new OcrException(
@@ -800,8 +867,8 @@ final class OcrAiManager
         PrivacyProfile $primaryProfile,
         string $fallbackKey,
         AiRequest $baseRequest,
-        array $consentMeta,
-        array $sensitiveValues,
+        #[\SensitiveParameter] array $consentMeta,
+        #[\SensitiveParameter] array $sensitiveValues,
         array $redactionZones,
         ?OcrResult $ocrResult,
         bool $forceStream,
@@ -833,7 +900,7 @@ final class OcrAiManager
         $fallbackConsent = $this->consentValidator->validate($fallbackKey, $fallbackProfile, $consentMeta);
 
         $fallbackBreaker = $this->circuitBreaker($fallbackKey);
-        if ($fallbackBreaker !== null && $fallbackBreaker->isOpen($fallbackKey)) {
+        if ($fallbackBreaker !== null && ! $fallbackBreaker->allowRequest($fallbackKey)) {
             throw new OcrException(
                 message: "Fallback AI provider [{$fallbackKey}] is temporarily unavailable.",
                 errorCode: 'ai_provider_unavailable',
@@ -920,7 +987,7 @@ final class OcrAiManager
         AiRequest $request,
         AiProvider $provider,
         PrivacyProfile $profile,
-        array $sensitiveValues,
+        #[\SensitiveParameter] array $sensitiveValues,
         array $redactionZones,
         ?OcrResult $ocrResult,
     ): AiRequest {
@@ -983,8 +1050,10 @@ final class OcrAiManager
         ?Model $owner,
         ?string $scanId,
         ?string $fileHash,
-        ?string $ipAddress,
+        #[\SensitiveParameter] ?string $ipAddress,
         bool $usedFallback,
+        ?string $streamStatus = null,
+        ?string $errorCode = null,
     ): ?string {
         if (Facade::getFacadeApplication() !== null) {
             AiUsageRecorded::dispatch(
@@ -1020,6 +1089,8 @@ final class OcrAiManager
                 'pseudonymized_count' => $request->pseudonymizedCount,
                 'stripped_sensitive_count' => count($request->strippedSensitiveFields),
                 'used_fallback' => $usedFallback ? true : null,
+                'stream_status' => $streamStatus,
+                'error_code' => $errorCode,
                 'scan_id' => $scanId,
             ], static fn (mixed $v): bool => $v !== null),
         );
@@ -1074,6 +1145,59 @@ final class OcrAiManager
             cooldownSeconds: max(1, $cooldown),
             prefix: $prefix,
         );
+    }
+
+    private function recordBreakerFailure(string $providerKey, string $errorCode): void
+    {
+        $breaker = $this->circuitBreaker($providerKey);
+        if ($breaker === null) {
+            return;
+        }
+
+        $previousStatus = $breaker->state($providerKey)['status'];
+        $breaker->recordFailure($providerKey, $errorCode);
+        $nextState = $breaker->state($providerKey);
+
+        if ($previousStatus !== 'open' && $nextState['status'] === 'open') {
+            $this->logEvent('warning', 'anagnosis.ai.circuit_opened', [
+                'provider' => $providerKey,
+                'error_code' => $errorCode,
+                'failures' => $nextState['failures'],
+                'opened_until' => $nextState['opened_until'],
+            ]);
+        }
+    }
+
+    /**
+     * @param  'warning'|'error'|'info'  $level
+     * @param  array<string, mixed>  $context
+     */
+    private function logEvent(string $level, string $event, array $context): void
+    {
+        if (Facade::getFacadeApplication() === null) {
+            return;
+        }
+
+        try {
+            $channel = $this->configString('ocr.security.log_channel');
+            $sanitized = array_filter($this->logRedactor->redact($context), static fn (mixed $v): bool => $v !== null);
+
+            if ($channel !== null) {
+                match ($level) {
+                    'error' => Log::channel($channel)->error($event, $sanitized),
+                    'warning' => Log::channel($channel)->warning($event, $sanitized),
+                    default => Log::channel($channel)->info($event, $sanitized),
+                };
+            } else {
+                match ($level) {
+                    'error' => Log::error($event, $sanitized),
+                    'warning' => Log::warning($event, $sanitized),
+                    default => Log::info($event, $sanitized),
+                };
+            }
+        } catch (\Throwable) {
+            // Never let telemetry failures disrupt AI execution.
+        }
     }
 
     private function shouldTripBreaker(\Throwable $e): bool

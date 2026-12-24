@@ -24,7 +24,7 @@ final readonly class OcrDocumentInput
         public int $sizeBytes = 0,
         public ?string $disk = null,
         public ?string $storagePath = null,
-        public ?string $pdfPassword = null,
+        #[\SensitiveParameter] public ?string $pdfPassword = null,
         public array $metadata = [],
     ) {}
 
@@ -32,7 +32,7 @@ final readonly class OcrDocumentInput
         string $path,
         ?string $originalFilename = null,
         ?string $mimeType = null,
-        ?string $pdfPassword = null,
+        #[\SensitiveParameter] ?string $pdfPassword = null,
     ): self {
         if (! self::isReadableFile($path)) {
             throw new \InvalidArgumentException("Document path '{$path}' does not exist or is not readable.");
