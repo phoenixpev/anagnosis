@@ -33,7 +33,7 @@ final class PerspectiveDewarpStage implements PreProcessStage
         }
 
         $info = @getimagesize($context->imagePath);
-        if (! is_array($info) || ! is_int($info[0] ?? null) || ! is_int($info[1] ?? null) || $info[0] <= 0 || $info[1] <= 0) {
+        if (! is_array($info) || $info[0] <= 0 || $info[1] <= 0) {
             return $next($context->withStage('perspective_dewarp', ['applied' => false, 'reason' => 'invalid_image']));
         }
 
@@ -158,9 +158,7 @@ final class PerspectiveDewarpStage implements PreProcessStage
             return false;
         } finally {
             if (is_object($imagick)) {
-                if (method_exists($imagick, 'clear')) {
-                    $imagick->clear();
-                }
+                $imagick->clear();
                 unset($imagick);
             }
         }
@@ -170,6 +168,8 @@ final class PerspectiveDewarpStage implements PreProcessStage
      * Pure-GD inverse homography projective warp with bilinear pixel sampling.
      *
      * @param  list<array{0: float, 1: float}>  $srcPts
+     * @param  int<1, max>  $dstW
+     * @param  int<1, max>  $dstH
      */
     private function warpWithGd(string $path, string $mimeType, array $srcPts, int $dstW, int $dstH): bool
     {

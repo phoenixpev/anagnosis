@@ -115,7 +115,7 @@ final class FileSecurityValidator
         }
 
         if (str_starts_with($mime, 'image/') && $enforceMegapixelLimit) {
-            $maxMp = $options?->maxMegapixels ?? $this->intConfig('ocr.limits.max_image_megapixels', 50);
+            $maxMp = $options->maxMegapixels ?? $this->intConfig('ocr.limits.max_image_megapixels', 50);
             $dimensions = $this->inspectImageDimensions($path);
 
             if ($dimensions !== null && $dimensions['megapixels'] > $maxMp) {
@@ -132,7 +132,7 @@ final class FileSecurityValidator
         }
 
         if ($mime === 'application/pdf') {
-            $maxPages = $options?->maxPages ?? $this->intConfig('ocr.limits.max_pdf_pages', 50);
+            $maxPages = $options->maxPages ?? $this->intConfig('ocr.limits.max_pdf_pages', 50);
             $pageCount = $this->pdfInspector->pageCount($path);
 
             if ($pageCount > $maxPages) {
@@ -176,10 +176,10 @@ final class FileSecurityValidator
             return null;
         }
 
-        $width = $info[0] ?? 0;
-        $height = $info[1] ?? 0;
+        $width = $info[0];
+        $height = $info[1];
 
-        if (! is_int($width) || ! is_int($height) || $width <= 0 || $height <= 0) {
+        if ($width <= 0 || $height <= 0) {
             return null;
         }
 

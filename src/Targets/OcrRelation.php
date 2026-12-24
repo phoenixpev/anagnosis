@@ -107,7 +107,7 @@ final class OcrRelation
      */
     public function searchColumns(array $columns): self
     {
-        $this->searchColumns = array_values($columns);
+        $this->searchColumns = $columns;
 
         return $this;
     }
@@ -136,7 +136,7 @@ final class OcrRelation
      */
     public function fields(array $fields): self
     {
-        $this->fields = array_values($fields);
+        $this->fields = $fields;
 
         return $this;
     }
