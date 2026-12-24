@@ -24,6 +24,10 @@ class DemoAutoAuthMiddleware
             return $next($request);
         }
 
+        if (app()->isProduction() && ! (bool) config('demo.auto_auth_enabled', false)) {
+            return $next($request);
+        }
+
         $email = config('demo.auto_auth_email', 'demo@anagnosis.test');
 
         if (! is_string($email) || $email === '') {
