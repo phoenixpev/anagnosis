@@ -1031,6 +1031,147 @@ export interface MapperDraftPayload {
 }
 
 // ---------------------------------------------------------------------------
+// v2.0 Advanced Capture & Ecosystem contracts
+// ---------------------------------------------------------------------------
+
+export type AiCompareStatus =
+  | 'completed'
+  | 'consent_required'
+  | 'forbidden'
+  | 'client_only'
+  | 'unavailable'
+  | 'error';
+
+export interface AiCompareResultRow {
+  provider: string;
+  locality: DataLocality | null;
+  content: string | null;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  latency_ms: number;
+  error: string | null;
+  error_code: string | null;
+  http_status: number;
+  status: AiCompareStatus;
+  stripped_sensitive_fields: string[];
+  consent_policy_hash: string | null;
+}
+
+export type BrowserPromptAvailability =
+  | 'available'
+  | 'downloadable'
+  | 'downloading'
+  | 'unavailable'
+  | 'unsupported';
+
+export interface BrowserPromptCapabilityDescriptor {
+  supported: boolean;
+  available: boolean;
+  availability: BrowserPromptAvailability;
+  api_surface: 'LanguageModel' | 'ai.languageModel' | 'none';
+  reason: string | null;
+}
+
+export interface BrowserPromptResult {
+  content: string;
+  api_surface: 'LanguageModel' | 'ai.languageModel';
+  latency_ms: number;
+}
+
+export type CameraQualityHint = 'sharp' | 'blurry' | 'glare' | 'low_light';
+
+export interface CameraQualityMetrics {
+  laplacian_variance: number;
+  glare_ratio: number;
+  mean_luminance: number;
+  is_blurry: boolean;
+  has_glare: boolean;
+  hints: CameraQualityHint[];
+  width: number;
+  height: number;
+  score: number;
+}
+
+export interface CameraCaptureQualityMeta extends CameraQualityMetrics {
+  burst_frames_evaluated: number;
+  selected_frame_index: number;
+  source: 'camera_burst' | 'camera_single' | 'file_fallback';
+}
+
+export type OfflineQueueItemStatus = 'pending' | 'uploading' | 'failed';
+
+export interface OfflineQueueItem {
+  id: string;
+  filename: string;
+  mime_type: string;
+  size_bytes: number;
+  blob: Blob;
+  profile?: OcrProfile;
+  driver?: string;
+  target_key?: string | null;
+  metadata?: Record<string, string | number | boolean | null>;
+  status: OfflineQueueItemStatus;
+  attempts: number;
+  last_error: string | null;
+  created_at: string;
+  expires_at: string;
+}
+
+export interface OfflineQueueFlushResult {
+  flushed_ids: string[];
+  failed_ids: string[];
+  remaining_count: number;
+}
+
+export interface StylusPointerSample {
+  pressure: number;
+  pointer_type: 'mouse' | 'pen' | 'touch' | (string & {});
+  tilt_x: number;
+  tilt_y: number;
+  x: number;
+  y: number;
+  timestamp_ms: number;
+}
+
+export type FourEyesAction = 'request_approval' | 'approve' | 'reject';
+
+export interface FourEyesActionPayload {
+  extraction_id: string;
+  action: FourEyesAction;
+  version_lock: number;
+  note?: string | null;
+  reason?: string | null;
+}
+
+export interface HandoffLinkResponse {
+  handoff_id: string;
+  url: string;
+  expires_at: string;
+  qr_svg?: string | null;
+  max_uses?: number;
+}
+
+export interface DropLinkResponse {
+  drop_link_id: string;
+  url: string;
+  label?: string | null;
+  expires_at: string | null;
+  max_uploads?: number | null;
+  target_key?: string | null;
+  active: boolean;
+}
+
+export interface PipelineStageSnapshot {
+  stage: string;
+  label?: string | null;
+  duration_ms: number;
+  status?: 'completed' | 'skipped' | 'cached' | 'failed';
+  preview_url?: string | null;
+  summary?: string | null;
+  metrics?: Record<string, string | number | boolean | null>;
+}
+
+// ---------------------------------------------------------------------------
 // Redaction, Audit & Translations
 // ---------------------------------------------------------------------------
 
@@ -1233,6 +1374,24 @@ export interface OcrTranslations {
     token_estimate: string;
     cost_estimate: string;
     unverified_badge: string;
+    compare_title?: string;
+    compare_button?: string;
+    compare_close?: string;
+    comparing?: string;
+    compare_empty?: string;
+    compare_run?: string;
+    compare_select_providers?: string;
+    compare_browser_ready?: string;
+    compare_consent_required?: string;
+    compare_client_only?: string;
+    compare_unavailable?: string;
+    compare_forbidden?: string;
+    compare_completed?: string;
+    compare_error?: string;
+    compare_latency?: string;
+    compare_tokens?: string;
+    compare_stripped?: string;
+    compare_apply?: string;
   };
   viewer?: {
     line_strips: string;
@@ -1252,6 +1411,59 @@ export interface OcrTranslations {
     restore_draft: string;
     discard_draft: string;
   };
+  camera?: {
+    title: string;
+    capture: string;
+    capturing: string;
+    cancel: string;
+    fallback_upload: string;
+    flip_camera: string;
+    unavailable: string;
+    permission_denied: string;
+    starting: string;
+    quality_sharp: string;
+    quality_blurry: string;
+    quality_glare: string;
+    quality_low_light: string;
+    burst_hint: string;
+    metrics_sharpness: string;
+    metrics_glare: string;
+    selected_frame: string;
+  };
+  inspector?: {
+    title: string;
+    debug_only_badge: string;
+    locality_label: string;
+    driver_label: string;
+    engine_label: string;
+    cache_label: string;
+    cache_hit: string;
+    cache_miss: string;
+    retries_label: string;
+    total_duration: string;
+    stages_label: string;
+    no_stages: string;
+    snapshots_label: string;
+    snapshot_toggle: string;
+    snapshot_hide: string;
+    snapshot_preview_alt: string;
+  };
+  voice?: {
+    play: string;
+    pause: string;
+    resume: string;
+    stop: string;
+    rate_label: string;
+    unsupported: string;
+    speaking: string;
+    paused: string;
+    idle: string;
+  };
+  capture?: {
+    qr_handoff: string;
+    zero_server_image: string;
+    zero_server_image_hint: string;
+  };
 }
 
 export interface ResolvedOcrTranslations extends OcrTranslations {
@@ -1259,9 +1471,13 @@ export interface ResolvedOcrTranslations extends OcrTranslations {
   batch: NonNullable<OcrTranslations['batch']>;
   palette: NonNullable<OcrTranslations['palette']>;
   templates: NonNullable<OcrTranslations['templates']>;
-  ai: NonNullable<OcrTranslations['ai']>;
+  ai: Required<NonNullable<OcrTranslations['ai']>>;
   viewer: NonNullable<OcrTranslations['viewer']>;
   mapper: NonNullable<OcrTranslations['mapper']>;
+  camera: NonNullable<OcrTranslations['camera']>;
+  inspector: NonNullable<OcrTranslations['inspector']>;
+  voice: NonNullable<OcrTranslations['voice']>;
+  capture: NonNullable<OcrTranslations['capture']>;
 }
 
 // ---------------------------------------------------------------------------

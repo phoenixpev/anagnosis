@@ -112,6 +112,25 @@
   --ocr-drift-fg: #78350f;
   --ocr-sheet-radius: 1rem;
 
+  /* v2.0 Camera, Pipeline Inspector, Compare Drawer & Voice tokens */
+  --ocr-camera-stage-bg: #0f172a;
+  --ocr-camera-guide: #60a5fa;
+  --ocr-camera-badge-bg: rgba(15, 23, 42, 0.9);
+  --ocr-camera-badge-fg: #f8fafc;
+  --ocr-camera-badge-border: #94a3b8;
+  --ocr-waterfall-track: #f1f5f9;
+  --ocr-waterfall-bar: #1d4ed8;
+  --ocr-waterfall-bar-border: #1e40af;
+  --ocr-waterfall-bar-cached: #047857;
+  --ocr-waterfall-bar-cached-border: #065f46;
+  --ocr-waterfall-bar-skipped: #526277;
+  --ocr-waterfall-bar-failed: #b91c1c;
+  --ocr-compare-card-bg: #ffffff;
+  --ocr-compare-card-border: #6e7c91;
+  --ocr-voice-active-bg: #dbeafe;
+  --ocr-voice-active-fg: #1e3a8a;
+  --ocr-voice-active-border: #1d4ed8;
+
   /* Radii & elevation */
   --ocr-radius-sm: 0.375rem;
   --ocr-radius-md: 0.5rem;
@@ -231,6 +250,25 @@
   --ocr-drift-bg: rgba(251, 191, 36, 0.22);
   --ocr-drift-border: #fbbf24;
   --ocr-drift-fg: #fde68a;
+
+  /* v2.0 Camera, Pipeline Inspector, Compare Drawer & Voice tokens */
+  --ocr-camera-stage-bg: #020617;
+  --ocr-camera-guide: #93c5fd;
+  --ocr-camera-badge-bg: rgba(2, 6, 23, 0.92);
+  --ocr-camera-badge-fg: #f8fafc;
+  --ocr-camera-badge-border: #94a3b8;
+  --ocr-waterfall-track: #162032;
+  --ocr-waterfall-bar: #60a5fa;
+  --ocr-waterfall-bar-border: #93c5fd;
+  --ocr-waterfall-bar-cached: #34d399;
+  --ocr-waterfall-bar-cached-border: #6ee7b7;
+  --ocr-waterfall-bar-skipped: #94a3b8;
+  --ocr-waterfall-bar-failed: #f87171;
+  --ocr-compare-card-bg: #0f172a;
+  --ocr-compare-card-border: #738399;
+  --ocr-voice-active-bg: #1e3a8a;
+  --ocr-voice-active-fg: #dbeafe;
+  --ocr-voice-active-border: #93c5fd;
 
   /* Elevation */
   --ocr-shadow-sm: 0 1px 2px 0 rgba(2, 6, 23, 0.45);
@@ -865,6 +903,30 @@
 .ocr-sheet-body {
   overflow-y: auto;
   overscroll-behavior: contain;
+}
+
+/* ==========================================================================
+   v2.0 Advanced Capture & Ecosystem Shared Utilities
+   ========================================================================== */
+
+.ocr-voice-word-active {
+  background-color: var(--ocr-voice-active-bg);
+  color: var(--ocr-voice-active-fg);
+  border-bottom: 2px solid var(--ocr-voice-active-border);
+  border-radius: 0.125rem;
+}
+
+.ocr-compare-card {
+  background-color: var(--ocr-compare-card-bg);
+  border: 1px solid var(--ocr-compare-card-border);
+  border-radius: var(--ocr-radius-sm);
+  color: var(--ocr-text);
+}
+
+.ocr-compare-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+  gap: 0.625rem;
 }
 
 /* ==========================================================================
