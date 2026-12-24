@@ -80,12 +80,14 @@ const laneCounts = computed<Record<QueueLane['id'], number>>(() => {
     processing: 0,
     ready_for_review: 0,
     completed: 0,
+    failed: 0,
   }
   for (const batch of localBatches.value) {
     if (batch.status === 'pending') counts.pending += 1
     else if (batch.status === 'processing') counts.processing += 1
     else if (batch.status === 'ready_for_review') counts.ready_for_review += 1
     else if (batch.status === 'completed') counts.completed += 1
+    else if (batch.status === 'failed') counts.failed += 1
   }
   return counts
 })
@@ -327,12 +329,20 @@ onBeforeUnmount(() => {
 
     <!-- Queue State Counters -->
     <section aria-labelledby="batch-lanes-heading" class="flex flex-col gap-3">
-      <h2
-        id="batch-lanes-heading"
-        class="text-base font-semibold tracking-tight text-slate-900 dark:text-slate-50"
-      >
-        Queue states
-      </h2>
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <h2
+          id="batch-lanes-heading"
+          class="text-base font-semibold tracking-tight text-slate-900 dark:text-slate-50"
+        >
+          Queue states
+        </h2>
+        <span
+          v-if="laneCounts.failed > 0"
+          class="ocr-severity-error inline-flex items-center rounded px-2 py-0.5 text-xs font-medium tabular-nums"
+        >
+          Failed: {{ laneCounts.failed }}
+        </span>
+      </div>
       <ul class="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
         <li
           v-for="lane in QUEUE_LANES"
