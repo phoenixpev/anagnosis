@@ -22,7 +22,7 @@ final class CommitTargetRequest extends FormRequest
         return [
             'scan_id' => ['nullable', 'string', 'max:128'],
             'existing_model_id' => ['nullable'],
-            'values' => ['required', 'array'],
+            'values' => ['present', 'array'],
             'field_confidences' => ['nullable', 'array'],
             'manually_verified_fields' => ['nullable', 'array'],
             'manually_verified_fields.*' => ['string', 'max:191'],

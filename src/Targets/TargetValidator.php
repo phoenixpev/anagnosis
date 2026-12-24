@@ -4,9 +4,12 @@ declare(strict_types=1);
 
 namespace Phoenixpev\Anagnosis\Targets;
 
+use BackedEnum;
+use DateTimeInterface;
 use Illuminate\Container\Container;
 use Illuminate\Contracts\Auth\Authenticatable;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\Rules\Exists;
@@ -84,7 +87,7 @@ final class TargetValidator
 
         // Phase 1A: Top-level typed field parsing.
         foreach ($target->getFields() as $key => $field) {
-            $raw = array_key_exists($key, $allowedValues) ? $allowedValues[$key] : $field->getDefault();
+            $raw = $this->resolveFieldInput($field, $allowedValues);
             $parsed = $this->parseField($field, $raw, $context);
             $parsedValues[$key] = $parsed;
 
@@ -258,14 +261,25 @@ final class TargetValidator
             }
         }
 
+        // Phase 2B: Compile and run Laravel rules for BelongsTo / BelongsToMany create payloads.
+        $this->validateRelationCreatePayloads(
+            $target,
+            $resolvedRelations,
+            $phase1FailedKeys,
+            $errors,
+        );
+
+        // Seed omitted keys from existing model for computed callbacks and cross-field checks.
+        $crossFieldData = $this->seedOmittedKeysFromModel($target, $normalizedData, $allowedValues, $existingModel);
+
         // Compute derived fields after parsing.
         $computedValues = [];
         foreach ($target->getComputed() as $computedKey => $callback) {
-            $computedValues[$computedKey] = $callback($normalizedData, $context);
+            $computedValues[$computedKey] = $callback($crossFieldData, $context);
         }
 
         // Cross-field validateAfter() separating Hard Errors vs Soft Warnings.
-        $afterResult = $target->runValidateAfter($normalizedData, [
+        $afterResult = $target->runValidateAfter($crossFieldData, [
             ...$context,
             'computed_values' => $computedValues,
             'parsed_values' => $parsedValues,
@@ -375,9 +389,7 @@ final class TargetValidator
 
         foreach ($fields as $field) {
             $path = $prefix.'.'.$field->key();
-            $raw = array_key_exists($field->key(), $rawAttributes)
-                ? $rawAttributes[$field->key()]
-                : $field->getDefault();
+            $raw = $this->resolveFieldInput($field, $rawAttributes);
 
             $parsed = $this->parseField($field, $raw, $context);
             $parsedValues[$path] = $parsed;
@@ -396,6 +408,192 @@ final class TargetValidator
         }
 
         return $normalized;
+    }
+
+    /**
+     * Resolve raw input for a field, falling back to its default when omitted, null,
+     * or whitespace-only (while preserving false, 0, and explicit null when no default exists).
+     *
+     * @param  array<string, mixed>  $rawAttributes
+     */
+    private function resolveFieldInput(OcrField $field, array $rawAttributes): mixed
+    {
+        $default = $field->getDefault();
+
+        if (! array_key_exists($field->key(), $rawAttributes)) {
+            return $default;
+        }
+
+        $value = $rawAttributes[$field->key()];
+
+        if ($default !== null && ($value === null || (is_string($value) && trim($value) === ''))) {
+            return $default;
+        }
+
+        return $value;
+    }
+
+    /**
+     * Validate nested create payloads for BelongsTo and BelongsToMany relations without
+     * mutating top-level normalized IDs used by FormRequest rules and Rule::exists().
+     *
+     * @param  array<string, array<string, mixed>>  $resolvedRelations
+     * @param  list<string>  $phase1FailedKeys
+     * @param  array<string, list<string>>  $errors
+     */
+    private function validateRelationCreatePayloads(
+        OcrTarget $target,
+        array $resolvedRelations,
+        array $phase1FailedKeys,
+        array &$errors,
+    ): void {
+        /** @var array<string, mixed> $createData */
+        $createData = [];
+        /** @var array<string, list<mixed>> $createRules */
+        $createRules = [];
+        /** @var array<string, string> $createMessages */
+        $createMessages = [];
+
+        foreach ($target->getRelations() as $key => $relation) {
+            $resolved = $resolvedRelations[$key] ?? null;
+            if (! is_array($resolved)) {
+                continue;
+            }
+
+            if ($relation->kind() === OcrRelation::KIND_BELONGS_TO) {
+                if (($resolved['mode'] ?? null) !== 'create' || ! is_array($resolved['create_payload'] ?? null)) {
+                    continue;
+                }
+
+                $fields = $relation->getFields();
+                if ($fields === []) {
+                    continue;
+                }
+
+                $createData[$key] = ['create' => $resolved['create_payload']];
+                foreach ($fields as $field) {
+                    $rulePath = "{$key}.create.{$field->key()}";
+                    $createRules[$rulePath] = $this->compileFieldRules($field);
+                    foreach ($field->getMessages() as $ruleName => $message) {
+                        $createMessages[$rulePath.'.'.$ruleName] = $message;
+                    }
+                }
+            } elseif ($relation->kind() === OcrRelation::KIND_BELONGS_TO_MANY) {
+                $payloads = $resolved['create_payloads'] ?? null;
+                if (! is_array($payloads) || $payloads === []) {
+                    continue;
+                }
+
+                $fields = $relation->getFields();
+                if ($fields === []) {
+                    continue;
+                }
+
+                $createData[$key] = ['create' => $payloads];
+                foreach ($fields as $field) {
+                    $rulePath = "{$key}.create.*.{$field->key()}";
+                    $createRules[$rulePath] = $this->compileFieldRules($field);
+                    foreach ($field->getMessages() as $ruleName => $message) {
+                        $createMessages[$rulePath.'.'.$ruleName] = $message;
+                    }
+                }
+            }
+        }
+
+        if ($createRules === []) {
+            return;
+        }
+
+        $validator = Validator::make($createData, $createRules, $createMessages);
+
+        if ($validator->fails()) {
+            foreach ($validator->errors()->messages() as $errorKey => $errorMessages) {
+                if ($this->shouldSkipPhase2Error($errorKey, $phase1FailedKeys)) {
+                    continue;
+                }
+
+                foreach ($errorMessages as $message) {
+                    $errors[$errorKey][] = $message;
+                }
+            }
+        }
+    }
+
+    /**
+     * Seed omitted top-level keys from `$existingModel` so partial updates preserve
+     * accurate cross-field validation and computed values.
+     *
+     * @param  array<string, mixed>  $normalizedData
+     * @param  array<string, mixed>  $allowedValues
+     * @return array<string, mixed>
+     */
+    private function seedOmittedKeysFromModel(
+        OcrTarget $target,
+        array $normalizedData,
+        array $allowedValues,
+        ?Model $existingModel,
+    ): array {
+        if ($existingModel === null) {
+            return $normalizedData;
+        }
+
+        $seeded = $normalizedData;
+
+        foreach ($target->getFields() as $key => $field) {
+            if (array_key_exists($key, $allowedValues)) {
+                continue;
+            }
+
+            $value = $existingModel->getAttribute($key);
+
+            if ($value instanceof DateTimeInterface) {
+                $value = $field->getType() === 'date'
+                    ? $value->format('Y-m-d')
+                    : $value->format(DateTimeInterface::ATOM);
+            } elseif ($value instanceof BackedEnum) {
+                $value = $value->value;
+            }
+
+            $seeded[$key] = $value;
+        }
+
+        foreach ($target->getRelations() as $key => $relation) {
+            if (array_key_exists($key, $allowedValues)) {
+                continue;
+            }
+
+            if ($relation->kind() === OcrRelation::KIND_BELONGS_TO) {
+                $fkName = $key.'_id';
+                if (method_exists($existingModel, $key)) {
+                    $eloquentRelation = $existingModel->{$key}();
+                    if ($eloquentRelation instanceof BelongsTo) {
+                        $fkName = $eloquentRelation->getForeignKeyName();
+                    }
+                }
+
+                $seeded[$key] = $existingModel->getAttribute($fkName);
+            } elseif ($existingModel->relationLoaded($key)) {
+                $loaded = $existingModel->getRelation($key);
+                if ($relation->kind() === OcrRelation::KIND_BELONGS_TO_MANY && $loaded instanceof \Illuminate\Database\Eloquent\Collection) {
+                    $ids = [];
+                    foreach ($loaded as $item) {
+                        if ($item instanceof Model) {
+                            $itemKey = $item->getKey();
+                            if (is_int($itemKey) || is_string($itemKey)) {
+                                $ids[] = $itemKey;
+                            }
+                        }
+                    }
+                    $seeded[$key] = $ids;
+                } elseif ($loaded instanceof Model) {
+                    $seeded[$key] = $loaded->toArray();
+                } elseif ($loaded instanceof \Illuminate\Database\Eloquent\Collection) {
+                    $seeded[$key] = $loaded->toArray();
+                }
+            }
+        }
+
+        return $seeded;
     }
 
     /**

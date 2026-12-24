@@ -99,6 +99,8 @@ final class BelongsToManyResolver
 
         if ($error === null && $minItems !== null && $totalSelected < $minItems) {
             $error = "{$relation->getLabel()} requires at least {$minItems} selection(s).";
+        } elseif ($error === null && $relation->isRequired() && $totalSelected === 0) {
+            $error = "At least one {$relation->getLabel()} selection is required.";
         } elseif ($error === null && $maxItems !== null && $totalSelected > $maxItems) {
             $error = "{$relation->getLabel()} allows at most {$maxItems} selection(s).";
         }

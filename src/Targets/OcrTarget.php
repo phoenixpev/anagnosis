@@ -55,7 +55,7 @@ abstract class OcrTarget
     /** @var (Closure(array<string, mixed>, array<string, mixed>): mixed)|null */
     private ?Closure $persistUsingCallback = null;
 
-    /** @var (Closure(array<string, mixed>, ?Model): (array{model_type: string, model_id: string, summary: ?string, matched_on: string}|null))|list<string>|null */
+    /** @var (Closure(array<string, mixed>, ?Model, ?Authenticatable): (array{model_type: string, model_id: string, summary: ?string, matched_on: string}|null))|list<string>|null */
     private Closure|array|null $duplicateCheckHandler = null;
 
     private ?string $provenanceColumn = null;
@@ -356,7 +356,7 @@ abstract class OcrTarget
     /**
      * Check for duplicate records before committing. Accepts a callback, column name, or list of columns.
      *
-     * @param  (Closure(array<string, mixed>, ?Model): (array{model_type: string, model_id: string, summary: ?string, matched_on: string}|null))|list<string>|string  $check
+     * @param  (Closure(array<string, mixed>, ?Model, ?Authenticatable): (array{model_type: string, model_id: string, summary: ?string, matched_on: string}|null))|list<string>|string  $check
      */
     public function duplicateCheck(Closure|array|string $check): static
     {
@@ -375,14 +375,14 @@ abstract class OcrTarget
      * @param  array<string, mixed>  $parsedData
      * @return array{model_type: string, model_id: string, summary: ?string, matched_on: string}|null
      */
-    public function checkDuplicate(array $parsedData, ?Model $existingModel = null): ?array
+    public function checkDuplicate(array $parsedData, ?Model $existingModel = null, ?Authenticatable $user = null): ?array
     {
         if ($this->duplicateCheckHandler === null) {
             return null;
         }
 
         if ($this->duplicateCheckHandler instanceof Closure) {
-            return ($this->duplicateCheckHandler)($parsedData, $existingModel);
+            return ($this->duplicateCheckHandler)($parsedData, $existingModel, $user);
         }
 
         if ($this->modelClass === null || $this->duplicateCheckHandler === []) {
