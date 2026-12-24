@@ -6,6 +6,7 @@ namespace Phoenixpev\Anagnosis\Pipeline\Profiles;
 
 use Phoenixpev\Anagnosis\Contracts\PreProcessStage;
 use Phoenixpev\Anagnosis\Enums\OcrProfile;
+use Phoenixpev\Anagnosis\Pipeline\PreProcessors\AutoFlattenStage;
 use Phoenixpev\Anagnosis\Pipeline\PreProcessors\BookSpineCurvatureStage;
 use Phoenixpev\Anagnosis\Pipeline\PreProcessors\ContrastStage;
 use Phoenixpev\Anagnosis\Pipeline\PreProcessors\DeskewStage;
@@ -95,6 +96,7 @@ final class ProfileRegistry
                 'exif_orient' => new ExifOrientStage,
                 'megapixel_limit' => new MegapixelLimitStage,
                 'perspective_dewarp' => new PerspectiveDewarpStage,
+                'auto_flatten' => new AutoFlattenStage,
                 'book_spine_curvature' => new BookSpineCurvatureStage,
                 'deskew' => new DeskewStage,
                 'grayscale' => new GrayscaleStage,
@@ -148,7 +150,7 @@ final class ProfileRegistry
                 'dpi' => 300,
                 'psm' => 3,
                 'oem' => 3,
-                'stages' => ['megapixel_limit', 'exif_orient', 'perspective_dewarp', 'deskew', 'grayscale', 'contrast', 'dpi_normalize'],
+                'stages' => ['megapixel_limit', 'exif_orient', 'perspective_dewarp', 'auto_flatten', 'deskew', 'grayscale', 'contrast', 'dpi_normalize'],
                 'contrast_level' => 1.4,
                 'sharpen' => true,
                 'max_upscale_factor' => 2.5,
@@ -170,7 +172,7 @@ final class ProfileRegistry
                 'dpi' => 300,
                 'psm' => 3,
                 'oem' => 3,
-                'stages' => ['megapixel_limit', 'exif_orient', 'perspective_dewarp', 'book_spine_curvature', 'deskew', 'grayscale', 'contrast', 'dpi_normalize'],
+                'stages' => ['megapixel_limit', 'exif_orient', 'perspective_dewarp', 'auto_flatten', 'book_spine_curvature', 'deskew', 'grayscale', 'contrast', 'dpi_normalize'],
                 'contrast_level' => 1.1,
                 'sharpen' => false,
                 'max_upscale_factor' => 2.5,
@@ -192,7 +194,7 @@ final class ProfileRegistry
                 'dpi' => 400,
                 'psm' => 3,
                 'oem' => 1,
-                'stages' => ['megapixel_limit', 'exif_orient', 'perspective_dewarp', 'deskew', 'dpi_normalize', 'grayscale', 'contrast'],
+                'stages' => ['megapixel_limit', 'exif_orient', 'perspective_dewarp', 'auto_flatten', 'deskew', 'dpi_normalize', 'grayscale', 'contrast'],
                 'contrast_level' => 1.2,
                 'sharpen' => true,
                 'max_upscale_factor' => 3.0,
