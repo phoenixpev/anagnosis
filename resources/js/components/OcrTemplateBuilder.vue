@@ -15,6 +15,8 @@ import type {
   Point2D,
   ScanResponse,
   TemplateMode,
+  TransformType,
+  ZoneDirection,
   ZoneTransform,
   ZoneType,
 } from '../types';
@@ -78,7 +80,7 @@ const packImportOpen = shallowRef<boolean>(false);
 const packImportJson = shallowRef<string>('');
 const packImportErrors = shallowRef<string[]>([]);
 const saveSuccessMessage = shallowRef<string | null>(null);
-const newTransformType = shallowRef<string>('trim');
+const newTransformType = shallowRef<TransformType>('trim');
 
 const activePageData = computed(() => {
   const pages = scan?.result?.pages ?? [];
@@ -128,14 +130,18 @@ const STRATEGIES: ReadonlyArray<{ value: ExtractionStrategy; label: string }> = 
   { value: 'table', label: 'Table Columns' },
 ];
 
-const TRANSFORM_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
+const TRANSFORM_OPTIONS: ReadonlyArray<{ value: TransformType; label: string }> = [
   { value: 'trim', label: 'Trim whitespace' },
   { value: 'uppercase', label: 'Uppercase' },
   { value: 'lowercase', label: 'Lowercase' },
-  { value: 'normalize_whitespace', label: 'Collapse spaces' },
-  { value: 'strip_currency', label: 'Strip currency symbol' },
+  { value: 'strip_whitespace', label: 'Strip whitespace' },
   { value: 'digits_only', label: 'Digits only' },
-  { value: 'regex_replace', label: 'Regex replace' },
+  { value: 'collapse_spaces', label: 'Collapse spaces' },
+  { value: 'replace', label: 'Replace text' },
+  { value: 'regex_extract', label: 'Regex extract' },
+  { value: 'strip_prefix', label: 'Strip prefix' },
+  { value: 'strip_suffix', label: 'Strip suffix' },
+  { value: 'split_take', label: 'Split & take' },
 ];
 
 const PROFILE_LABELS: Readonly<Record<OcrProfile, string>> = {
@@ -177,9 +183,7 @@ const stageAspectStyle = computed<Record<string, string>>(() => {
 
 const visibleZones = computed(() =>
   builder.zones.value.filter((zone) => {
-    if (zone.page_target === 'all') return true;
-    if (zone.page_target === 'first') return activePage.value === 1;
-    if (zone.page_target === 'last') return activePage.value === Math.max(1, pages.value.length);
+    if (zone.page_target === null || zone.page_target === undefined) return true;
     return zone.page_target === activePage.value;
   }),
 );
@@ -229,7 +233,7 @@ const schemaDriftWarnings = computed(() => {
 });
 
 const regexSafety = computed(() => {
-  const pattern = selectedZone.value?.regex ?? '';
+  const pattern = selectedZone.value?.pattern ?? '';
   if (pattern.length === 0) {
     return null;
   }
@@ -239,7 +243,7 @@ const regexSafety = computed(() => {
 
 const regexPreview = computed(() => {
   const zone = selectedZone.value;
-  if (!zone || !zone.regex || zone.regex.length === 0) {
+  if (!zone || !zone.pattern || zone.pattern.length === 0) {
     return null;
   }
 
@@ -511,8 +515,8 @@ function onPageTargetChange(event: Event): void {
   const el = event.target;
   if (!(el instanceof HTMLSelectElement)) return;
   const raw = el.value;
-  if (raw === 'first' || raw === 'last' || raw === 'all') {
-    patchSelected({ page_target: raw });
+  if (raw === '') {
+    patchSelected({ page_target: null });
     return;
   }
   const num = Number.parseInt(raw, 10);
@@ -521,23 +525,29 @@ function onPageTargetChange(event: Event): void {
   }
 }
 
-function cloneTransforms(
-  transforms: readonly { readonly type: string; readonly options?: Readonly<Record<string, unknown>> }[] | undefined,
-): ZoneTransform[] {
-  return (transforms ?? []).map((item) => ({
-    type: item.type,
-    options: item.options !== undefined ? { ...item.options } : undefined,
-  }));
+function cloneTransforms(transforms: readonly ZoneTransform[] | undefined): ZoneTransform[] {
+  return (transforms ?? []).map((item) => ({ ...item }));
 }
 
 function addTransform(): void {
   const zone = selectedZone.value;
   if (!zone) return;
   const current = cloneTransforms(zone.transforms);
-  const entry: ZoneTransform =
-    newTransformType.value === 'regex_replace'
-      ? { type: 'regex_replace', options: { pattern: '', replacement: '' } }
-      : { type: newTransformType.value };
+  const type = newTransformType.value;
+  let entry: ZoneTransform;
+  if (type === 'regex_extract') {
+    entry = { type, pattern: '', group: 1 };
+  } else if (type === 'replace') {
+    entry = { type, search: '', replace: '' };
+  } else if (type === 'strip_prefix') {
+    entry = { type, prefix: '' };
+  } else if (type === 'strip_suffix') {
+    entry = { type, suffix: '' };
+  } else if (type === 'split_take') {
+    entry = { type, delimiter: ' ', index: 0 };
+  } else {
+    entry = { type };
+  }
   current.push(entry);
   patchSelected({ transforms: current });
 }
@@ -563,25 +573,17 @@ function moveTransform(index: number, delta: -1 | 1): void {
   patchSelected({ transforms: list });
 }
 
-function updateTransformOption(index: number, optKey: 'pattern' | 'replacement', value: string): void {
-  const zone = selectedZone.value;
-  if (!zone) return;
-  const list = cloneTransforms(zone.transforms).map((item, idx) => {
-    if (idx !== index) return item;
-    return {
-      ...item,
-      options: {
-        ...(item.options ?? {}),
-        [optKey]: value,
-      },
-    };
-  });
-  patchSelected({ transforms: list });
-}
+type StringTransformField =
+  | 'pattern'
+  | 'search'
+  | 'replace'
+  | 'prefix'
+  | 'suffix'
+  | 'delimiter';
 
-function onTransformOptionInput(
+function onTransformFieldInput(
   index: number,
-  optKey: 'pattern' | 'replacement',
+  field: StringTransformField,
   event: Event,
 ): void {
   const el = event.target;
@@ -589,7 +591,37 @@ function onTransformOptionInput(
     return;
   }
 
-  updateTransformOption(index, optKey, el.value);
+  const zone = selectedZone.value;
+  if (!zone) return;
+  const list = cloneTransforms(zone.transforms).map((item, idx) => {
+    if (idx !== index) return item;
+    const next: ZoneTransform = { ...item };
+    next[field] = el.value;
+    return next;
+  });
+  patchSelected({ transforms: list });
+}
+
+function onTransformIntInput(
+  index: number,
+  field: 'group' | 'index',
+  event: Event,
+): void {
+  const el = event.target;
+  if (!(el instanceof HTMLInputElement)) {
+    return;
+  }
+
+  const zone = selectedZone.value;
+  if (!zone) return;
+  const parsed = Number.parseInt(el.value, 10);
+  const list = cloneTransforms(zone.transforms).map((item, idx) => {
+    if (idx !== index) return item;
+    const next: ZoneTransform = { ...item };
+    next[field] = Number.isFinite(parsed) ? parsed : field === 'index' ? 0 : undefined;
+    return next;
+  });
+  patchSelected({ transforms: list });
 }
 
 function onSelectZoneType(event: Event): void {
@@ -607,10 +639,10 @@ function onSelectStrategy(event: Event): void {
 function onSelectDirection(event: Event): void {
   const el = event.target;
   if (!(el instanceof HTMLSelectElement)) return;
-  patchSelected({ direction: el.value as 'right_of' | 'below' | 'left_of' | 'above' });
+  patchSelected({ direction: el.value as ZoneDirection });
 }
 
-function onTextValue(event: Event, key: 'label' | 'key' | 'target_field_path' | 'anchor_text' | 'regex' | 'text'): void {
+function onTextValue(event: Event, key: 'label' | 'key' | 'target_field_path' | 'anchor_text' | 'pattern' | 'text'): void {
   const el = event.target;
   if (!(el instanceof HTMLInputElement) && !(el instanceof HTMLTextAreaElement) && !(el instanceof HTMLSelectElement)) {
     return;
@@ -621,7 +653,7 @@ function onTextValue(event: Event, key: 'label' | 'key' | 'target_field_path' | 
   else if (key === 'key') patchSelected({ key: value || undefined });
   else if (key === 'target_field_path') patchSelected({ target_field_path: value || undefined });
   else if (key === 'anchor_text') patchSelected({ anchor_text: value || undefined });
-  else if (key === 'regex') patchSelected({ regex: value });
+  else if (key === 'pattern') patchSelected({ pattern: value || null });
   else if (key === 'text') patchSelected({ text: value });
 }
 
@@ -1033,13 +1065,11 @@ onBeforeUnmount(() => {
               <select
                 :id="zonePageId"
                 class="ocr-select ocr-focus-ring"
-                :value="String(selectedZone.page_target)"
+                :value="selectedZone.page_target == null ? '' : String(selectedZone.page_target)"
                 @change="onPageTargetChange"
               >
+                <option value="">All pages</option>
                 <option value="1">Page 1</option>
-                <option value="first">First page</option>
-                <option value="last">Last page</option>
-                <option value="all">All pages</option>
                 <option
                   v-for="p in pages"
                   v-show="p.page_number > 1"
@@ -1146,8 +1176,8 @@ onBeforeUnmount(() => {
                 class="ocr-input ocr-mono ocr-focus-ring"
                 :class="{ 'ocr-input-error': regexSafety !== null && !regexSafety.safe }"
                 placeholder="e.g. ([A-Z]{2,4}-\d{4,})"
-                :value="selectedZone.regex ?? ''"
-                @input="onTextValue($event, 'regex')"
+                :value="selectedZone.pattern ?? ''"
+                @input="onTextValue($event, 'pattern')"
               />
               <p v-if="regexSafety && !regexSafety.safe" class="ocr-tb-msg-error" role="alert">
                 {{ regexSafety.reason }}
@@ -1233,22 +1263,81 @@ onBeforeUnmount(() => {
                       </button>
                     </div>
                   </div>
-                  <div v-if="tr.type === 'regex_replace'" class="ocr-tb-form-grid ocr-tb-transform-opts">
+                  <div v-if="tr.type === 'regex_extract'" class="ocr-tb-form-grid ocr-tb-transform-opts">
                     <input
                       type="text"
                       class="ocr-input ocr-mono ocr-focus-ring"
                       placeholder="Pattern"
-                      aria-label="Regex replace pattern"
-                      :value="String(tr.options?.['pattern'] ?? '')"
-                      @input="onTransformOptionInput(idx, 'pattern', $event)"
+                      aria-label="Regex extract pattern"
+                      :value="tr.pattern ?? ''"
+                      @input="onTransformFieldInput(idx, 'pattern', $event)"
+                    />
+                    <input
+                      type="number"
+                      min="0"
+                      step="1"
+                      class="ocr-input ocr-mono ocr-focus-ring"
+                      placeholder="Group (e.g. 1)"
+                      aria-label="Regex extract capture group"
+                      :value="tr.group ?? ''"
+                      @input="onTransformIntInput(idx, 'group', $event)"
+                    />
+                  </div>
+                  <div v-else-if="tr.type === 'replace'" class="ocr-tb-form-grid ocr-tb-transform-opts">
+                    <input
+                      type="text"
+                      class="ocr-input ocr-mono ocr-focus-ring"
+                      placeholder="Search"
+                      aria-label="Replace search text"
+                      :value="tr.search ?? ''"
+                      @input="onTransformFieldInput(idx, 'search', $event)"
                     />
                     <input
                       type="text"
                       class="ocr-input ocr-mono ocr-focus-ring"
-                      placeholder="Replacement"
-                      aria-label="Regex replace value"
-                      :value="String(tr.options?.['replacement'] ?? '')"
-                      @input="onTransformOptionInput(idx, 'replacement', $event)"
+                      placeholder="Replace with"
+                      aria-label="Replace value"
+                      :value="tr.replace ?? ''"
+                      @input="onTransformFieldInput(idx, 'replace', $event)"
+                    />
+                  </div>
+                  <div v-else-if="tr.type === 'strip_prefix'" class="ocr-tb-transform-opts">
+                    <input
+                      type="text"
+                      class="ocr-input ocr-mono ocr-focus-ring"
+                      placeholder="Prefix to strip"
+                      aria-label="Prefix to strip"
+                      :value="tr.prefix ?? ''"
+                      @input="onTransformFieldInput(idx, 'prefix', $event)"
+                    />
+                  </div>
+                  <div v-else-if="tr.type === 'strip_suffix'" class="ocr-tb-transform-opts">
+                    <input
+                      type="text"
+                      class="ocr-input ocr-mono ocr-focus-ring"
+                      placeholder="Suffix to strip"
+                      aria-label="Suffix to strip"
+                      :value="tr.suffix ?? ''"
+                      @input="onTransformFieldInput(idx, 'suffix', $event)"
+                    />
+                  </div>
+                  <div v-else-if="tr.type === 'split_take'" class="ocr-tb-form-grid ocr-tb-transform-opts">
+                    <input
+                      type="text"
+                      class="ocr-input ocr-mono ocr-focus-ring"
+                      placeholder="Delimiter"
+                      aria-label="Split delimiter"
+                      :value="tr.delimiter ?? ''"
+                      @input="onTransformFieldInput(idx, 'delimiter', $event)"
+                    />
+                    <input
+                      type="number"
+                      step="1"
+                      class="ocr-input ocr-mono ocr-focus-ring"
+                      placeholder="Index (e.g. 0)"
+                      aria-label="Split segment index"
+                      :value="tr.index ?? 0"
+                      @input="onTransformIntInput(idx, 'index', $event)"
                     />
                   </div>
                 </li>
