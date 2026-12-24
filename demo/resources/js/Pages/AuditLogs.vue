@@ -489,7 +489,11 @@ onBeforeUnmount(() => {
         Clear filters
       </button>
 
-      <span class="ml-auto text-xs tabular-nums text-slate-600 dark:text-slate-400">
+      <span
+        aria-live="polite"
+        aria-atomic="true"
+        class="ml-auto text-xs tabular-nums text-slate-600 dark:text-slate-400"
+      >
         <template v-if="auditLogs.length > 0">
           Showing {{ pageRangeStart }}–{{ pageRangeEnd }} of {{ auditLogsMeta.total }}
         </template>
@@ -643,7 +647,7 @@ onBeforeUnmount(() => {
               <td class="px-4 py-3 text-xs">
                 <details v-if="metadataKeyCount(row.metadata) > 0" class="group">
                   <summary
-                    class="ocr-focus-ring w-fit cursor-pointer rounded border border-(--demo-control-border) px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+                    class="ocr-focus-ring min-h-6 w-fit cursor-pointer rounded border border-(--demo-control-border) px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
                   >
                     {{ metadataKeyCount(row.metadata) }} key{{ metadataKeyCount(row.metadata) === 1 ? '' : 's' }}
                   </summary>

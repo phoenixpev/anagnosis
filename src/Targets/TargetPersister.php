@@ -210,6 +210,7 @@ final class TargetPersister
         $dbConnection = ($connectionName !== null && $connectionName !== '')
             ? DB::connection($connectionName)
             : DB::connection();
+        $isNested = $dbConnection->transactionLevel() > 0;
 
         $commitState = new class
         {
@@ -219,264 +220,263 @@ final class TargetPersister
             public bool $shouldDispatchPendingApproval = false;
         };
 
-        $result = $dbConnection->transaction(function () use (
-            $dbConnection,
-            $target,
-            $validation,
-            $normalizedFields,
-            $duplicateCheckData,
-            $duplicateResolution,
-            $existingModel,
-            $mode,
-            $provenance,
-            $sourceScanIds,
-            $scanId,
-            $extractionId,
-            $actorId,
-            $user,
-            $custodyHash,
-            $explicitInputKeys,
-            $idempotencyCacheKey,
-            $commitState,
-        ): TargetCommitResult {
-            // Duplicate detection runs inside the transaction on the target model's connection.
-            $duplicate = $target->checkDuplicate($duplicateCheckData, $existingModel, $user);
+        try {
+            $result = $dbConnection->transaction(function () use (
+                $dbConnection,
+                $isNested,
+                $target,
+                $validation,
+                $normalizedFields,
+                $duplicateCheckData,
+                $duplicateResolution,
+                $existingModel,
+                $mode,
+                $provenance,
+                $sourceScanIds,
+                $scanId,
+                $extractionId,
+                $actorId,
+                $user,
+                $custodyHash,
+                $explicitInputKeys,
+                $idempotencyCacheKey,
+                $commitState,
+            ): TargetCommitResult {
+                // Duplicate detection runs inside the transaction on the target model's connection.
+                $duplicate = $target->checkDuplicate($duplicateCheckData, $existingModel, $user);
 
-            if ($duplicate !== null) {
-                if ($duplicateResolution === 'skip') {
-                    $canViewDuplicate = $this->canViewDuplicate($target, $duplicate, $user);
+                if ($duplicate !== null) {
+                    if ($duplicateResolution === 'skip') {
+                        $canViewDuplicate = $this->canViewDuplicate($target, $duplicate, $user);
 
-                    return new TargetCommitResult(
-                        status: ExtractionStatus::Rejected,
-                        modelType: $duplicate['model_type'],
-                        modelId: $canViewDuplicate ? $duplicate['model_id'] : '',
-                        modelSummary: $canViewDuplicate ? $duplicate['summary'] : null,
-                        extractionId: $extractionId,
-                    );
-                }
-
-                if ($duplicateResolution === 'update_existing') {
-                    $duplicateClass = $duplicate['model_type'];
-                    if (is_subclass_of($duplicateClass, Model::class)) {
-                        $found = $duplicateClass::query()->find($duplicate['model_id']);
-                        if (! $found instanceof Model) {
-                            throw new OcrException(
-                                message: 'The duplicate record could not be loaded for update.',
-                                errorCode: 'duplicate_not_found',
-                                httpStatus: 404,
-                                context: ['target_key' => $target->key(), 'model_id' => $duplicate['model_id']],
-                            );
-                        }
-
-                        if (! $target->isAuthorized($user, $found, 'update')) {
-                            throw new OcrException(
-                                message: "You are not authorized to update records for target '{$target->key()}'.",
-                                errorCode: 'forbidden',
-                                httpStatus: 403,
-                                context: ['target_key' => $target->key()],
-                            );
-                        }
-
-                        $existingModel = $found;
-                        $mode = 'update';
+                        return new TargetCommitResult(
+                            status: ExtractionStatus::Rejected,
+                            modelType: $duplicate['model_type'],
+                            modelId: $canViewDuplicate ? $duplicate['model_id'] : '',
+                            modelSummary: $canViewDuplicate ? $duplicate['summary'] : null,
+                            extractionId: $extractionId,
+                        );
                     }
-                } else {
-                    $canViewDuplicate = $this->canViewDuplicate($target, $duplicate, $user);
-                    $safeDuplicate = $canViewDuplicate
-                        ? $duplicate
-                        : [
-                            'model_type' => $duplicate['model_type'],
-                            'model_id' => null,
-                            'summary' => null,
+
+                    if ($duplicateResolution === 'update_existing') {
+                        $duplicateClass = $duplicate['model_type'];
+                        if (is_subclass_of($duplicateClass, Model::class)) {
+                            $found = $duplicateClass::query()->find($duplicate['model_id']);
+                            if (! $found instanceof Model) {
+                                throw new OcrException(
+                                    message: 'The duplicate record could not be loaded for update.',
+                                    errorCode: 'duplicate_not_found',
+                                    httpStatus: 404,
+                                    context: ['target_key' => $target->key(), 'model_id' => $duplicate['model_id']],
+                                );
+                            }
+
+                            if (! $target->isAuthorized($user, $found, 'update')) {
+                                throw new OcrException(
+                                    message: "You are not authorized to update records for target '{$target->key()}'.",
+                                    errorCode: 'forbidden',
+                                    httpStatus: 403,
+                                    context: ['target_key' => $target->key()],
+                                );
+                            }
+
+                            $existingModel = $found;
+                            $mode = 'update';
+                        }
+                    } else {
+                        $canViewDuplicate = $this->canViewDuplicate($target, $duplicate, $user);
+                        $safeDuplicate = $canViewDuplicate
+                            ? $duplicate
+                            : [
+                                'model_type' => $duplicate['model_type'],
+                                'model_id' => null,
+                                'summary' => null,
+                                'matched_on' => $duplicate['matched_on'],
+                            ];
+                        $exceptionContext = [
+                            'target_key' => $target->key(),
                             'matched_on' => $duplicate['matched_on'],
                         ];
-                    $exceptionContext = [
-                        'target_key' => $target->key(),
-                        'matched_on' => $duplicate['matched_on'],
-                    ];
-                    if ($canViewDuplicate) {
-                        $exceptionContext['model_id'] = $duplicate['model_id'];
-                    }
+                        if ($canViewDuplicate) {
+                            $exceptionContext['model_id'] = $duplicate['model_id'];
+                        }
 
-                    throw $this->makeStructuredException(
-                        message: 'A matching record already exists.',
-                        errorCode: 'duplicate_conflict',
-                        httpStatus: 409,
-                        extraPayload: [
-                            'duplicate' => $safeDuplicate,
-                        ],
-                        context: $exceptionContext,
+                        throw $this->makeStructuredException(
+                            message: 'A matching record already exists.',
+                            errorCode: 'duplicate_conflict',
+                            httpStatus: 409,
+                            extraPayload: [
+                                'duplicate' => $safeDuplicate,
+                            ],
+                            context: $exceptionContext,
+                        );
+                    }
+                }
+
+                if ($target->shouldRequireApproval($normalizedFields, $user)) {
+                    $summary = $this->extractSummary($target, $normalizedFields, $existingModel);
+                    $commitState->shouldDispatchPendingApproval = true;
+
+                    return new TargetCommitResult(
+                        status: ExtractionStatus::PendingApproval,
+                        modelType: $target->getModelClass() ?? $target->key(),
+                        modelId: $existingModel !== null && is_scalar($existingModel->getKey())
+                            ? (string) $existingModel->getKey()
+                            : '',
+                        modelSummary: $summary,
+                        extractionId: $extractionId,
+                        chainOfCustodyHash: $custodyHash,
                     );
                 }
-            }
 
-            if ($target->shouldRequireApproval($normalizedFields, $user)) {
-                $summary = $this->extractSummary($target, $normalizedFields, $existingModel);
-                $commitState->shouldDispatchPendingApproval = true;
+                $diff = null;
+                $pendingUndoData = null;
 
-                return new TargetCommitResult(
-                    status: ExtractionStatus::PendingApproval,
-                    modelType: $target->getModelClass() ?? $target->key(),
-                    modelId: $existingModel !== null && is_scalar($existingModel->getKey())
-                        ? (string) $existingModel->getKey()
-                        : '',
+                if ($target->hasCustomPersister()) {
+                    $persisted = $target->runPersistUsing($normalizedFields, [
+                        'mode' => $mode,
+                        'existing_model' => $existingModel,
+                        'provenance' => $provenance,
+                        'source_scan_ids' => $sourceScanIds,
+                        'user' => $user,
+                        'target' => $target,
+                        'parsed_values' => $validation->parsedValues,
+                        'computed_values' => $validation->computedValues,
+                        'resolved_relations' => $validation->resolvedRelations,
+                    ]);
+
+                    if ($persisted instanceof Model) {
+                        $modelType = $persisted::class;
+                        $modelId = is_scalar($persisted->getKey()) ? (string) $persisted->getKey() : '';
+                        $summary = $this->extractSummary($target, $normalizedFields, $persisted);
+                    } elseif (is_array($persisted)) {
+                        $modelType = is_string($persisted['model_type'] ?? null)
+                            ? $persisted['model_type']
+                            : ($target->getModelClass() ?? $target->key());
+                        $modelId = is_scalar($persisted['model_id'] ?? null) ? (string) $persisted['model_id'] : '';
+                        $summary = is_string($persisted['model_summary'] ?? null)
+                            ? $persisted['model_summary']
+                            : $this->extractSummary($target, $normalizedFields, $existingModel);
+                    } else {
+                        $modelType = $target->getModelClass() ?? $target->key();
+                        $modelId = is_scalar($persisted) ? (string) $persisted : '';
+                        $summary = $this->extractSummary($target, $normalizedFields, $existingModel);
+                    }
+                } else {
+                    $modelClass = $target->getModelClass();
+
+                    if ($modelClass === null || ! is_subclass_of($modelClass, Model::class)) {
+                        throw new OcrException(
+                            message: "Target '{$target->key()}' must define model() or persistUsing().",
+                            errorCode: 'target_misconfigured',
+                            httpStatus: 500,
+                            context: ['target_key' => $target->key()],
+                        );
+                    }
+
+                    $model = $existingModel ?? new $modelClass;
+                    $belongsToForeignKeys = $this->resolveBelongsToForeignKeys(
+                        $target,
+                        $model,
+                        $validation->resolvedRelations,
+                        $mode,
+                        $explicitInputKeys,
+                        $user,
+                    );
+
+                    // In update mode, write ONLY scalar fields & BelongsTo FKs present in $explicitInputKeys.
+                    $attributesToWrite = [];
+                    foreach ($normalizedFields as $fieldKey => $fieldValue) {
+                        if ($mode === 'update' && ! in_array($fieldKey, $explicitInputKeys, true)) {
+                            continue;
+                        }
+
+                        $attributesToWrite[$fieldKey] = $fieldValue;
+                    }
+
+                    foreach ($belongsToForeignKeys as $fkColumn => $fkValue) {
+                        $attributesToWrite[$fkColumn] = $fkValue;
+                    }
+
+                    $provenanceColumn = $target->getProvenanceColumn();
+                    if ($provenanceColumn !== null && $provenanceColumn !== '') {
+                        $attributesToWrite[$provenanceColumn] = [
+                            'fields' => $provenance,
+                            'source_scan_ids' => $sourceScanIds,
+                            'target_key' => $target->key(),
+                            'chain_of_custody_hash' => $custodyHash,
+                        ];
+                    }
+
+                    $previousAttributes = [];
+                    if ($mode === 'update') {
+                        $diff = [];
+                        foreach ($attributesToWrite as $column => $newValue) {
+                            $oldValue = $model->getAttribute($column);
+                            $previousAttributes[$column] = $oldValue;
+
+                            if ($column !== $provenanceColumn && ! $this->valuesAreEqual($oldValue, $newValue)) {
+                                $diff[$column] = [
+                                    'before' => $oldValue,
+                                    'after' => $newValue,
+                                ];
+                            }
+                        }
+                    }
+
+                    $model->forceFill($attributesToWrite);
+                    $model->save();
+
+                    $this->persistPostSaveRelations(
+                        $target,
+                        $model,
+                        $validation->resolvedRelations,
+                        $mode,
+                        $explicitInputKeys,
+                        $user,
+                    );
+
+                    $modelType = $model::class;
+                    $modelId = is_scalar($model->getKey()) ? (string) $model->getKey() : '';
+                    $summary = $this->extractSummary($target, $normalizedFields, $model);
+
+                    $pendingUndoData = [
+                        'targetKey' => $target->key(),
+                        'modelClass' => $modelType,
+                        'modelId' => $modelId,
+                        'mode' => $mode,
+                        'previousAttributes' => $previousAttributes,
+                        'actorId' => $actorId,
+                    ];
+                }
+
+                $commitResult = new TargetCommitResult(
+                    status: ExtractionStatus::Committed,
+                    modelType: $modelType,
+                    modelId: $modelId,
                     modelSummary: $summary,
+                    diff: $diff,
+                    undoToken: null,
+                    undoExpiresAt: null,
                     extractionId: $extractionId,
                     chainOfCustodyHash: $custodyHash,
                 );
-            }
 
-            $diff = null;
-            $pendingUndoData = null;
-
-            if ($target->hasCustomPersister()) {
-                $persisted = $target->runPersistUsing($normalizedFields, [
-                    'mode' => $mode,
-                    'existing_model' => $existingModel,
-                    'provenance' => $provenance,
-                    'source_scan_ids' => $sourceScanIds,
-                    'user' => $user,
-                    'target' => $target,
-                    'parsed_values' => $validation->parsedValues,
-                    'computed_values' => $validation->computedValues,
-                    'resolved_relations' => $validation->resolvedRelations,
-                ]);
-
-                if ($persisted instanceof Model) {
-                    $modelType = $persisted::class;
-                    $modelId = is_scalar($persisted->getKey()) ? (string) $persisted->getKey() : '';
-                    $summary = $this->extractSummary($target, $normalizedFields, $persisted);
-                } elseif (is_array($persisted)) {
-                    $modelType = is_string($persisted['model_type'] ?? null)
-                        ? $persisted['model_type']
-                        : ($target->getModelClass() ?? $target->key());
-                    $modelId = is_scalar($persisted['model_id'] ?? null) ? (string) $persisted['model_id'] : '';
-                    $summary = is_string($persisted['model_summary'] ?? null)
-                        ? $persisted['model_summary']
-                        : $this->extractSummary($target, $normalizedFields, $existingModel);
-                } else {
-                    $modelType = $target->getModelClass() ?? $target->key();
-                    $modelId = is_scalar($persisted) ? (string) $persisted : '';
-                    $summary = $this->extractSummary($target, $normalizedFields, $existingModel);
-                }
-            } else {
-                $modelClass = $target->getModelClass();
-
-                if ($modelClass === null || ! is_subclass_of($modelClass, Model::class)) {
-                    throw new OcrException(
-                        message: "Target '{$target->key()}' must define model() or persistUsing().",
-                        errorCode: 'target_misconfigured',
-                        httpStatus: 500,
-                        context: ['target_key' => $target->key()],
-                    );
-                }
-
-                $model = $existingModel ?? new $modelClass;
-                $belongsToForeignKeys = $this->resolveBelongsToForeignKeys(
-                    $target,
-                    $model,
-                    $validation->resolvedRelations,
-                    $mode,
-                    $explicitInputKeys,
-                    $user,
+                $committedEvent = new OcrRecordCommitted(
+                    targetKey: $target->key(),
+                    modelType: $modelType,
+                    modelId: $modelId,
+                    mode: $mode,
+                    scanId: $scanId,
+                    extractionId: $extractionId,
+                    userId: $actorId,
                 );
 
-                // In update mode, write ONLY scalar fields & BelongsTo FKs present in $explicitInputKeys.
-                $attributesToWrite = [];
-                foreach ($normalizedFields as $fieldKey => $fieldValue) {
-                    if ($mode === 'update' && ! in_array($fieldKey, $explicitInputKeys, true)) {
-                        continue;
+                $issueUndoToken = function () use ($pendingUndoData, $commitState): void {
+                    if ($pendingUndoData === null) {
+                        return;
                     }
 
-                    $attributesToWrite[$fieldKey] = $fieldValue;
-                }
-
-                foreach ($belongsToForeignKeys as $fkColumn => $fkValue) {
-                    $attributesToWrite[$fkColumn] = $fkValue;
-                }
-
-                $provenanceColumn = $target->getProvenanceColumn();
-                if ($provenanceColumn !== null && $provenanceColumn !== '') {
-                    $attributesToWrite[$provenanceColumn] = [
-                        'fields' => $provenance,
-                        'source_scan_ids' => $sourceScanIds,
-                        'target_key' => $target->key(),
-                        'chain_of_custody_hash' => $custodyHash,
-                    ];
-                }
-
-                $previousAttributes = [];
-                if ($mode === 'update') {
-                    $diff = [];
-                    foreach ($attributesToWrite as $column => $newValue) {
-                        $oldValue = $model->getAttribute($column);
-                        $previousAttributes[$column] = $oldValue;
-
-                        if ($column !== $provenanceColumn && ! $this->valuesAreEqual($oldValue, $newValue)) {
-                            $diff[$column] = [
-                                'before' => $oldValue,
-                                'after' => $newValue,
-                            ];
-                        }
-                    }
-                }
-
-                $model->forceFill($attributesToWrite);
-                $model->save();
-
-                $this->persistPostSaveRelations(
-                    $target,
-                    $model,
-                    $validation->resolvedRelations,
-                    $mode,
-                    $explicitInputKeys,
-                    $user,
-                );
-
-                $modelType = $model::class;
-                $modelId = is_scalar($model->getKey()) ? (string) $model->getKey() : '';
-                $summary = $this->extractSummary($target, $normalizedFields, $model);
-
-                $pendingUndoData = [
-                    'targetKey' => $target->key(),
-                    'modelClass' => $modelType,
-                    'modelId' => $modelId,
-                    'mode' => $mode,
-                    'previousAttributes' => $previousAttributes,
-                    'actorId' => $actorId,
-                ];
-            }
-
-            $commitResult = new TargetCommitResult(
-                status: ExtractionStatus::Committed,
-                modelType: $modelType,
-                modelId: $modelId,
-                modelSummary: $summary,
-                diff: $diff,
-                undoToken: null,
-                undoExpiresAt: null,
-                extractionId: $extractionId,
-                chainOfCustodyHash: $custodyHash,
-            );
-
-            $committedEvent = new OcrRecordCommitted(
-                targetKey: $target->key(),
-                modelType: $modelType,
-                modelId: $modelId,
-                mode: $mode,
-                scanId: $scanId,
-                extractionId: $extractionId,
-                userId: $actorId,
-            );
-
-            $dbConnection->afterCommit(function () use (
-                $pendingUndoData,
-                $committedEvent,
-                $idempotencyCacheKey,
-                $commitResult,
-                $commitState,
-            ): void {
-                if ($pendingUndoData !== null) {
                     $commitState->issuedUndo = $this->undoTokenStore->issue(
                         targetKey: $pendingUndoData['targetKey'],
                         modelClass: $pendingUndoData['modelClass'],
@@ -485,17 +485,47 @@ final class TargetPersister
                         previousAttributes: $pendingUndoData['previousAttributes'],
                         actorId: $pendingUndoData['actorId'],
                     );
+                };
+
+                // Nested savepoints defer afterCommit() until the outer transaction ends,
+                // so issue eagerly here and revoke in the catch block if the savepoint fails.
+                if ($isNested) {
+                    $issueUndoToken();
                 }
 
-                event($committedEvent);
+                $afterCommitIssue = $isNested ? null : $issueUndoToken;
+                $dbConnection->afterCommit(function () use (
+                    $afterCommitIssue,
+                    $committedEvent,
+                    $idempotencyCacheKey,
+                    $commitResult,
+                ): void {
+                    if ($afterCommitIssue !== null) {
+                        $afterCommitIssue();
+                    }
 
-                if ($idempotencyCacheKey !== null) {
-                    $this->storeIdempotencyResult($idempotencyCacheKey, $commitResult);
-                }
+                    event($committedEvent);
+
+                    if ($idempotencyCacheKey !== null) {
+                        $this->storeIdempotencyResult($idempotencyCacheKey, $commitResult);
+                    }
+                });
+
+                return $commitResult;
             });
+        } catch (\Throwable $e) {
+            $issuedUndo = $commitState->issuedUndo;
+            if ($isNested && $issuedUndo !== null) {
+                try {
+                    $this->undoTokenStore->consume($issuedUndo['token'], $actorId);
+                } catch (\Throwable) {
+                    // Best-effort cleanup; never mask the original savepoint exception.
+                }
+                $commitState->issuedUndo = null;
+            }
 
-            return $commitResult;
-        });
+            throw $e;
+        }
 
         if ($commitState->shouldDispatchPendingApproval) {
             event(new OcrRecordPendingApproval(

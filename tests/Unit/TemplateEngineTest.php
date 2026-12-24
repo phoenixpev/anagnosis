@@ -452,6 +452,42 @@ it('writes atomically and isolates tenants in JsonFileTemplateStore', function (
         $badTemplate = new OcrTemplateData(id: null, slug: '../evil', name: 'Bad');
         expect(static fn (): OcrTemplateData => $store->save($badTemplate, $tenantA))
             ->toThrow(InvalidArgumentException::class);
+
+        // Deleting by UUID (which also satisfies isValidSlug()) must remove the underlying {slug}.json file.
+        $globalSaved = $store->save(new OcrTemplateData(
+            id: null,
+            slug: 'uuid-delete-global',
+            name: 'UUID Delete Global',
+            definition: ['zones' => []],
+        ), null);
+        $globalFile = $baseDir.DIRECTORY_SEPARATOR.'global'.DIRECTORY_SEPARATOR.'uuid-delete-global.json';
+        expect($globalSaved->id)->toBeString()->not->toBe('');
+        expect(TemplatePackValidator::isValidSlug((string) $globalSaved->id))->toBeTrue();
+        expect($globalFile)->toBeFile();
+
+        $store->delete((string) $globalSaved->id, null);
+        expect($globalFile)->not->toBeFile();
+        expect($store->find('uuid-delete-global', null))->toBeNull();
+
+        $tenantSaved = $store->save(new OcrTemplateData(
+            id: null,
+            slug: 'uuid-delete-tenant',
+            name: 'UUID Delete Tenant',
+            definition: ['zones' => []],
+        ), $tenantA);
+        $tenantHash = hash('sha256', 'tenant:alpha');
+        $tenantFile = $baseDir.DIRECTORY_SEPARATOR.'owners'.DIRECTORY_SEPARATOR.$tenantHash.DIRECTORY_SEPARATOR.'uuid-delete-tenant.json';
+        expect($tenantSaved->id)->toBeString()->not->toBe('');
+        expect($tenantFile)->toBeFile();
+
+        // Cross-tenant UUID delete must not remove Tenant A's file.
+        $store->delete((string) $tenantSaved->id, $tenantB);
+        expect($tenantFile)->toBeFile();
+
+        // Owning tenant UUID delete removes the underlying {slug}.json file.
+        $store->delete((string) $tenantSaved->id, $tenantA);
+        expect($tenantFile)->not->toBeFile();
+        expect($store->find('uuid-delete-tenant', $tenantA))->toBeNull();
     } finally {
         $items = new RecursiveIteratorIterator(
             new RecursiveDirectoryIterator($baseDir, FilesystemIterator::SKIP_DOTS),

@@ -197,7 +197,7 @@ function setExportItemRef(index: number, el: unknown): void {
 }
 
 function wordClass(word: OcrWord, index: number): string[] {
-  const classes: string[] = ['ocr-sv-word-box'];
+  const classes: string[] = ['ocr-sv-word-box', 'ocr-focus-ring'];
 
   if (heatmapEnabled.value) {
     if (word.confidence >= 0.85) {
@@ -223,7 +223,7 @@ function wordClass(word: OcrWord, index: number): string[] {
 }
 
 function chipClass(word: OcrWord, index: number): string[] {
-  const classes: string[] = ['ocr-sv-chip'];
+  const classes: string[] = ['ocr-sv-chip', 'ocr-focus-ring'];
 
   if (word.confidence >= 0.85) {
     classes.push('ocr-confidence-high');
@@ -759,6 +759,7 @@ function zoomFit(): void {
                   :ref="(el) => setSyncChipRef(idx, el)"
                   type="button"
                   :class="chipClass(word, idx)"
+                  :aria-pressed="selectedWordIndex === idx"
                   :title="`${Math.round(word.confidence * 100)}% confidence`"
                   @click="selectWord(word, idx, $event, false)"
                 >

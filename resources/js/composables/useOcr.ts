@@ -528,6 +528,8 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
       return options.workerFactory();
     }
 
+    // Library build rewrites this URL to the published relative `./workers/tesseract.js` entry
+    // without `@vite-ignore` or pre-bundled `/assets/` chunks so consumers bundle optional peers.
     return new Worker(new URL('../workers/tesseract.worker.ts', import.meta.url), {
       type: 'module',
     });

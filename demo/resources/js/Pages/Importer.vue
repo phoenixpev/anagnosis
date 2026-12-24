@@ -19,7 +19,6 @@ import type {
   ScanResponse,
   TargetCommitResponse,
   TemplateMatchResult,
-  UndoCommitResponse,
 } from '@phoenixpev/anagnosis'
 import {
   OcrDropzone,
@@ -30,6 +29,7 @@ import {
 } from '@phoenixpev/anagnosis/components'
 import {
   computed,
+  nextTick,
   onBeforeUnmount,
   ref,
   shallowRef,
@@ -82,7 +82,6 @@ const isUndoing = shallowRef(false)
 const saveTemplateDrawerOpen = shallowRef(false)
 const saveTemplateName = shallowRef('')
 const isSavingTemplate = shallowRef(false)
-const liveBoundProvenance = ref<Record<string, ProvenanceEntry>>({})
 const pendingTemplateProvenance = ref<Record<string, ProvenanceEntry>>({})
 const savedTemplateNotice = shallowRef<string | null>(null)
 
@@ -92,6 +91,7 @@ const copiedHint = shallowRef(false)
 const copyAnnouncement = shallowRef('')
 
 const templateNameId = useId()
+const templateNameInputRef = useTemplateRef<HTMLInputElement>('templateNameInputEl')
 const mapperRef = useTemplateRef<InstanceType<typeof OcrModelMapper>>('mapperEl')
 
 let sampleAbortController: AbortController | null = null
@@ -158,7 +158,7 @@ async function loadSample(sample: DemoSampleItem, templateId?: string): Promise<
   localError.value = null
   matchCleared.value = false
   activeFieldBbox.value = null
-  liveBoundProvenance.value = {}
+  commitToast.value = null
   statusMessage.value = `Loading "${sample.title}"...`
 
   try {
@@ -223,11 +223,15 @@ async function loadSample(sample: DemoSampleItem, templateId?: string): Promise<
 }
 
 function handleScanned(scan: ScanResponse): void {
+  sampleAbortController?.abort()
+  sampleAbortController = null
+  loadingSampleId.value = null
+  ocr.cancel()
   activeScan.value = scan
   activePage.value = 1
   matchCleared.value = false
   activeFieldBbox.value = null
-  liveBoundProvenance.value = {}
+  commitToast.value = null
   localError.value = null
   statusMessage.value = `Scanned "${scan.original_filename}". Select a field to bind words from the document.`
 }
@@ -273,17 +277,6 @@ function handleWordClick(word: OcrWord): void {
   activeFieldBbox.value = word.bbox
   if (activeFieldPath.value !== null) {
     mapperRef.value?.bindWord(word, 'replace', activePage.value)
-    liveBoundProvenance.value = {
-      ...liveBoundProvenance.value,
-      [activeFieldPath.value]: {
-        page: activePage.value,
-        bbox: { ...word.bbox },
-        raw_text: word.text.trim(),
-        confidence: word.confidence ?? null,
-        source: 'ocr',
-        template_version: null,
-      },
-    }
     statusMessage.value = `Bound "${word.text}" to ${activeFieldPath.value}.`
   } else {
     statusMessage.value = `Selected "${word.text}". Choose "Map" next to a target field to bind words.`
@@ -307,26 +300,23 @@ function handleUndone(): void {
 }
 
 async function handleUndoFromToast(): Promise<void> {
-  const token = commitToast.value?.undo_token
-  if (!token) {
+  if (isUndoing.value || !commitToast.value?.undo_token) {
     return
   }
 
   isUndoing.value = true
   localError.value = null
   try {
-    const { data } = await ocrFetchJson<UndoCommitResponse>(
-      joinOcrUrl(DEFAULT_OCR_PREFIX, `/commits/${encodeURIComponent(token)}/undo`),
-      { method: 'POST' },
-    )
-    if (data.undone) {
+    const data = await mapperRef.value?.undoCommit()
+    if (data?.undone) {
       commitToast.value = null
       statusMessage.value = data.message ?? 'Invoice commit undone.'
-    } else {
+    } else if (data) {
+      commitToast.value = null
       localError.value = data.message ?? 'Could not undo this commit.'
+    } else {
+      localError.value = 'Could not undo this commit.'
     }
-  } catch (cause) {
-    localError.value = cause instanceof Error ? cause.message : 'Undo request failed.'
   } finally {
     isUndoing.value = false
   }
@@ -338,10 +328,17 @@ function openSaveTemplateDrawer(provenance: Record<string, ProvenanceEntry>): vo
   saveTemplateName.value = `Invoice template (${baseName})`
   savedTemplateNotice.value = null
   saveTemplateDrawerOpen.value = true
+  void nextTick(() => {
+    const input = templateNameInputRef.value
+    if (input !== null) {
+      input.scrollIntoView({ block: 'nearest' })
+      input.focus()
+    }
+  })
 }
 
 function handleSaveAsTemplateFromSplit(): void {
-  openSaveTemplateDrawer({ ...liveBoundProvenance.value })
+  openSaveTemplateDrawer(mapperRef.value?.getProvenance() ?? {})
 }
 
 function handleSaveAsTemplateFromMapper(payload: {
@@ -349,7 +346,6 @@ function handleSaveAsTemplateFromMapper(payload: {
   values: Record<string, unknown>
   provenance: Record<string, ProvenanceEntry>
 }): void {
-  liveBoundProvenance.value = { ...payload.provenance }
   openSaveTemplateDrawer({ ...payload.provenance })
 }
 
@@ -521,7 +517,7 @@ onBeforeUnmount(() => {
       <div class="flex flex-wrap items-center gap-2">
         <Link
           href="/vault"
-          class="ocr-focus-ring inline-flex items-center rounded-lg border border-(--demo-border) bg-(--demo-surface) px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800"
+          class="ocr-focus-ring inline-flex items-center rounded-lg border border-(--demo-control-border) bg-(--demo-surface) px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800"
         >
           Manage templates
         </Link>
@@ -628,7 +624,7 @@ onBeforeUnmount(() => {
         <button
           v-if="demoState.samples.length > featuredInvoiceSamples.length"
           type="button"
-          class="ocr-focus-ring rounded-lg border border-(--demo-border) px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+          class="ocr-focus-ring rounded-lg border border-(--demo-control-border) px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
           @click="showAllSamples = !showAllSamples"
         >
           {{ showAllSamples ? 'Show invoice samples' : `Show all ${demoState.sampleCount}` }}
@@ -645,7 +641,7 @@ onBeforeUnmount(() => {
             :class="
               activeSampleId === sample.id
                 ? 'border-teal-700 bg-teal-50/70 dark:border-teal-400 dark:bg-teal-950/50'
-                : 'border-(--demo-border) bg-(--demo-surface-inset) hover:border-(--demo-border-strong) hover:bg-(--demo-surface)'
+                : 'border-(--demo-control-border) bg-(--demo-surface-inset) hover:border-(--demo-accent) hover:bg-(--demo-surface)'
             "
             @click="loadSample(sample)"
           >
@@ -712,7 +708,7 @@ onBeforeUnmount(() => {
         </div>
         <button
           type="button"
-          class="ocr-focus-ring w-fit rounded-md border border-current/30 bg-white/75 px-2.5 py-1 font-medium text-red-900 hover:bg-white dark:bg-red-950/60 dark:text-red-100"
+          class="ocr-focus-ring w-fit rounded-md border border-current/70 bg-white/75 px-2.5 py-1 font-medium text-red-900 hover:bg-white dark:bg-red-950/60 dark:text-red-100"
           @click="copyBadDateSample"
         >
           {{ copiedHint ? 'Copied O1/12/2026' : 'Copy invalid date sample' }}
@@ -754,6 +750,7 @@ onBeforeUnmount(() => {
       <div class="flex flex-wrap items-center gap-2">
         <input
           :id="templateNameId"
+          ref="templateNameInputEl"
           v-model="saveTemplateName"
           type="text"
           class="demo-control-input min-w-60 flex-1 px-3 py-1.5 text-xs"
@@ -769,7 +766,7 @@ onBeforeUnmount(() => {
         </button>
         <button
           type="button"
-          class="ocr-focus-ring rounded-lg border border-(--demo-border) px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+          class="ocr-focus-ring rounded-lg border border-(--demo-control-border) px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
           @click="saveTemplateDrawerOpen = false"
         >
           Cancel

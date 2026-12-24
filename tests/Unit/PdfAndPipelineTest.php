@@ -3,10 +3,14 @@
 declare(strict_types=1);
 
 use Phoenixpev\Anagnosis\Data\BoundingBox;
+use Phoenixpev\Anagnosis\Data\OcrDocumentInput;
+use Phoenixpev\Anagnosis\Data\OcrOptions;
 use Phoenixpev\Anagnosis\Data\OcrResult;
 use Phoenixpev\Anagnosis\Data\OcrWord;
 use Phoenixpev\Anagnosis\Data\PageImageContext;
+use Phoenixpev\Anagnosis\Drivers\TesseractDriver;
 use Phoenixpev\Anagnosis\Enums\OcrProfile;
+use Phoenixpev\Anagnosis\Exceptions\OcrException;
 use Phoenixpev\Anagnosis\Exceptions\PdfPasswordRequiredException;
 use Phoenixpev\Anagnosis\Exceptions\SecurityViolationException;
 use Phoenixpev\Anagnosis\Exceptions\UnsupportedFormatException;
@@ -15,6 +19,7 @@ use Phoenixpev\Anagnosis\Pdf\PurePhpSearchablePdfBuilder;
 use Phoenixpev\Anagnosis\Pipeline\PreProcessors\MegapixelLimitStage;
 use Phoenixpev\Anagnosis\Pipeline\Profiles\ProfileRegistry;
 use Phoenixpev\Anagnosis\Pipeline\QualityAdvisor;
+use Phoenixpev\Anagnosis\Storage\BinaryLocator;
 
 function createTempDir(string $prefix): string
 {
@@ -301,6 +306,48 @@ it('downscales oversized images in MegapixelLimitStage and emits oversized_page_
         expect($resizedInfo[0])->toBe($largeOut->widthPx);
         expect($resizedInfo[1])->toBe($largeOut->heightPx);
     } finally {
+        removeTempDir($dir);
+    }
+});
+
+it('scrubs pdfPassword from OcrException message, context, and previous chain when pdftoppm fails', function (): void {
+    $dir = createTempDir('anagnosis-tess-scrub');
+    $secret = 'S3cr3tPdfPass-98765!';
+    $previousTesseract = config('ocr.drivers.tesseract.binary');
+    $previousPdftoppm = config('ocr.drivers.pdf_native.pdftoppm_binary');
+
+    try {
+        $encryptedPath = $dir.'/encrypted.pdf';
+        file_put_contents($encryptedPath, buildMinimalPdf(
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+            ."2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n"
+            ."3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>\nendobj\n",
+            '/Encrypt 4 0 R',
+        ));
+
+        config()->set('ocr.drivers.tesseract.binary', PHP_BINARY);
+        config()->set('ocr.drivers.pdf_native.pdftoppm_binary', PHP_BINARY);
+
+        $driver = new TesseractDriver(binaryLocator: new BinaryLocator);
+        $input = OcrDocumentInput::fromPath($encryptedPath, 'locked.pdf', 'application/pdf', $secret);
+
+        try {
+            $driver->scan($input, new OcrOptions);
+            test()->fail('Expected TesseractDriver::scan() to throw OcrException when pdftoppm fails.');
+        } catch (OcrException $e) {
+            expect($e->errorCode)->toBe('pdf_rasterize_failed');
+            expect($e->getMessage())->not->toContain($secret);
+            expect(json_encode($e->context, JSON_THROW_ON_ERROR))->not->toContain($secret);
+
+            $cursor = $e->getPrevious();
+            while ($cursor !== null) {
+                expect($cursor->getMessage())->not->toContain($secret);
+                $cursor = $cursor->getPrevious();
+            }
+        }
+    } finally {
+        config()->set('ocr.drivers.tesseract.binary', $previousTesseract);
+        config()->set('ocr.drivers.pdf_native.pdftoppm_binary', $previousPdftoppm);
         removeTempDir($dir);
     }
 });

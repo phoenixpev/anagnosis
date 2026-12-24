@@ -39,6 +39,9 @@ const drawerRef = useTemplateRef<HTMLDivElement>('drawerEl')
 const drawerDeleteTriggerRef = useTemplateRef<HTMLButtonElement>('drawerDeleteTrigger')
 const drawerDeleteConfirmRef = useTemplateRef<HTMLButtonElement>('drawerDeleteConfirm')
 
+const deleteTriggerRefs = new Map<string | number, HTMLButtonElement>()
+const deleteConfirmRefs = new Map<string | number, HTMLButtonElement>()
+
 let lastTriggerEl: HTMLElement | null = null
 let detailAbortController: AbortController | null = null
 let previousBodyOverflow: string | null = null
@@ -317,6 +320,36 @@ function openRecordFromProp(record: DemoInvoiceRecord): void {
   drawerOpen.value = true
 }
 
+function setDeleteTriggerRef(id: string | number, el: unknown): void {
+  if (el instanceof HTMLButtonElement) {
+    deleteTriggerRefs.set(id, el)
+  } else {
+    deleteTriggerRefs.delete(id)
+  }
+}
+
+function setDeleteConfirmRef(id: string | number, el: unknown): void {
+  if (el instanceof HTMLButtonElement) {
+    deleteConfirmRefs.set(id, el)
+  } else {
+    deleteConfirmRefs.delete(id)
+  }
+}
+
+function requestRowDelete(id: string | number): void {
+  confirmingDeleteId.value = id
+  void nextTick(() => {
+    deleteConfirmRefs.get(id)?.focus()
+  })
+}
+
+function cancelRowDelete(id: string | number): void {
+  confirmingDeleteId.value = null
+  void nextTick(() => {
+    deleteTriggerRefs.get(id)?.focus()
+  })
+}
+
 function requestDrawerDelete(): void {
   confirmingDrawerDelete.value = true
   void nextTick(() => {
@@ -457,6 +490,8 @@ watch(
 onBeforeUnmount(() => {
   detailAbortController?.abort()
   detailAbortController = null
+  deleteTriggerRefs.clear()
+  deleteConfirmRefs.clear()
   detachListeners()
 })
 </script>
@@ -594,6 +629,7 @@ onBeforeUnmount(() => {
 
                   <template v-if="confirmingDeleteId === invoice.id">
                     <button
+                      :ref="(el) => setDeleteConfirmRef(invoice.id, el)"
                       type="button"
                       :disabled="deletingId === invoice.id"
                       :aria-label="`Confirm delete invoice ${invoice.invoice_number}`"
@@ -606,17 +642,18 @@ onBeforeUnmount(() => {
                       type="button"
                       :aria-label="`Cancel delete invoice ${invoice.invoice_number}`"
                       class="ocr-focus-ring rounded-md px-1.5 py-1 text-xs text-slate-600 hover:underline dark:text-slate-300"
-                      @click="confirmingDeleteId = null"
+                      @click="cancelRowDelete(invoice.id)"
                     >
                       Cancel
                     </button>
                   </template>
                   <button
                     v-else
+                    :ref="(el) => setDeleteTriggerRef(invoice.id, el)"
                     type="button"
                     :aria-label="`Delete invoice ${invoice.invoice_number}`"
                     class="ocr-focus-ring rounded-md px-2 py-1 text-xs font-medium text-red-700 hover:bg-red-50 dark:text-red-300 dark:hover:bg-red-950/50"
-                    @click="confirmingDeleteId = invoice.id"
+                    @click="requestRowDelete(invoice.id)"
                   >
                     Delete
                   </button>
@@ -755,7 +792,7 @@ onBeforeUnmount(() => {
                       :class="
                         activeProvenanceField === item.field
                           ? 'border-teal-700 bg-teal-50/70 dark:border-teal-400 dark:bg-teal-950/60'
-                          : 'border-(--demo-border) bg-(--demo-surface-inset) hover:bg-(--demo-surface)'
+                          : 'border-(--demo-control-border) bg-(--demo-surface-inset) hover:bg-(--demo-surface)'
                       "
                       @click="activeProvenanceField = item.field"
                     >

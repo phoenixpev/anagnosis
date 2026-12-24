@@ -13,8 +13,8 @@ use Phoenixpev\Anagnosis\Exceptions\OcrException;
 /**
  * Registry of configured and runtime-registered OcrTarget definitions.
  *
- * Keeps class-string and factory definitions separate from explicit runtime instances
- * so container-resolved targets remain safe under Octane.
+ * Keeps class-string and factory definitions separate from explicitly registered instances
+ * so container-resolved targets are always resolved fresh and remain safe under Octane.
  *
  * @api
  */
@@ -143,12 +143,13 @@ final class OcrTargetRegistry
     }
 
     /**
-     * Clear explicit runtime target instances while preserving class-string and factory definitions.
+     * Retain registered target definitions and boot-time instances across Octane flush cycles.
+     *
+     * Class-string and factory definitions are never cached and are always resolved fresh per
+     * lookup, while explicitly registered instances (such as inline OcrTarget::make() definitions)
+     * persist for the lifetime of the registry.
      */
-    public function flush(): void
-    {
-        $this->instances = [];
-    }
+    public function flush(): void {}
 
     /**
      * Return allowlisted capability summaries for GET /ocr/capabilities.
