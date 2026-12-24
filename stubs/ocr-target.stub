@@ -1,0 +1,22 @@
+<?php
+
+declare(strict_types=1);
+
+namespace {{ namespace }};
+
+use Phoenixpev\Anagnosis\Targets\OcrField;
+use Phoenixpev\Anagnosis\Targets\OcrTarget;
+
+final class {{ class }} extends OcrTarget
+{
+    protected function configure(): void
+    {
+        $this
+            ->label('{{ label }}')
+            // ->model(\App\Models\Record::class)
+            ->summaryColumn('reference')
+            ->fields([
+                OcrField::make('reference', 'string')->label('Reference')->required(),
+            ]);
+    }
+}

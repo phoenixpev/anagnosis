@@ -1,0 +1,155 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Phoenixpev\Anagnosis\Http\Controllers;
+
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Http\Response;
+use Illuminate\Routing\Controller;
+use Phoenixpev\Anagnosis\Actions\CreateScanAction;
+use Phoenixpev\Anagnosis\Actions\DeleteScanAction;
+use Phoenixpev\Anagnosis\Actions\ExportScanAction;
+use Phoenixpev\Anagnosis\Actions\GetScanAction;
+use Phoenixpev\Anagnosis\Actions\PatchTextLayerAction;
+use Phoenixpev\Anagnosis\Actions\PreprocessPreviewAction;
+use Phoenixpev\Anagnosis\Actions\RedactScanAction;
+use Phoenixpev\Anagnosis\Exceptions\OcrException;
+use Phoenixpev\Anagnosis\Http\Requests\PatchTextLayerRequest;
+use Phoenixpev\Anagnosis\Http\Requests\PreprocessPreviewRequest;
+use Phoenixpev\Anagnosis\Http\Requests\RedactScanRequest;
+use Phoenixpev\Anagnosis\Http\Requests\StoreScanRequest;
+use Phoenixpev\Anagnosis\Http\Resources\ScanResource;
+
+final class ScanController extends Controller
+{
+    public function store(StoreScanRequest $request, CreateScanAction $action): JsonResponse
+    {
+        try {
+            $sessionId = $request->hasSession() ? $request->session()->getId() : null;
+            $outcome = $action->execute(
+                params: $request->validated(),
+                user: $request->user(),
+                sessionId: $sessionId,
+                ipAddress: $request->ip(),
+            );
+        } catch (OcrException $e) {
+            return response()->json($e->toArray(), $e->httpStatus);
+        }
+
+        return (new ScanResource($outcome['payload']))
+            ->response()
+            ->setStatusCode($outcome['http_status']);
+    }
+
+    public function show(Request $request, string $scan, GetScanAction $action): JsonResponse
+    {
+        /** @var array<string, mixed>|null $meta */
+        $meta = $request->attributes->get('ocr_scan_meta');
+
+        try {
+            $payload = $action->execute($scan, is_array($meta) ? $meta : null);
+        } catch (OcrException $e) {
+            return response()->json($e->toArray(), $e->httpStatus);
+        }
+
+        return (new ScanResource($payload))->response();
+    }
+
+    public function destroy(string $scan, DeleteScanAction $action): JsonResponse
+    {
+        $action->execute($scan);
+
+        return response()->json(['deleted' => true, 'scan_id' => $scan]);
+    }
+
+    public function preprocessPreview(
+        PreprocessPreviewRequest $request,
+        string $scan,
+        PreprocessPreviewAction $action,
+    ): JsonResponse {
+        $validated = $request->validated();
+        $page = is_int($validated['page'] ?? null) ? $validated['page'] : 1;
+        $profile = is_string($validated['profile'] ?? null) ? $validated['profile'] : null;
+
+        /** @var array<string, mixed> $overrides */
+        $overrides = is_array($validated['overrides'] ?? null) ? $validated['overrides'] : [];
+        foreach (['rotate', 'rotation', 'crop', 'corners', 'quad', 'deskew', 'deskew_angle', 'contrast', 'grayscale', 'sharpen', 'dpi'] as $key) {
+            if (array_key_exists($key, $validated)) {
+                $overrides[$key] = $validated[$key];
+            }
+        }
+
+        try {
+            $payload = $action->execute($scan, $page, $profile, $overrides);
+        } catch (OcrException $e) {
+            return response()->json($e->toArray(), $e->httpStatus);
+        }
+
+        return response()->json($payload);
+    }
+
+    public function redact(
+        RedactScanRequest $request,
+        string $scan,
+        RedactScanAction $action,
+    ): JsonResponse {
+        $rawBoxes = $request->validated('boxes');
+        /** @var list<array<string, mixed>> $boxes */
+        $boxes = is_array($rawBoxes) ? array_values(array_filter($rawBoxes, 'is_array')) : [];
+
+        try {
+            $payload = $action->execute(
+                scanId: $scan,
+                boxes: $boxes,
+                user: $request->user(),
+                ipAddress: $request->ip(),
+            );
+        } catch (OcrException $e) {
+            return response()->json($e->toArray(), $e->httpStatus);
+        }
+
+        return response()->json($payload);
+    }
+
+    public function patchTextLayer(
+        PatchTextLayerRequest $request,
+        string $scan,
+        PatchTextLayerAction $action,
+    ): JsonResponse {
+        $validated = $request->validated();
+        $rawPages = $validated['pages'] ?? [];
+        /** @var list<array<string, mixed>> $pages */
+        $pages = is_array($rawPages) ? array_values(array_filter($rawPages, 'is_array')) : [];
+        $text = is_string($validated['text'] ?? null) ? $validated['text'] : null;
+        $dpi = is_int($validated['dpi'] ?? null) ? $validated['dpi'] : 300;
+
+        try {
+            $payload = $action->execute($scan, $pages, $text, $dpi);
+        } catch (OcrException $e) {
+            return response()->json($e->toArray(), $e->httpStatus);
+        }
+
+        return response()->json($payload);
+    }
+
+    public function export(string $scan, string $format, ExportScanAction $action): Response|JsonResponse
+    {
+        try {
+            $artifact = $action->execute($scan, $format);
+        } catch (OcrException $e) {
+            return response()->json($e->toArray(), $e->httpStatus);
+        }
+
+        $headers = [
+            ...$artifact->headers,
+            'Content-Type' => $artifact->mimeType,
+            'Content-Disposition' => $artifact->headers['Content-Disposition'] ?? 'attachment; filename="'.$artifact->filename.'"',
+            'X-Content-Type-Options' => 'nosniff',
+            'Cache-Control' => 'private, no-store, max-age=0',
+        ];
+
+        return response($artifact->contents, 200, $headers);
+    }
+}

@@ -34,7 +34,7 @@ final readonly class OcrDocumentInput
         ?string $mimeType = null,
         ?string $pdfPassword = null,
     ): self {
-        if (! is_file($path) || ! is_readable($path)) {
+        if (! self::isReadableFile($path)) {
             throw new \InvalidArgumentException("Document path '{$path}' does not exist or is not readable.");
         }
 
@@ -56,6 +56,26 @@ final readonly class OcrDocumentInput
             sizeBytes: is_int($size) ? $size : 0,
             pdfPassword: $pdfPassword,
         );
+    }
+
+    private static function isReadableFile(string $path): bool
+    {
+        if (! is_file($path)) {
+            return false;
+        }
+
+        if (PHP_OS_FAMILY !== 'Windows') {
+            return is_readable($path);
+        }
+
+        $handle = @fopen($path, 'rb');
+        if ($handle === false) {
+            return false;
+        }
+
+        fclose($handle);
+
+        return true;
     }
 
     /**
