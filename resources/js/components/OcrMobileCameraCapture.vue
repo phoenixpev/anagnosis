@@ -447,7 +447,7 @@ async function handleCapture(): Promise<void> {
             rankScore > bestRankScore ||
             (rankScore === bestRankScore && frameMetrics.glare_ratio < bestGlare)
           ) {
-            const previousBest = bestCanvas;
+            const previousBest: HTMLCanvasElement | null = bestCanvas;
             bestCanvas = scratchCanvas;
             scratchCanvas = previousBest;
             bestIndex = evaluatedCount;

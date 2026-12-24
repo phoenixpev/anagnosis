@@ -85,7 +85,10 @@ const compareDrawerOpen = shallowRef<boolean>(false);
 const selectedCompareProviders = shallowRef<string[]>([]);
 const selectedCompareActionKey = shallowRef<string>('');
 const compareConsents = ref<Record<string, AiConsentPayload>>({});
-const pendingCompareConsentRow = shallowRef<AiCompareResultRow | null>(null);
+type PendingCompareConsentRow = Readonly<
+  Pick<AiCompareResultRow, 'provider' | 'locality' | 'consent_policy_hash'>
+>;
+const pendingCompareConsentRow = shallowRef<PendingCompareConsentRow | null>(null);
 let compareActionInitialized = false;
 
 const MAX_COMPARE_PROVIDERS = 5 as const;
@@ -532,7 +535,7 @@ function announceCompareOutcome(rows: readonly AiCompareResultRow[]): void {
   streamStatusAnnouncement.value = formatTranslation(template, { count: rows.length });
 }
 
-function openCompareConsentModal(row: AiCompareResultRow): void {
+function openCompareConsentModal(row: PendingCompareConsentRow): void {
   if (!row.consent_policy_hash) {
     return;
   }
