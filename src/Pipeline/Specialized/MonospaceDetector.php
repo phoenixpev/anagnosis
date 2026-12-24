@@ -90,7 +90,6 @@ final class MonospaceDetector
     }
 
     /**
-     * @param  \GdImage|null  $image
      * @return array{is_monospace: bool, cv: float, avg_char_width: float, sample_count: int}
      */
     private function analyzeLineWithImage(
