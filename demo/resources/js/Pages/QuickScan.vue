@@ -1598,7 +1598,6 @@ onBeforeUnmount(() => {
             <button
               type="button"
               :disabled="!activeScan || exportingFormat !== null"
-              :aria-label="`Export ${opt.label} (.${opt.extension})`"
               class="ocr-focus-ring inline-flex min-h-7 items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-60"
               :class="
                 opt.tier === 'v2.0'
@@ -1607,8 +1606,10 @@ onBeforeUnmount(() => {
               "
               @click="handleExport(opt.format)"
             >
+              <span class="sr-only">Export </span>
               <span class="font-mono font-semibold">{{ opt.format }}</span>
               <span class="opacity-85">{{ opt.tier }}</span>
+              <span class="sr-only"> ({{ opt.label }}, .{{ opt.extension }})</span>
             </button>
           </li>
         </ul>
