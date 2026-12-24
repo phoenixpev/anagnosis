@@ -2,20 +2,28 @@
 
 declare(strict_types=1);
 
+use Illuminate\Auth\Middleware\Authenticate;
+use Illuminate\Auth\Middleware\EnsureEmailIsVerified;
 use Illuminate\Support\Facades\Route;
 use Phoenixpev\Anagnosis\Http\Controllers\AiAssistController;
+use Phoenixpev\Anagnosis\Http\Controllers\AiCompareController;
 use Phoenixpev\Anagnosis\Http\Controllers\AuditLogController;
 use Phoenixpev\Anagnosis\Http\Controllers\BatchController;
 use Phoenixpev\Anagnosis\Http\Controllers\CapabilitiesController;
 use Phoenixpev\Anagnosis\Http\Controllers\ChunkedUploadController;
 use Phoenixpev\Anagnosis\Http\Controllers\DossierController;
+use Phoenixpev\Anagnosis\Http\Controllers\DropLinkController;
 use Phoenixpev\Anagnosis\Http\Controllers\ExtractionController;
+use Phoenixpev\Anagnosis\Http\Controllers\FigureController;
+use Phoenixpev\Anagnosis\Http\Controllers\FourEyesController;
 use Phoenixpev\Anagnosis\Http\Controllers\GdprController;
+use Phoenixpev\Anagnosis\Http\Controllers\HandoffController;
 use Phoenixpev\Anagnosis\Http\Controllers\PreviewController;
 use Phoenixpev\Anagnosis\Http\Controllers\SavedPromptController;
 use Phoenixpev\Anagnosis\Http\Controllers\ScanController;
 use Phoenixpev\Anagnosis\Http\Controllers\TargetController;
 use Phoenixpev\Anagnosis\Http\Controllers\TemplateController;
+use Phoenixpev\Anagnosis\Http\Controllers\TemplateLearnController;
 use Phoenixpev\Anagnosis\Http\Controllers\TemplateVariantController;
 use Phoenixpev\Anagnosis\Http\Controllers\TemplateWorkflowController;
 use Phoenixpev\Anagnosis\Http\Middleware\EnsureAiProviderActive;
@@ -23,7 +31,7 @@ use Phoenixpev\Anagnosis\Http\Middleware\VerifyScanOwnership;
 
 /*
 |--------------------------------------------------------------------------
-| Anagnosis OCR Web Routes (v1.0 + v1.1 Power Workflows)
+| Anagnosis OCR Web Routes (v1.0 + v1.1 + v2.0)
 |--------------------------------------------------------------------------
 */
 
@@ -68,6 +76,10 @@ Route::get('/scans/{scan}/redacted-preview', [PreviewController::class, 'redacte
     ->middleware(['signed', VerifyScanOwnership::class])
     ->name('ocr.scans.redacted_preview');
 
+Route::get('/scans/{scan}/figures/{figure}', [FigureController::class, 'show'])
+    ->middleware(['signed', VerifyScanOwnership::class])
+    ->name('ocr.scans.figures.show');
+
 Route::post('/scans/{scan}/preprocess-preview', [ScanController::class, 'preprocessPreview'])
     ->middleware(['throttle:ocr', VerifyScanOwnership::class])
     ->name('ocr.scans.preprocess_preview');
@@ -108,6 +120,10 @@ if ($registerAiRoutes) {
     Route::post('/templates/draft', [TemplateWorkflowController::class, 'draft'])
         ->middleware(['throttle:ocr', EnsureAiProviderActive::class])
         ->name('ocr.templates.draft');
+
+    Route::post('/ai/compare', [AiCompareController::class, 'compare'])
+        ->middleware(['throttle:ocr', EnsureAiProviderActive::class])
+        ->name('ocr.ai.compare');
 
     Route::get('/ai/prompts', [SavedPromptController::class, 'index'])
         ->middleware(EnsureAiProviderActive::class)
@@ -158,6 +174,9 @@ Route::post('/templates', [TemplateController::class, 'store'])
 Route::post('/templates/{template}/simulate', [TemplateWorkflowController::class, 'simulate'])
     ->middleware('throttle:ocr')
     ->name('ocr.templates.simulate');
+
+Route::post('/templates/{template}/learn', [TemplateLearnController::class, 'learn'])
+    ->name('ocr.templates.learn');
 
 Route::get('/templates/{template}/drift', [TemplateWorkflowController::class, 'drift'])
     ->name('ocr.templates.drift');
@@ -217,6 +236,15 @@ Route::delete('/extractions/{extraction}', [ExtractionController::class, 'destro
 Route::post('/extractions/{extraction}/approve', [ExtractionController::class, 'approve'])
     ->name('ocr.extractions.approve');
 
+Route::post('/extractions/{extraction}/request-approval', [FourEyesController::class, 'requestApproval'])
+    ->name('ocr.extractions.request_approval');
+
+Route::post('/extractions/{extraction}/four-eyes/approve', [FourEyesController::class, 'approve'])
+    ->name('ocr.extractions.four_eyes.approve');
+
+Route::post('/extractions/{extraction}/four-eyes/reject', [FourEyesController::class, 'reject'])
+    ->name('ocr.extractions.four_eyes.reject');
+
 Route::post('/extractions/{extraction}/notes', [ExtractionController::class, 'addNote'])
     ->name('ocr.extractions.notes.store');
 
@@ -248,3 +276,51 @@ Route::post('/gdpr/erase', [GdprController::class, 'erase'])
 
 Route::get('/audit-logs', [AuditLogController::class, 'index'])
     ->name('ocr.audit_logs.index');
+
+Route::post('/handoff', [HandoffController::class, 'store'])
+    ->middleware('throttle:ocr')
+    ->name('ocr.handoff.store');
+
+Route::post('/drop-links', [DropLinkController::class, 'store'])
+    ->middleware('throttle:ocr')
+    ->name('ocr.drop_links.store');
+
+$configuredMiddleware = config('ocr.routes.middleware', []);
+$configuredAuthMiddleware = is_array($configuredMiddleware)
+    ? array_values(array_filter(
+        $configuredMiddleware,
+        static fn (mixed $middleware): bool => is_string($middleware)
+            && ($middleware === 'auth' || str_starts_with($middleware, 'auth:') || str_starts_with($middleware, 'auth.') || $middleware === 'verified'),
+    ))
+    : [];
+
+$publicAuthMiddleware = array_values(array_unique([
+    'auth',
+    'auth:sanctum',
+    'auth.basic',
+    Authenticate::class,
+    'verified',
+    EnsureEmailIsVerified::class,
+    ...$configuredAuthMiddleware,
+]));
+
+// Guest signed handoff & drop-link endpoints sit outside auth middleware, gated by signed + throttle:ocr.
+Route::get('/handoff/{token}', [HandoffController::class, 'show'])
+    ->middleware(['signed', 'throttle:ocr'])
+    ->withoutMiddleware($publicAuthMiddleware)
+    ->name('ocr.handoff.show');
+
+Route::post('/handoff/{token}', [HandoffController::class, 'upload'])
+    ->middleware(['signed', 'throttle:ocr'])
+    ->withoutMiddleware($publicAuthMiddleware)
+    ->name('ocr.handoff.upload');
+
+Route::get('/drop/{token}', [DropLinkController::class, 'show'])
+    ->middleware(['signed', 'throttle:ocr'])
+    ->withoutMiddleware($publicAuthMiddleware)
+    ->name('ocr.drop.show');
+
+Route::post('/drop/{token}', [DropLinkController::class, 'upload'])
+    ->middleware(['signed', 'throttle:ocr'])
+    ->withoutMiddleware($publicAuthMiddleware)
+    ->name('ocr.drop.upload');

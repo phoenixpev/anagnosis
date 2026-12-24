@@ -16,6 +16,7 @@ use Phoenixpev\Anagnosis\Ai\Privacy\AiConsentValidator;
 use Phoenixpev\Anagnosis\Ai\Privacy\AuditLogger;
 use Phoenixpev\Anagnosis\Ai\Privacy\SensitivePayloadStripper;
 use Phoenixpev\Anagnosis\Ai\Providers\AnthropicProvider;
+use Phoenixpev\Anagnosis\Ai\Providers\BrowserPromptApiProvider;
 use Phoenixpev\Anagnosis\Ai\Providers\FakeAiProvider;
 use Phoenixpev\Anagnosis\Ai\Providers\GeminiProvider;
 use Phoenixpev\Anagnosis\Ai\Providers\LaravelAiBridgeProvider;
@@ -158,6 +159,7 @@ final class OcrAiManager
             'gemini' => new GeminiProvider($providerConfig, $key),
             'openai_compatible' => new OpenAiCompatibleProvider($providerConfig, $key),
             'ollama' => new OllamaProvider($providerConfig, $key),
+            'browser' => new BrowserPromptApiProvider($providerConfig, $key),
             'laravel_ai_bridge' => new LaravelAiBridgeProvider($providerConfig, $key),
             'fake' => new FakeAiProvider($providerConfig, $key),
             default => throw new OcrException(

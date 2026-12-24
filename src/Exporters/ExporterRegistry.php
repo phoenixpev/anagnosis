@@ -87,7 +87,15 @@ final class ExporterRegistry
             new JsonExporter,
             new CsvExporter,
             new TsvExporter,
+            new XlsxExporter,
             new PdfExporter,
+            new PdfaExporter,
+            new HocrExporter,
+            new AltoExporter,
+            new PageXmlExporter,
+            new VcfExporter,
+            new IcsExporter,
+            new AuditPdfExporter,
         ];
 
         foreach ($builtIns as $exporter) {
