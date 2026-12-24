@@ -18,9 +18,12 @@ import type { ComputedRef, DeepReadonly, MaybeRef, Ref } from 'vue';
 import type {
   AiAssistRequest,
   AiCapabilities,
+  AiCompareResultRow,
+  AiConsentPayload,
   AiDoneEventData,
   AiGroundingEntry,
   AiMetaEventData,
+  BrowserPromptCapabilityDescriptor,
   CapabilitiesPayload,
   ContextScope,
   DiffHunk,
@@ -29,13 +32,18 @@ import type {
   SavedPrompt,
 } from '../types';
 import {
+  completePromptOnDevice,
+  detectBrowserPromptAi,
+  isBrowserPromptAiPresent,
+} from '../utils/browserPromptAi';
+import {
   DEFAULT_OCR_PREFIX,
   isAbortError,
   joinOcrUrl,
   OcrApiError,
   ocrFetchJson,
 } from '../utils/http';
-import { scanPii } from '../utils/piiScanner';
+import { maskPii, scanPii } from '../utils/piiScanner';
 import { parseAiSseEvent, streamSsePost } from '../utils/sseClient';
 
 export interface AiAssistParams {
@@ -87,11 +95,21 @@ export interface UseOcrAiReturn {
   isLoadingPrompts: Readonly<Ref<boolean>>;
   tokenEstimate: ComputedRef<number>;
   estimatedCostUsd: ComputedRef<number>;
+  browserAiAvailable: Readonly<Ref<boolean>>;
+  comparisonResults: DeepReadonly<Ref<AiCompareResultRow[]>>;
+  isComparing: Readonly<Ref<boolean>>;
   lastMeta: DeepReadonly<Ref<AiMetaEventData | null>>;
   lastDone: DeepReadonly<Ref<AiDoneEventData | null>>;
   error: Readonly<Ref<string | null>>;
   setCapabilities: (next: AiCapabilities | null) => void;
   loadCapabilities: () => Promise<AiCapabilities | null>;
+  checkBrowserAi: () => Promise<BrowserPromptCapabilityDescriptor>;
+  compareProviders: (
+    providers: readonly string[],
+    params?: AiAssistParams,
+    consentByProvider?: Readonly<Record<string, AiConsentPayload>>,
+  ) => Promise<AiCompareResultRow[]>;
+  clearComparison: () => void;
   setScope: (nextScope: ContextScope) => void;
   setPseudonymizePii: (enabled: boolean) => void;
   requestAssist: (params: AiAssistParams) => Promise<boolean>;
@@ -128,6 +146,27 @@ function estimateUtf8Tokens(text: string): number {
   return Math.ceil(new TextEncoder().encode(text).length / 4);
 }
 
+function pseudonymizeLocalText(text: string): string {
+  const findings = scanPii(text);
+  if (findings.length === 0) {
+    return text;
+  }
+
+  let output = text;
+  // Replace from end to start so earlier character offsets remain valid.
+  for (let i = findings.length - 1; i >= 0; i -= 1) {
+    const finding = findings[i];
+    if (finding === undefined) {
+      continue;
+    }
+    const rawSlice = output.slice(finding.start_offset, finding.end_offset);
+    const masked = maskPii(finding.type, rawSlice);
+    output = `${output.slice(0, finding.start_offset)}${masked}${output.slice(finding.end_offset)}`;
+  }
+
+  return output;
+}
+
 function buildPolicyConfirmationKey(provider: string | null, policyHash: string | null): string {
   return `${provider ?? ''}::${policyHash ?? ''}`;
 }
@@ -158,6 +197,9 @@ export function useOcrAi(
     options.initialSavedPrompts !== undefined ? [...(toValue(options.initialSavedPrompts) ?? [])] : [],
   );
   const isLoadingPrompts = shallowRef<boolean>(false);
+  const browserAiAvailable = shallowRef<boolean>(false);
+  const comparisonResults = ref<AiCompareResultRow[]>([]);
+  const isComparing = shallowRef<boolean>(false);
   const lastMeta = shallowRef<AiMetaEventData | null>(null);
   const lastMetaScope = shallowRef<ContextScope | null>(null);
   const activeSelectedText = shallowRef<string | null>(null);
@@ -217,13 +259,27 @@ export function useOcrAi(
   let pendingParams: AiAssistParams | null = null;
   let activeController: AbortController | null = null;
   let capabilitiesController: AbortController | null = null;
+  let compareController: AbortController | null = null;
   let promptsLoadController: AbortController | null = null;
   const promptMutationControllers = new Set<AbortController>();
   let streamSeq = 0;
   let capabilitiesSeq = 0;
+  let compareSeq = 0;
   let promptsSeq = 0;
   let activePromptRequests = 0;
   let disposed = false;
+
+  const checkBrowserAi = async (): Promise<BrowserPromptCapabilityDescriptor> => {
+    const descriptor = await detectBrowserPromptAi();
+    if (!disposed) {
+      browserAiAvailable.value = descriptor.available;
+    }
+    return descriptor;
+  };
+
+  if (isBrowserPromptAiPresent()) {
+    void checkBrowserAi();
+  }
 
   const beginPromptRequest = (): void => {
     activePromptRequests += 1;
@@ -537,8 +593,167 @@ export function useOcrAi(
     isStreaming.value = false;
   };
 
+  const clearComparison = (): void => {
+    compareSeq += 1;
+    compareController?.abort();
+    compareController = null;
+    isComparing.value = false;
+    comparisonResults.value = [];
+  };
+
+  const compareProviders = async (
+    providers: readonly string[],
+    params: AiAssistParams = {},
+    consentByProvider: Readonly<Record<string, AiConsentPayload>> = {},
+  ): Promise<AiCompareResultRow[]> => {
+    const activeScanId = toValue(scanId);
+    if (!activeScanId) {
+      error.value = 'No active scan is available for provider comparison.';
+      return [];
+    }
+
+    const seen = new Set<string>();
+    const normalizedProviders: string[] = [];
+    for (const provider of providers) {
+      const trimmed = provider.trim();
+      if (trimmed.length > 0 && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        normalizedProviders.push(trimmed);
+      }
+    }
+
+    if (normalizedProviders.length === 0) {
+      error.value = 'Select at least one AI provider to compare.';
+      return [];
+    }
+
+    compareController?.abort();
+    const seq = ++compareSeq;
+    const controller = new AbortController();
+    compareController = controller;
+    isComparing.value = true;
+    error.value = null;
+
+    const effectiveScope = params.scope ?? scope.value;
+    const effectivePseudonymize = params.pseudonymize_pii ?? pseudonymizePii.value;
+    const selectedExcerpt =
+      params.selected_text ??
+      (options.selectedText !== undefined ? toValue(options.selectedText) : null);
+
+    try {
+      const { data } = await ocrFetchJson<
+        AiCompareResultRow[] | { results?: AiCompareResultRow[]; data?: AiCompareResultRow[] }
+      >(joinOcrUrl(prefix, `/scans/${encodeURIComponent(activeScanId)}/ai/compare`), {
+        method: 'POST',
+        signal: controller.signal,
+        body: JSON.stringify({
+          providers: normalizedProviders,
+          action_key: params.action_key ?? null,
+          prompt: params.prompt ?? null,
+          scope: effectiveScope,
+          selected_text: effectiveScope === 'selected_excerpt' ? selectedExcerpt : null,
+          page_numbers: params.page_numbers ?? [1],
+          target_key: params.target_key ?? null,
+          pseudonymize_pii: effectivePseudonymize,
+          consent_by_provider: consentByProvider,
+        }),
+      });
+
+      if (disposed || seq !== compareSeq) {
+        return [];
+      }
+
+      const rawRows: AiCompareResultRow[] = Array.isArray(data)
+        ? data
+        : Array.isArray(data.results)
+          ? data.results
+          : Array.isArray(data.data)
+            ? data.data
+            : [];
+
+      const enrichedRows: AiCompareResultRow[] = [];
+      for (const row of rawRows) {
+        if (
+          row.provider === 'browser' &&
+          row.status === 'client_only' &&
+          isBrowserPromptAiPresent() &&
+          browserAiAvailable.value
+        ) {
+          const contextText =
+            effectiveScope === 'selected_excerpt'
+              ? (selectedExcerpt ?? '')
+              : (params.ocr_text ?? (options.ocrText !== undefined ? toValue(options.ocrText) : ''));
+          const safeContext = effectivePseudonymize
+            ? pseudonymizeLocalText(contextText)
+            : contextText;
+          const composedPrompt = [params.prompt?.trim() ?? '', safeContext]
+            .filter((part) => part.length > 0)
+            .join('\n\n');
+
+          if (composedPrompt.length > 0) {
+            try {
+              const localResult = await completePromptOnDevice(composedPrompt, {
+                signal: controller.signal,
+              });
+              if (disposed || seq !== compareSeq) {
+                return [];
+              }
+              const inputTokens = estimateUtf8Tokens(composedPrompt);
+              const outputTokens = estimateUtf8Tokens(localResult.content);
+              enrichedRows.push({
+                ...row,
+                locality: 'browser',
+                content: localResult.content,
+                input_tokens: inputTokens,
+                output_tokens: outputTokens,
+                latency_ms: localResult.latency_ms,
+                error: null,
+                error_code: null,
+                http_status: 200,
+                status: 'completed',
+              });
+              continue;
+            } catch (localCause) {
+              if (isAbortError(localCause) || disposed || seq !== compareSeq) {
+                return [];
+              }
+              enrichedRows.push({
+                ...row,
+                status: 'error',
+                error:
+                  localCause instanceof Error
+                    ? localCause.message
+                    : 'On-device browser prompt execution failed.',
+              });
+              continue;
+            }
+          }
+        }
+
+        enrichedRows.push(row);
+      }
+
+      comparisonResults.value = enrichedRows;
+      return enrichedRows;
+    } catch (cause) {
+      if (isAbortError(cause) || disposed || seq !== compareSeq) {
+        return [];
+      }
+      error.value = cause instanceof Error ? cause.message : 'Failed to compare AI providers.';
+      return [];
+    } finally {
+      if (compareController === controller) {
+        compareController = null;
+      }
+      if (seq === compareSeq) {
+        isComparing.value = false;
+      }
+    }
+  };
+
   const resetStream = (): void => {
     cancelStream();
+    clearComparison();
     streamedText.value = '';
     grounding.value = {};
     diffHunks.value = [];
@@ -766,6 +981,9 @@ export function useOcrAi(
     onScopeDispose(() => {
       disposed = true;
       cancelStream();
+      compareSeq += 1;
+      compareController?.abort();
+      compareController = null;
       capabilitiesSeq += 1;
       capabilitiesController?.abort();
       capabilitiesController = null;
@@ -797,11 +1015,17 @@ export function useOcrAi(
     isLoadingPrompts: readonly(isLoadingPrompts),
     tokenEstimate,
     estimatedCostUsd,
+    browserAiAvailable: readonly(browserAiAvailable),
+    comparisonResults: readonly(comparisonResults),
+    isComparing: readonly(isComparing),
     lastMeta: readonly(lastMeta),
     lastDone: readonly(lastDone),
     error: readonly(error),
     setCapabilities,
     loadCapabilities,
+    checkBrowserAi,
+    compareProviders,
+    clearComparison,
     setScope,
     setPseudonymizePii,
     requestAssist,

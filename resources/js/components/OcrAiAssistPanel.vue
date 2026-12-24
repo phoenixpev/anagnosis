@@ -5,6 +5,7 @@ import type { AiAssistParams } from '../composables/useOcrAi';
 import type {
   AiActionDescriptor,
   AiCapabilities,
+  AiCompareResultRow,
   ContextScope,
   DiffHunk,
   PiiFinding,
@@ -53,6 +54,7 @@ const scopeId = useId();
 const pseudoId = useId();
 const savedPromptSelectId = useId();
 const promptLabelId = useId();
+const compareTitleId = useId();
 const savedPromptSelectRef = useTemplateRef<HTMLSelectElement>('savedPromptSelectEl');
 
 const t = computed(() => resolveTranslations(translations));
@@ -74,6 +76,8 @@ const selectedScope = shallowRef<ContextScope>('text_only');
 const pseudonymizeToggle = shallowRef<boolean>(false);
 const lastRequestParams = shallowRef<AiAssistParams | null>(null);
 const streamStatusAnnouncement = shallowRef<string>('');
+const compareDrawerOpen = shallowRef<boolean>(false);
+const selectedCompareProviders = shallowRef<string[]>([]);
 
 watch(
   () => diffHunks,
@@ -124,6 +128,34 @@ onMounted(() => {
     });
   }
 });
+
+watch(
+  () => localCapabilities.value?.providers,
+  (providers) => {
+    if (Array.isArray(providers) && providers.length > 0 && selectedCompareProviders.value.length === 0) {
+      selectedCompareProviders.value = [...providers];
+    }
+  },
+  { immediate: true },
+);
+
+const configuredProviders = computed<string[]>(
+  () => localCapabilities.value?.providers ?? [],
+);
+
+const showCompareTrigger = computed<boolean>(
+  () =>
+    configuredProviders.value.length > 1 ||
+    ai.comparisonResults.value.length > 0 ||
+    ai.isComparing.value,
+);
+
+const showCompareDrawer = computed<boolean>(
+  () =>
+    compareDrawerOpen.value ||
+    ai.isComparing.value ||
+    ai.comparisonResults.value.length > 0,
+);
 
 const registeredActions = computed<AiActionDescriptor[]>(
   () => localCapabilities.value?.actions ?? [],
@@ -363,6 +395,126 @@ function handleDiscardDraft(): void {
   ai.resetStream();
   streamStatusAnnouncement.value = 'AI draft discarded.';
 }
+
+function toggleCompareDrawer(): void {
+  compareDrawerOpen.value = !compareDrawerOpen.value;
+  if (compareDrawerOpen.value && selectedCompareProviders.value.length === 0) {
+    selectedCompareProviders.value = [...configuredProviders.value];
+  }
+}
+
+function closeCompareDrawer(): void {
+  compareDrawerOpen.value = false;
+  ai.clearComparison();
+  streamStatusAnnouncement.value = 'Provider comparison closed.';
+}
+
+function isProviderSelectedForCompare(providerKey: string): boolean {
+  return selectedCompareProviders.value.includes(providerKey);
+}
+
+function onCompareProviderToggle(providerKey: string, event: Event): void {
+  const target = event.target;
+  if (!(target instanceof HTMLInputElement)) {
+    return;
+  }
+
+  if (target.checked) {
+    if (!selectedCompareProviders.value.includes(providerKey)) {
+      selectedCompareProviders.value = [...selectedCompareProviders.value, providerKey];
+    }
+  } else {
+    selectedCompareProviders.value = selectedCompareProviders.value.filter(
+      (entry) => entry !== providerKey,
+    );
+  }
+}
+
+async function handleRunCompare(): Promise<void> {
+  if (selectedCompareProviders.value.length === 0 || !scanId) {
+    return;
+  }
+
+  compareDrawerOpen.value = true;
+  streamStatusAnnouncement.value = t.value.ai.comparing;
+  const rows = await ai.compareProviders(selectedCompareProviders.value, {
+    prompt: promptInput.value.trim().length > 0 ? promptInput.value.trim() : null,
+    scope: selectedScope.value,
+    selected_text: selectedScope.value === 'selected_excerpt' ? selectedText : null,
+    page_numbers: [activePage],
+    target_key: targetKey,
+    pseudonymize_pii: pseudonymizeToggle.value,
+    ocr_text: ocrText,
+  });
+  streamStatusAnnouncement.value =
+    rows.length > 0
+      ? `Comparison completed for ${rows.length} provider${rows.length === 1 ? '' : 's'}.`
+      : 'Comparison returned no results.';
+}
+
+function compareStatusLabel(row: Pick<AiCompareResultRow, 'status'>): string {
+  switch (row.status) {
+    case 'completed':
+      return t.value.ai.compare_completed;
+    case 'consent_required':
+      return t.value.ai.compare_consent_required;
+    case 'client_only':
+      return t.value.ai.compare_client_only;
+    case 'forbidden':
+      return t.value.ai.compare_forbidden;
+    case 'unavailable':
+      return t.value.ai.compare_unavailable;
+    case 'error':
+    default:
+      return t.value.ai.compare_error;
+  }
+}
+
+function compareStatusClass(row: Pick<AiCompareResultRow, 'status'>): string {
+  switch (row.status) {
+    case 'completed':
+      return 'ocr-confidence-high';
+    case 'consent_required':
+    case 'client_only':
+      return 'ocr-severity-warning';
+    case 'forbidden':
+    case 'unavailable':
+    case 'error':
+    default:
+      return 'ocr-severity-error';
+  }
+}
+
+function formatCompareLatency(latencyMs: number): string {
+  return formatTranslation(t.value.ai.compare_latency, {
+    ms: Number.isFinite(latencyMs) ? Math.round(latencyMs) : 0,
+  });
+}
+
+function formatCompareTokens(
+  row: Pick<AiCompareResultRow, 'input_tokens' | 'output_tokens'>,
+): string | null {
+  if (row.input_tokens === null && row.output_tokens === null) {
+    return null;
+  }
+  return formatTranslation(t.value.ai.compare_tokens, {
+    in: row.input_tokens ?? 0,
+    out: row.output_tokens ?? 0,
+  });
+}
+
+function formatStrippedFields(fields: readonly string[]): string {
+  return formatTranslation(t.value.ai.compare_stripped, {
+    fields: fields.join(', '),
+  });
+}
+
+function handleApplyCompareContent(content: string | null): void {
+  if (content !== null && content.length > 0) {
+    emit('apply-text', content);
+    streamStatusAnnouncement.value = 'Applied comparison result.';
+  }
+}
 </script>
 
 <template>
@@ -382,10 +534,30 @@ function handleDiscardDraft(): void {
         </span>
       </div>
 
-      <OcrPrivacyBadge
-        :privacy-profile="ai.privacyProfile.value"
-        :translations="translations"
-      />
+      <div class="ocr-ai-header-badges">
+        <span
+          v-if="ai.browserAiAvailable.value"
+          class="ocr-pill ocr-locality-browser"
+        >
+          {{ t.ai.compare_browser_ready }}
+        </span>
+
+        <button
+          v-if="showCompareTrigger"
+          type="button"
+          class="ocr-btn ocr-btn-sm ocr-focus-ring"
+          :class="{ 'ocr-btn-active': showCompareDrawer }"
+          :aria-expanded="showCompareDrawer"
+          @click="toggleCompareDrawer"
+        >
+          {{ t.ai.compare_button }}
+        </button>
+
+        <OcrPrivacyBadge
+          :privacy-profile="ai.privacyProfile.value"
+          :translations="translations"
+        />
+      </div>
     </header>
 
     <!-- PII summary bar -->
@@ -743,6 +915,114 @@ function handleDiscardDraft(): void {
       </ul>
     </div>
 
+    <!-- Side-by-side multi-provider comparison drawer -->
+    <section
+      v-if="showCompareDrawer"
+      class="ocr-panel-muted ocr-ai-compare-drawer"
+      :aria-labelledby="compareTitleId"
+    >
+      <div class="ocr-ai-compare-header">
+        <h4 :id="compareTitleId" class="ocr-ai-compare-title">
+          {{ t.ai.compare_title }}
+        </h4>
+
+        <div class="ocr-ai-compare-header-actions">
+          <button
+            type="button"
+            class="ocr-btn ocr-btn-primary ocr-btn-sm ocr-focus-ring"
+            :disabled="ai.isComparing.value || !scanId || selectedCompareProviders.length === 0"
+            @click="handleRunCompare"
+          >
+            {{ ai.isComparing.value ? t.ai.comparing : t.ai.compare_run }}
+          </button>
+
+          <button
+            type="button"
+            class="ocr-btn ocr-btn-ghost ocr-btn-sm ocr-focus-ring"
+            @click="closeCompareDrawer"
+          >
+            {{ t.ai.compare_close }}
+          </button>
+        </div>
+      </div>
+
+      <fieldset v-if="configuredProviders.length > 0" class="ocr-ai-compare-fieldset">
+        <legend class="ocr-sr-only">{{ t.ai.compare_select_providers }}</legend>
+        <label
+          v-for="providerKey in configuredProviders"
+          :key="providerKey"
+          class="ocr-ai-compare-option"
+        >
+          <input
+            type="checkbox"
+            class="ocr-ai-checkbox ocr-focus-ring"
+            :checked="isProviderSelectedForCompare(providerKey)"
+            :disabled="ai.isComparing.value"
+            @change="onCompareProviderToggle(providerKey, $event)"
+          />
+          <span class="ocr-mono">{{ providerKey }}</span>
+        </label>
+      </fieldset>
+
+      <p
+        v-if="!ai.isComparing.value && ai.comparisonResults.value.length === 0"
+        class="ocr-muted ocr-ai-compare-empty"
+      >
+        {{ t.ai.compare_empty }}
+      </p>
+
+      <div v-else-if="ai.comparisonResults.value.length > 0" class="ocr-compare-grid">
+        <article
+          v-for="row in ai.comparisonResults.value"
+          :key="row.provider"
+          class="ocr-compare-card ocr-ai-compare-card"
+        >
+          <header class="ocr-ai-compare-card-header">
+            <strong class="ocr-mono ocr-ai-compare-provider">{{ row.provider }}</strong>
+            <OcrPrivacyBadge
+              v-if="row.locality"
+              :driver-locality="row.locality"
+              :compact="true"
+              :translations="translations"
+            />
+          </header>
+
+          <div class="ocr-ai-compare-meta ocr-tabular">
+            <span class="ocr-pill" :class="compareStatusClass(row)">
+              {{ compareStatusLabel(row) }}
+            </span>
+            <span class="ocr-subtle">{{ formatCompareLatency(row.latency_ms) }}</span>
+            <span v-if="formatCompareTokens(row)" class="ocr-subtle">
+              {{ formatCompareTokens(row) }}
+            </span>
+          </div>
+
+          <p
+            v-if="row.stripped_sensitive_fields.length > 0"
+            class="ocr-subtle ocr-ai-compare-stripped"
+          >
+            {{ formatStrippedFields(row.stripped_sensitive_fields) }}
+          </p>
+
+          <pre v-if="row.content !== null" class="ocr-ai-stream-pre">{{ row.content }}</pre>
+          <p v-else-if="row.error" class="ocr-banner ocr-severity-error ocr-ai-compare-error" role="alert">
+            {{ row.error }}
+          </p>
+
+          <div v-if="row.status === 'completed' && row.content" class="ocr-ai-compare-card-actions">
+            <button
+              type="button"
+              class="ocr-btn ocr-btn-sm ocr-focus-ring"
+              :aria-label="`${t.ai.compare_apply} ${row.provider}`"
+              @click="handleApplyCompareContent(row.content)"
+            >
+              {{ t.ai.compare_apply }}
+            </button>
+          </div>
+        </article>
+      </div>
+    </section>
+
     <!-- Mandatory Consent Modal -->
     <OcrAiConsentModal
       :open="ai.consentModalOpen.value"
@@ -1049,5 +1329,112 @@ function handleDiscardDraft(): void {
   font-size: 0.75rem;
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+.ocr-ai-header-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.375rem;
+}
+
+.ocr-ai-compare-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 0.625rem;
+  padding: 0.75rem;
+}
+
+.ocr-ai-compare-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.ocr-ai-compare-title {
+  margin: 0;
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--ocr-text);
+}
+
+.ocr-ai-compare-header-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.375rem;
+}
+
+.ocr-ai-compare-fieldset {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.ocr-ai-compare-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  min-height: 1.75rem;
+  padding: 0.1875rem 0.5rem;
+  border: 1px solid var(--ocr-control-border);
+  border-radius: var(--ocr-radius-sm);
+  background-color: var(--ocr-surface);
+  font-size: 0.75rem;
+  cursor: pointer;
+}
+
+.ocr-ai-compare-empty {
+  margin: 0;
+  font-size: 0.8125rem;
+}
+
+.ocr-ai-compare-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.625rem;
+}
+
+.ocr-ai-compare-card-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.375rem;
+}
+
+.ocr-ai-compare-provider {
+  font-size: 0.8125rem;
+  color: var(--ocr-text);
+}
+
+.ocr-ai-compare-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.375rem;
+  font-size: 0.75rem;
+}
+
+.ocr-ai-compare-stripped {
+  margin: 0;
+  font-size: 0.75rem;
+}
+
+.ocr-ai-compare-error {
+  margin: 0;
+  padding: 0.375rem 0.5rem;
+  font-size: 0.75rem;
+}
+
+.ocr-ai-compare-card-actions {
+  display: flex;
+  justify-content: flex-end;
 }
 </style>

@@ -9,6 +9,8 @@ export type {
   AiActionDescriptor,
   AiAssistRequest,
   AiCapabilities,
+  AiCompareResultRow,
+  AiCompareStatus,
   AiConsentPayload,
   AiDeltaEventData,
   AiDiffEventData,
@@ -23,6 +25,12 @@ export type {
   BatchHeartbeatResponse,
   BatchStatus,
   BoundingBox,
+  BrowserPromptAvailability,
+  BrowserPromptCapabilityDescriptor,
+  BrowserPromptResult,
+  CameraCaptureQualityMeta,
+  CameraQualityHint,
+  CameraQualityMetrics,
   CanvasAnalysisMetrics,
   CanvasWorkerRequest,
   CanvasWorkerResponse,
@@ -40,10 +48,14 @@ export type {
   DriftSuggestedPatch,
   DriftZoneReport,
   DriverCapability,
+  DropLinkResponse,
   ExecutionTrace,
   ExportFormat,
   ExtractionStatus,
   ExtractionStrategy,
+  FourEyesAction,
+  FourEyesActionPayload,
+  HandoffLinkResponse,
   ImpactSimulationCounts,
   ImpactSimulationFieldDiff,
   ImpactSimulationFieldStatus,
@@ -75,12 +87,16 @@ export type {
   OcrTranslations,
   OcrWarning,
   OcrWord,
+  OfflineQueueFlushResult,
+  OfflineQueueItem,
+  OfflineQueueItemStatus,
   PageSourceType,
   PaginatedResponse,
   ParsedFieldValue,
   PdfTextLayerMode,
   PiiFinding,
   PiiFindingType,
+  PipelineStageSnapshot,
   PixelRect,
   Point2D,
   PrivacyProfile,
@@ -98,6 +114,7 @@ export type {
   ScanProgress,
   ScanResponse,
   ScanStatus,
+  StylusPointerSample,
   TargetCommitRequest,
   TargetCommitResponse,
   TargetDiffEntry,
@@ -233,6 +250,58 @@ export type {
   ChunkUploadOptions,
 } from './utils/chunkUploader';
 
+export {
+  completePromptOnDevice,
+  detectBrowserPromptAi,
+  isBrowserPromptAiPresent,
+} from './utils/browserPromptAi';
+export type {
+  BrowserPromptCreateOptions,
+  BrowserPromptModelFactory,
+  BrowserPromptOptions,
+  BrowserPromptSession,
+} from './utils/browserPromptAi';
+
+export {
+  DEFAULT_BLUR_VARIANCE_THRESHOLD,
+  DEFAULT_GLARE_LUMINANCE_THRESHOLD,
+  DEFAULT_GLARE_RATIO_THRESHOLD,
+  DEFAULT_LOW_LIGHT_THRESHOLD,
+  estimateGlareRatio,
+  estimateLaplacianVariance,
+  estimateMeanLuminance,
+  evaluateCameraQuality,
+  selectSharpestFrame,
+} from './utils/cameraQuality';
+export type {
+  CameraQualityOptions,
+  SharpestFrameSelection,
+} from './utils/cameraQuality';
+
+export {
+  DEFAULT_OFFLINE_QUEUE_DB_NAME,
+  DEFAULT_OFFLINE_QUEUE_DB_VERSION,
+  DEFAULT_OFFLINE_QUEUE_MAX_ATTEMPTS,
+  DEFAULT_OFFLINE_QUEUE_MAX_ITEMS,
+  DEFAULT_OFFLINE_QUEUE_MAX_TOTAL_BYTES,
+  DEFAULT_OFFLINE_QUEUE_STORE_NAME,
+  DEFAULT_OFFLINE_QUEUE_TTL_MS,
+  clearOfflineCaptures,
+  createOfflineQueue,
+  enqueueOfflineCapture,
+  flushOfflineCaptures,
+  getDefaultOfflineQueue,
+  listOfflineCaptures,
+  removeOfflineCapture,
+} from './utils/pwaOfflineQueue';
+export type {
+  OfflineQueueEnqueueInput,
+  OfflineQueueFlushOptions,
+  OfflineQueueOptions,
+  OfflineQueueStore,
+  OfflineQueueUploader,
+} from './utils/pwaOfflineQueue';
+
 export { analyzeImageData, applyGrayscaleAndContrast } from './workers/canvas.worker';
 
 // Headless Vue 3 composables
@@ -260,6 +329,7 @@ export type {
 export { useOcrCanvas } from './composables/useOcrCanvas';
 export type {
   CanvasHistorySnapshot,
+  PointerSampleInput,
   UseOcrCanvasOptions,
   UseOcrCanvasReturn,
 } from './composables/useOcrCanvas';
@@ -303,3 +373,14 @@ export type {
   UseOcrAiOptions,
   UseOcrAiReturn,
 } from './composables/useOcrAi';
+
+export {
+  DEFAULT_VOICE_RATE,
+  MAX_VOICE_RATE,
+  MIN_VOICE_RATE,
+  useOcrVoiceProofread,
+} from './composables/useOcrVoiceProofread';
+export type {
+  UseOcrVoiceProofreadOptions,
+  UseOcrVoiceProofreadReturn,
+} from './composables/useOcrVoiceProofread';
