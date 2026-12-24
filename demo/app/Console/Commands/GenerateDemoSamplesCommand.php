@@ -12,7 +12,7 @@ final class GenerateDemoSamplesCommand extends Command
 {
     protected $signature = 'demo:generate-samples {--force : Overwrite existing generated sample files}';
 
-    protected $description = 'Generate the 10 deterministic synthetic OCR sample documents under storage/samples/.';
+    protected $description = 'Generate the 11 deterministic OCR sample documents under storage/samples/.';
 
     private int $rngState = 20261224;
 
@@ -48,6 +48,7 @@ final class GenerateDemoSamplesCommand extends Command
             '08-handwritten-note-stub.png' => fn (string $path) => $this->generateHandwrittenNoteStub($path),
             '09-rotated-shipping-label.png' => fn (string $path) => $this->generateRotatedShippingLabel($path),
             '10-acme-invoice-2-tilted.pdf' => fn (string $path) => $this->generateAcmeInvoice2Tilted($path),
+            '11-warped-book-page.jpg' => fn (string $path) => $this->copyBundledSample('11-warped-book-page.jpg', $path),
         ];
 
         $this->rngState = 20261224;
@@ -761,6 +762,19 @@ final class GenerateDemoSamplesCommand extends Command
     {
         if (! imagepng($image, $path, 6)) {
             throw new RuntimeException("Failed to write generated PNG sample: {$path}");
+        }
+    }
+
+    private function copyBundledSample(string $filename, string $targetPath): void
+    {
+        $sourcePath = resource_path('demo-samples'.DIRECTORY_SEPARATOR.$filename);
+
+        if (! is_file($sourcePath)) {
+            throw new RuntimeException("Bundled demo sample not found: {$sourcePath}");
+        }
+
+        if (! copy($sourcePath, $targetPath)) {
+            throw new RuntimeException("Failed to copy bundled demo sample to: {$targetPath}");
         }
     }
 
