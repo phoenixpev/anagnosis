@@ -2,6 +2,9 @@
 
 declare(strict_types=1);
 
+use App\Ocr\Targets\ContactQuickFillTarget;
+use App\Ocr\Targets\InvoiceTarget;
+
 return [
     'default' => env('OCR_DRIVER', 'fixture'),
     'default_profile' => env('OCR_PROFILE', 'balanced'),
@@ -97,7 +100,7 @@ return [
     ],
 
     'templates' => [
-        'store' => env('OCR_TEMPLATE_STORE', 'database'),
+        'store' => env('OCR_TEMPLATE_STORE', 'json_files'),
         'json_path' => env('OCR_TEMPLATES_PATH', resource_path('ocr-templates')),
         'auto_apply_threshold' => 0.85,
         'suggest_threshold' => 0.60,
@@ -107,7 +110,10 @@ return [
     ],
 
     'targets' => [
-        'registry' => [],
+        'registry' => [
+            'invoice' => InvoiceTarget::class,
+            'contact' => ContactQuickFillTarget::class,
+        ],
         'undo_window_seconds' => 300,
         'qa_sampling_rate' => 0.0,
     ],
