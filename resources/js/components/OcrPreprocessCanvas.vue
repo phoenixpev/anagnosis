@@ -10,7 +10,7 @@ import type {
   QuadPoints,
   RedactionBox,
 } from '../types';
-import { autoDewarpBookPage, isIdentityQuad, warpImagePerspective } from '../utils/dewarp';
+import { autoFlattenDocument, isIdentityQuad, warpImagePerspective } from '../utils/dewarp';
 import { clamp, clampBbox, defaultQuadForRect } from '../utils/geometry';
 import { DEFAULT_OCR_PREFIX, OcrApiError, isAbortError, joinOcrUrl, ocrFetchJson } from '../utils/http';
 import { resolveTranslations } from '../utils/i18n';
@@ -633,7 +633,7 @@ function isPreviewNotFoundError(cause: unknown): boolean {
 }
 
 async function applyLocalDewarp(
-  mode: 'auto_book' | 'perspective',
+  mode: 'auto_flatten' | 'perspective',
   signal: AbortSignal,
 ): Promise<string | null> {
   const canvas = canvasRef.value;
@@ -642,8 +642,8 @@ async function applyLocalDewarp(
     return null;
   }
 
-  if (mode === 'auto_book') {
-    const result = await autoDewarpBookPage(canvas, { mimeType: 'image/png' });
+  if (mode === 'auto_flatten') {
+    const result = await autoFlattenDocument(canvas, { mimeType: 'image/png' });
     if (signal.aborted) {
       URL.revokeObjectURL(result.previewUrl);
       return null;
@@ -652,9 +652,15 @@ async function applyLocalDewarp(
     createdObjectUrl = result.previewUrl;
     previewUrl.value = result.previewUrl;
     confidenceDelta.value = null;
-    statusMessage.value = result.applied
-      ? 'Book page curve flattened locally.'
-      : 'Page already appears flat; no vertical warp needed.';
+    if (result.method === 'both') {
+      statusMessage.value = 'Document boundary and curve flattened locally.';
+    } else if (result.method === 'coons_patch') {
+      statusMessage.value = 'Document boundary flattened locally.';
+    } else if (result.method === 'book_curve') {
+      statusMessage.value = 'Book page curve flattened locally.';
+    } else {
+      statusMessage.value = 'Page already appears flat; no warp needed.';
+    }
     return result.previewUrl;
   }
 
@@ -671,16 +677,16 @@ async function applyLocalDewarp(
   return result.previewUrl;
 }
 
-async function handleAutoDewarpBook(): Promise<void> {
+async function handleAutoFlatten(): Promise<void> {
   selectedProfile.value = 'book_page';
-  await runApply('auto_book');
+  await runApply('auto_flatten');
 }
 
 async function handleApply(): Promise<void> {
   await runApply(null);
 }
 
-async function runApply(requestedDewarpMode: 'auto_book' | null): Promise<void> {
+async function runApply(requestedDewarpMode: 'auto_flatten' | null): Promise<void> {
   isApplying.value = true;
   imageError.value = null;
   statusMessage.value = null;
@@ -691,7 +697,7 @@ async function runApply(requestedDewarpMode: 'auto_book' | null): Promise<void> 
 
   let nextPreviewUrl = previewUrl.value;
   let nextDelta: number | null = confidenceDelta.value;
-  const localDewarpMode: 'auto_book' | 'perspective' | null =
+  const localDewarpMode: 'auto_flatten' | 'perspective' | null =
     activeTool.value === 'dewarp'
       ? (requestedDewarpMode ?? (isIdentityQuad(quadPoints.value) ? null : 'perspective'))
       : null;
@@ -1024,9 +1030,9 @@ onBeforeUnmount(() => {
           type="button"
           class="ocr-btn ocr-btn-sm ocr-focus-ring"
           :disabled="isApplying"
-          @click="handleAutoDewarpBook"
+          @click="handleAutoFlatten"
         >
-          Auto-dewarp (book curve)
+          {{ t.viewer.dewarp_auto_flatten }}
         </button>
 
         <button

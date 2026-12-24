@@ -228,6 +228,7 @@ export const DEFAULT_OCR_TRANSLATIONS: ResolvedOcrTranslations = {
     reocr_cancel_drawing: 'Cancel drawing',
     reocr_clear_box: 'Clear box',
     dewarp_toggle: 'Dewarp',
+    dewarp_auto_flatten: 'Auto-flatten',
     dewarp_auto_book: 'Auto-flatten (book curve)',
     dewarp_perspective: '4-corner perspective',
     dewarp_apply: 'Apply perspective',
