@@ -112,14 +112,35 @@ final class ExtractionController extends Controller
     {
         $validated = $request->validate([
             'version_lock' => ['nullable', 'integer', 'min:1'],
+            'mapped_payload' => ['nullable', 'array'],
+            'target_key' => ['nullable', 'string', 'max:120'],
         ]);
 
-        $expectedVersion = is_int($validated['version_lock'] ?? null)
-            ? $validated['version_lock']
-            : (is_numeric($validated['version_lock'] ?? null) ? (int) $validated['version_lock'] : null);
+        $rawVersion = $validated['version_lock'] ?? null;
+        $expectedVersion = is_int($rawVersion)
+            ? $rawVersion
+            : (is_string($rawVersion) && ctype_digit($rawVersion) && (int) $rawVersion >= 1 ? (int) $rawVersion : null);
+
+        $mappedPayload = null;
+        if (is_array($validated['mapped_payload'] ?? null)) {
+            $mappedPayload = [];
+            foreach ($validated['mapped_payload'] as $k => $v) {
+                if (is_string($k)) {
+                    $mappedPayload[$k] = $v;
+                }
+            }
+        }
+
+        $targetKey = is_string($validated['target_key'] ?? null) ? $validated['target_key'] : null;
 
         try {
-            $outcome = $actions->approveAndNext($extraction, $expectedVersion, $request->user());
+            $outcome = $actions->approveAndNext(
+                extractionId: $extraction,
+                expectedVersion: $expectedVersion,
+                user: $request->user(),
+                mappedPayload: $mappedPayload,
+                targetKey: $targetKey,
+            );
         } catch (OcrException $e) {
             return response()->json($e->toArray(), $e->httpStatus);
         }
@@ -164,8 +185,17 @@ final class ExtractionController extends Controller
 
     public function heartbeat(Request $request, string $extraction, ExtractionCrudActions $actions): JsonResponse
     {
+        $validated = $request->validate([
+            'version_lock' => ['nullable', 'integer', 'min:1'],
+        ]);
+
+        $rawVersion = $validated['version_lock'] ?? null;
+        $expectedVersion = is_int($rawVersion)
+            ? $rawVersion
+            : (is_string($rawVersion) && ctype_digit($rawVersion) && (int) $rawVersion >= 1 ? (int) $rawVersion : null);
+
         try {
-            $payload = $actions->lockHeartbeat($extraction, $request->user());
+            $payload = $actions->lockHeartbeat($extraction, $request->user(), $expectedVersion);
         } catch (OcrException $e) {
             return response()->json($e->toArray(), $e->httpStatus);
         }

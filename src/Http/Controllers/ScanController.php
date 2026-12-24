@@ -9,6 +9,7 @@ use Illuminate\Http\Request;
 use Illuminate\Http\Response;
 use Illuminate\Routing\Controller;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Validation\ValidationException;
 use Phoenixpev\Anagnosis\Actions\ApplyTemplateAction;
 use Phoenixpev\Anagnosis\Actions\CreateScanAction;
 use Phoenixpev\Anagnosis\Actions\DeleteScanAction;
@@ -21,7 +22,6 @@ use Phoenixpev\Anagnosis\Actions\RedactScanAction;
 use Phoenixpev\Anagnosis\Actions\ReocrRegionAction;
 use Phoenixpev\Anagnosis\Data\BoundingBox;
 use Phoenixpev\Anagnosis\Exceptions\OcrException;
-use Phoenixpev\Anagnosis\Http\Requests\ApplyTemplateRequest;
 use Phoenixpev\Anagnosis\Http\Requests\PatchTextLayerRequest;
 use Phoenixpev\Anagnosis\Http\Requests\PreprocessPreviewRequest;
 use Phoenixpev\Anagnosis\Http\Requests\RedactPdfRequest;
@@ -179,6 +179,13 @@ final class ScanController extends Controller
         }
 
         $overrides = [];
+        if (is_array($validated['overrides'] ?? null)) {
+            foreach (['driver', 'languages', 'dpi', 'oem', 'psm', 'fixture_key'] as $key) {
+                if (array_key_exists($key, $validated['overrides']) && $validated['overrides'][$key] !== null) {
+                    $overrides[$key] = $validated['overrides'][$key];
+                }
+            }
+        }
         foreach (['driver', 'languages', 'dpi', 'oem', 'psm', 'fixture_key'] as $key) {
             if (array_key_exists($key, $validated) && $validated[$key] !== null) {
                 $overrides[$key] = $validated[$key];
@@ -195,12 +202,24 @@ final class ScanController extends Controller
     }
 
     public function applyTemplate(
-        ApplyTemplateRequest $request,
+        Request $request,
         string $scan,
         ApplyTemplateAction $action,
+        ?string $template = null,
     ): JsonResponse {
-        $validated = $request->validated();
-        $templateId = is_string($validated['template_id'] ?? null) ? $validated['template_id'] : '';
+        $routeTemplateId = $template !== null && trim($template) !== '' ? trim($template) : null;
+        $validated = $request->validate([
+            'template_id' => $routeTemplateId === null ? ['required', 'string', 'max:191'] : ['nullable', 'string', 'max:191'],
+            'context' => ['nullable', 'array'],
+        ]);
+
+        $templateId = $routeTemplateId ?? (is_string($validated['template_id'] ?? null) ? trim($validated['template_id']) : '');
+        if ($templateId === '' || mb_strlen($templateId) > 191) {
+            throw ValidationException::withMessages([
+                'template_id' => ['The template id field must be between 1 and 191 characters.'],
+            ]);
+        }
+
         /** @var array<string, mixed> $context */
         $context = [];
         if (is_array($validated['context'] ?? null)) {
@@ -217,7 +236,7 @@ final class ScanController extends Controller
             return $this->respondWithOcrException($e);
         }
 
-        return response()->json($payload);
+        return (new ScanResource($payload))->response();
     }
 
     public function redactPdf(

@@ -21,7 +21,10 @@ final class WatchCommand extends Command
         {directory : Directory path to watch for incoming documents}
         {--once : Scan the directory once and exit}
         {--interval=5 : Polling interval in seconds when running continuously}
-        {--driver= : OCR driver name (defaults to configured ocr.default)}';
+        {--driver= : OCR driver name (defaults to configured ocr.default)}
+        {--processed-dir= : Optional directory to move successfully ingested files into}
+        {--failed-dir= : Optional directory to move permanently failed files into}
+        {--delete-source : Delete source files after successful ingestion}';
 
     protected $description = 'Watch a folder for incoming documents and queue OCR ingestion jobs.';
 
@@ -44,6 +47,15 @@ final class WatchCommand extends Command
         $intervalOption = $this->option('interval');
         $interval = is_numeric($intervalOption) ? max(1, (int) $intervalOption) : 5;
         $once = (bool) $this->option('once');
+        $processedDirOption = $this->option('processed-dir');
+        $processedDir = is_string($processedDirOption) && trim($processedDirOption) !== ''
+            ? trim($processedDirOption)
+            : null;
+        $failedDirOption = $this->option('failed-dir');
+        $failedDir = is_string($failedDirOption) && trim($failedDirOption) !== ''
+            ? trim($failedDirOption)
+            : null;
+        $deleteSource = (bool) $this->option('delete-source');
 
         $shouldStop = false;
         if (! $once && function_exists('pcntl_async_signals') && function_exists('pcntl_signal')) {
@@ -59,7 +71,7 @@ final class WatchCommand extends Command
         $seen = [];
 
         do {
-            $dispatched = $this->pollDirectory($realDir, $driver, $seen);
+            $dispatched = $this->pollDirectory($realDir, $driver, $seen, $processedDir, $failedDir, $deleteSource);
             if ($dispatched > 0) {
                 $this->components->info("Dispatched {$dispatched} watched folder job(s).");
             }
@@ -77,8 +89,14 @@ final class WatchCommand extends Command
     /**
      * @param  array<string, true>  $seen
      */
-    private function pollDirectory(string $realDir, string $driver, array &$seen): int
-    {
+    private function pollDirectory(
+        string $realDir,
+        string $driver,
+        array &$seen,
+        ?string $processedDir = null,
+        ?string $failedDir = null,
+        bool $deleteSource = false,
+    ): int {
         $entries = @scandir($realDir);
         if (! is_array($entries)) {
             return 0;
@@ -89,6 +107,8 @@ final class WatchCommand extends Command
             $normBase = strtolower($normBase);
         }
 
+        /** @var array<string, true> $activeFingerprints */
+        $activeFingerprints = [];
         $dispatched = 0;
 
         foreach ($entries as $entry) {
@@ -123,19 +143,24 @@ final class WatchCommand extends Command
             $mtime = @filemtime($realFile);
             $size = @filesize($realFile);
             $fingerprint = $realFile.'|'.($mtime !== false ? $mtime : 0).'|'.($size !== false ? $size : 0);
+            $activeFingerprints[$fingerprint] = true;
 
             if (isset($seen[$fingerprint])) {
                 continue;
             }
 
-            $seen[$fingerprint] = true;
             dispatch(new ProcessWatchedFolderFile(
                 filePath: $realFile,
                 driver: $driver,
+                processedDirectory: $processedDir,
+                failedDirectory: $failedDir,
+                deleteSource: $deleteSource,
                 baseDirectory: $realDir,
             ));
             $dispatched++;
         }
+
+        $seen = $activeFingerprints;
 
         return $dispatched;
     }

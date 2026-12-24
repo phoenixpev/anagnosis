@@ -115,6 +115,7 @@ final class ChunkedUploadController extends Controller
             'async' => ['nullable', 'boolean'],
             'deferred' => ['nullable', 'boolean'],
             'fixture_key' => ['nullable', 'string', 'max:191'],
+            'preprocess_overrides' => ['nullable', 'array'],
             'original_filename' => ['nullable', 'string', 'max:255'],
             'filename' => ['nullable', 'string', 'max:255'],
         ]);

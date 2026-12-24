@@ -27,7 +27,7 @@ final class ImpactSimulator
     ];
 
     public function __construct(
-        private readonly TemplateExtractor $extractor = new TemplateExtractor,
+        private readonly FallbackChainExtractor $extractor = new FallbackChainExtractor,
     ) {}
 
     /**
@@ -81,17 +81,17 @@ final class ImpactSimulator
             $snapshot = $this->normalizeSnapshot($rawSnapshot, $index);
             $result = $snapshot['result'];
 
-            $candidateExtraction = $this->extractor->extract($result, $candidate);
+            $candidateExtraction = $this->extractor->extractAll($result, $candidate);
             $candidateFields = $candidateExtraction['fields'];
             $candidateConfidences = $candidateExtraction['confidences'];
-            $brokenFields = $this->detectBrokenFields($candidateExtraction['warnings'], $candidateExtraction['provenance']);
+            $brokenFields = $this->detectBrokenFields($candidateExtraction['warnings'], $candidateExtraction['results']);
 
             $hasBaseline = $snapshot['baseline_fields'] !== null || $baseline !== null;
             $baselineFields = $snapshot['baseline_fields'] ?? [];
             $baselineConfidences = [];
 
             if ($snapshot['baseline_fields'] === null && $baseline !== null) {
-                $baselineExtraction = $this->extractor->extract($result, $baseline);
+                $baselineExtraction = $this->extractor->extractAll($result, $baseline);
                 $baselineFields = $baselineExtraction['fields'];
                 $baselineConfidences = $baselineExtraction['confidences'];
             }
@@ -284,14 +284,26 @@ final class ImpactSimulator
 
     /**
      * @param  list<OcrWarning>  $warnings
-     * @param  array<string, array{page: int, bbox: ?array{x: float, y: float, w: float, h: float}, raw_text: string, confidence: ?float, source: 'template', template_version: int, zone_id: string}>  $provenance
+     * @param  array<string, array{
+     *     field_key: string,
+     *     zone_id: string,
+     *     value: mixed,
+     *     raw_text: string,
+     *     confidence: ?float,
+     *     page: int,
+     *     bbox: ?array{x: float, y: float, w: float, h: float},
+     *     winning_strategy: ?string,
+     *     winning_step: ?int,
+     *     attempts: list<array{step: int, strategy: string, matched: bool, confidence: ?float, reason: ?string}>,
+     *     warnings: list<OcrWarning>
+     * }>  $results
      * @return array<string, true>
      */
-    private function detectBrokenFields(array $warnings, array $provenance): array
+    private function detectBrokenFields(array $warnings, array $results): array
     {
         /** @var array<string, string> $fieldByZone */
         $fieldByZone = [];
-        foreach ($provenance as $fieldKey => $entry) {
+        foreach ($results as $fieldKey => $entry) {
             $fieldByZone[$entry['zone_id']] = $fieldKey;
         }
 

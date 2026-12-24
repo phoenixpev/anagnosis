@@ -64,7 +64,7 @@ final class PennantFeatures
 
     public static function enabled(string $feature, mixed $scope = null): bool
     {
-        if (self::isAvailable() && function_exists('app') && app()->bound(self::MANAGER_CLASS)) {
+        if (self::isAvailable() && function_exists('app') && app()->bound(self::MANAGER_CLASS) && self::isFeatureDefined($feature)) {
             if ($scope !== null) {
                 $forCallable = [self::FEATURE_CLASS, 'for'];
                 if (is_callable($forCallable)) {
@@ -85,6 +85,22 @@ final class PennantFeatures
         }
 
         return self::configFallback($feature);
+    }
+
+    private static function isFeatureDefined(string $feature): bool
+    {
+        $definedCallable = [self::FEATURE_CLASS, 'defined'];
+        if (! is_callable($definedCallable)) {
+            return false;
+        }
+
+        try {
+            $defined = $definedCallable();
+        } catch (\BadMethodCallException) {
+            return false;
+        }
+
+        return is_array($defined) && in_array($feature, $defined, true);
     }
 
     public static function disabled(string $feature, mixed $scope = null): bool

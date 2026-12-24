@@ -9,7 +9,9 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use Phoenixpev\Anagnosis\Models\OcrBatch;
+use Phoenixpev\Anagnosis\Models\OcrDocument;
 use Phoenixpev\Anagnosis\Models\OcrDossier;
+use Phoenixpev\Anagnosis\Models\OcrExtraction;
 use Phoenixpev\Anagnosis\Models\OcrSavedPrompt;
 use Phoenixpev\Anagnosis\Models\OcrTemplate;
 use Phoenixpev\Anagnosis\Support\OcrSchema;
@@ -86,6 +88,7 @@ final class StateImportCommand extends Command
         $schema = Schema::connection($connection);
         $imported = 0;
         $skipped = 0;
+        $extractionsSkipped = 0;
 
         DB::connection($connection)->transaction(function () use (
             $schema,
@@ -94,8 +97,12 @@ final class StateImportCommand extends Command
             $force,
             &$imported,
             &$skipped,
+            &$extractionsSkipped,
         ): void {
             if ($schema->hasTable('ocr_templates')) {
+                /** @var list<array{id: string, parent_template_id: string}> $pendingParents */
+                $pendingParents = [];
+
                 foreach ($templates as $row) {
                     $id = is_string($row['id'] ?? null) && Str::isUuid($row['id']) ? $row['id'] : null;
                     $existing = $id !== null ? OcrTemplate::withTrashed()->find($id) : null;
@@ -106,15 +113,38 @@ final class StateImportCommand extends Command
                     }
 
                     $model = $existing ?? new OcrTemplate;
-                    $model->fill($this->pickKeys($row, [
+                    $attributes = $this->pickKeys($row, [
                         'id', 'owner_type', 'owner_id', 'owner_scope_key', 'slug', 'name',
-                        'description', 'parent_template_id', 'target_key', 'ocr_profile',
+                        'description', 'target_key', 'ocr_profile',
                         'mode', 'schema_version', 'version', 'definition', 'filename_pattern',
                         'auto_tags', 'auto_approve_config', 'is_active', 'match_count',
                         'manual_override_rate',
-                    ]));
+                    ]);
+                    $attributes['parent_template_id'] = null;
+                    $model->fill($attributes);
+                    if ($force && $existing !== null && $existing->trashed()) {
+                        $model->deleted_at = null;
+                    }
                     $model->save();
                     $imported++;
+
+                    $parentId = is_string($row['parent_template_id'] ?? null) && Str::isUuid($row['parent_template_id'])
+                        ? $row['parent_template_id']
+                        : null;
+                    if ($parentId !== null && $parentId !== $model->id) {
+                        $pendingParents[] = [
+                            'id' => $model->id,
+                            'parent_template_id' => $parentId,
+                        ];
+                    }
+                }
+
+                foreach ($pendingParents as $link) {
+                    if (OcrTemplate::query()->whereKey($link['parent_template_id'])->exists()) {
+                        OcrTemplate::query()
+                            ->whereKey($link['id'])
+                            ->update(['parent_template_id' => $link['parent_template_id']]);
+                    }
                 }
             }
 
@@ -171,9 +201,75 @@ final class StateImportCommand extends Command
                     $imported++;
                 }
             }
+
+            if ($schema->hasTable('ocr_extractions')) {
+                $hasDocumentsTable = $schema->hasTable('ocr_documents');
+                $hasBatchesTable = $schema->hasTable('ocr_batches');
+                $hasTemplatesTable = $schema->hasTable('ocr_templates');
+
+                foreach ($this->normalizeRecordList($decoded['extractions'] ?? null) as $row) {
+                    $documentId = is_string($row['document_id'] ?? null) && Str::isUuid($row['document_id'])
+                        ? $row['document_id']
+                        : null;
+                    if (
+                        ! $hasDocumentsTable
+                        || $documentId === null
+                        || ! OcrDocument::query()->whereKey($documentId)->exists()
+                    ) {
+                        $skipped++;
+                        $extractionsSkipped++;
+
+                        continue;
+                    }
+
+                    $id = is_string($row['id'] ?? null) && Str::isUuid($row['id']) ? $row['id'] : null;
+                    $existing = $id !== null ? OcrExtraction::query()->find($id) : null;
+                    if ($existing !== null && ! $force) {
+                        $skipped++;
+                        $extractionsSkipped++;
+
+                        continue;
+                    }
+
+                    $attributes = $this->pickKeys($row, [
+                        'id', 'batch_id', 'document_id', 'template_id', 'target_key',
+                        'status', 'mapped_payload', 'validation_errors', 'soft_warnings',
+                        'reviewer_notes', 'locked_by_user_id', 'locked_at', 'version_lock',
+                        'committed_by_user_id', 'approved_by_user_id', 'approved_at',
+                        'committed_model_type', 'committed_model_id',
+                    ]);
+
+                    if (
+                        isset($attributes['batch_id'])
+                        && is_string($attributes['batch_id'])
+                        && (! $hasBatchesTable || ! Str::isUuid($attributes['batch_id']) || ! OcrBatch::query()->whereKey($attributes['batch_id'])->exists())
+                    ) {
+                        $attributes['batch_id'] = null;
+                    }
+
+                    if (
+                        isset($attributes['template_id'])
+                        && is_string($attributes['template_id'])
+                        && (! $hasTemplatesTable || ! Str::isUuid($attributes['template_id']) || ! OcrTemplate::query()->whereKey($attributes['template_id'])->exists())
+                    ) {
+                        $attributes['template_id'] = null;
+                    }
+
+                    $model = $existing ?? new OcrExtraction;
+                    $model->fill($attributes);
+                    $model->save();
+                    $imported++;
+                }
+            }
         });
 
-        $this->components->info("State import completed: {$imported} imported, {$skipped} skipped.");
+        $summary = "State import completed: {$imported} imported, {$skipped} skipped";
+        if ($extractionsSkipped > 0) {
+            $summary .= " ({$extractionsSkipped} extraction(s) skipped)";
+        }
+        $summary .= '.';
+
+        $this->components->info($summary);
 
         return self::SUCCESS;
     }

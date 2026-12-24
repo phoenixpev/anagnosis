@@ -58,9 +58,12 @@ final class ExtractionCrudActions
     public function update(string $extractionId, array $attributes, ?Authenticatable $user = null): OcrExtraction
     {
         $extraction = $this->findOwned($extractionId, $user);
-        $expectedVersion = $attributes['version_lock'] ?? null;
+        $rawVersion = $attributes['version_lock'] ?? null;
+        $expectedVersion = is_int($rawVersion)
+            ? $rawVersion
+            : (is_string($rawVersion) && ctype_digit($rawVersion) ? (int) $rawVersion : null);
 
-        if (! is_int($expectedVersion) || $expectedVersion < 1) {
+        if ($expectedVersion === null || $expectedVersion < 1) {
             throw new OptimisticLockConflictException(
                 message: (string) __('anagnosis::ocr.errors.optimistic_lock_conflict'),
                 lockedBy: $extraction->locked_by_user_id !== null ? (string) $extraction->locked_by_user_id : null,
@@ -118,32 +121,47 @@ final class ExtractionCrudActions
     }
 
     /**
-     * Approve an extraction (optionally checking `version_lock`) and return the next pending item.
+     * Approve an extraction (optionally checking `version_lock` and atomically persisting
+     * `mapped_payload` / `target_key`) and return the next pending item.
      *
+     * @param  array<string, mixed>|null  $mappedPayload
      * @return array{extraction: OcrExtraction, next_extraction_id: ?string, next_extraction: ?array<string, mixed>}
      */
     public function approveAndNext(
         string $extractionId,
         ?int $expectedVersion = null,
         ?Authenticatable $user = null,
+        ?array $mappedPayload = null,
+        ?string $targetKey = null,
     ): array {
         $owner = $this->requireOwner($user);
         $extraction = $this->findOwned($extractionId, $user);
         $userId = $this->resolveUserId($user);
         $versionToCheck = $expectedVersion ?? $extraction->version_lock;
 
+        $updates = [
+            'status' => ExtractionStatus::Committed->value,
+            'approved_by_user_id' => $userId,
+            'approved_at' => now(),
+            'locked_by_user_id' => null,
+            'locked_at' => null,
+            'version_lock' => $versionToCheck + 1,
+            'updated_at' => now(),
+        ];
+
+        if ($mappedPayload !== null) {
+            $updates['mapped_payload'] = json_encode($this->stringKeyedArray($mappedPayload), JSON_THROW_ON_ERROR);
+        }
+
+        if ($targetKey !== null) {
+            $trimmedTargetKey = trim($targetKey);
+            $updates['target_key'] = $trimmedTargetKey !== '' ? $trimmedTargetKey : null;
+        }
+
         $affected = OcrExtraction::query()
             ->whereKey($extraction->id)
             ->where('version_lock', $versionToCheck)
-            ->update([
-                'status' => ExtractionStatus::Committed->value,
-                'approved_by_user_id' => $userId,
-                'approved_at' => now(),
-                'locked_by_user_id' => null,
-                'locked_at' => null,
-                'version_lock' => $versionToCheck + 1,
-                'updated_at' => now(),
-            ]);
+            ->update($updates);
 
         if ($affected === 0) {
             $fresh = OcrExtraction::query()->find($extraction->id);
@@ -216,40 +234,60 @@ final class ExtractionCrudActions
             return null;
         }
 
-        $notes = is_array($extraction->reviewer_notes) ? $extraction->reviewer_notes : [];
-        if ($reason !== null && trim($reason) !== '') {
-            $notes[] = [
-                'id' => (string) Str::uuid(),
-                'user_id' => $this->resolveUserId($user),
-                'note' => trim($reason),
-                'type' => 'rejection',
-                'created_at' => now()->toIso8601String(),
-            ];
-        }
+        return DB::connection(OcrSchema::connection())->transaction(function () use ($extraction, $reason, $versionToCheck, $user): OcrExtraction {
+            $locked = OcrExtraction::query()->whereKey($extraction->id)->lockForUpdate()->first();
+            if (! $locked instanceof OcrExtraction) {
+                throw new OcrException(
+                    message: (string) __('anagnosis::ocr.errors.extraction_not_found'),
+                    errorCode: 'extraction_not_found',
+                    httpStatus: 404,
+                );
+            }
 
-        $affected = OcrExtraction::query()
-            ->whereKey($extraction->id)
-            ->where('version_lock', $versionToCheck)
-            ->update([
-                'status' => ExtractionStatus::Rejected->value,
-                'reviewer_notes' => json_encode($notes, JSON_THROW_ON_ERROR),
-                'locked_by_user_id' => null,
-                'locked_at' => null,
-                'version_lock' => $versionToCheck + 1,
-                'updated_at' => now(),
-            ]);
+            if ($locked->version_lock !== $versionToCheck) {
+                throw new OptimisticLockConflictException(
+                    message: (string) __('anagnosis::ocr.errors.optimistic_lock_conflict'),
+                    lockedBy: $locked->locked_by_user_id !== null ? (string) $locked->locked_by_user_id : null,
+                    expectedVersion: $versionToCheck,
+                    currentVersion: $locked->version_lock,
+                );
+            }
 
-        if ($affected === 0) {
-            $fresh = OcrExtraction::query()->find($extraction->id);
-            throw new OptimisticLockConflictException(
-                message: (string) __('anagnosis::ocr.errors.optimistic_lock_conflict'),
-                lockedBy: $fresh?->locked_by_user_id !== null ? (string) $fresh->locked_by_user_id : null,
-                expectedVersion: $versionToCheck,
-                currentVersion: $fresh?->version_lock,
-            );
-        }
+            $notes = is_array($locked->reviewer_notes) ? $locked->reviewer_notes : [];
+            if ($reason !== null && trim($reason) !== '') {
+                $notes[] = [
+                    'id' => (string) Str::uuid(),
+                    'user_id' => $this->resolveUserId($user),
+                    'note' => trim($reason),
+                    'type' => 'rejection',
+                    'created_at' => now()->toIso8601String(),
+                ];
+            }
 
-        return $extraction->refresh();
+            $affected = OcrExtraction::query()
+                ->whereKey($locked->id)
+                ->where('version_lock', $versionToCheck)
+                ->update([
+                    'status' => ExtractionStatus::Rejected->value,
+                    'reviewer_notes' => json_encode($notes, JSON_THROW_ON_ERROR),
+                    'locked_by_user_id' => null,
+                    'locked_at' => null,
+                    'version_lock' => $versionToCheck + 1,
+                    'updated_at' => now(),
+                ]);
+
+            if ($affected === 0) {
+                $fresh = OcrExtraction::query()->find($locked->id);
+                throw new OptimisticLockConflictException(
+                    message: (string) __('anagnosis::ocr.errors.optimistic_lock_conflict'),
+                    lockedBy: $fresh?->locked_by_user_id !== null ? (string) $fresh->locked_by_user_id : null,
+                    expectedVersion: $versionToCheck,
+                    currentVersion: $fresh?->version_lock,
+                );
+            }
+
+            return $locked->refresh();
+        });
     }
 
     public function addNote(
@@ -297,18 +335,32 @@ final class ExtractionCrudActions
     }
 
     /**
-     * Acquire or renew a soft reviewer lock; throws HTTP 409 if held by another active reviewer.
+     * Acquire or renew a soft reviewer lock; throws HTTP 409 if held by another active reviewer
+     * or if `version_lock` does not match the current row version.
      *
      * @return array{extraction_id: string, locked_by_user_id: string|int|null, locked_at: string, expires_at: string, version_lock: int}
      */
-    public function lockHeartbeat(string $extractionId, ?Authenticatable $user = null): array
-    {
+    public function lockHeartbeat(
+        string $extractionId,
+        ?Authenticatable $user = null,
+        ?int $expectedVersion = null,
+    ): array {
         $extraction = $this->findOwned($extractionId, $user);
         $userId = $this->resolveUserId($user);
         $now = CarbonImmutable::now();
 
-        return DB::connection(OcrSchema::connection())->transaction(function () use ($extraction, $userId, $now): array {
+        return DB::connection(OcrSchema::connection())->transaction(function () use ($extraction, $userId, $now, $expectedVersion): array {
             $locked = OcrExtraction::query()->whereKey($extraction->id)->lockForUpdate()->firstOrFail();
+
+            if ($expectedVersion !== null && $locked->version_lock !== $expectedVersion) {
+                throw new OptimisticLockConflictException(
+                    message: (string) __('anagnosis::ocr.errors.optimistic_lock_conflict'),
+                    lockedBy: $locked->locked_by_user_id !== null ? (string) $locked->locked_by_user_id : null,
+                    expectedVersion: $expectedVersion,
+                    currentVersion: $locked->version_lock,
+                );
+            }
+
             $holder = $locked->locked_by_user_id;
             $lockedAt = $locked->locked_at;
 
@@ -382,8 +434,12 @@ final class ExtractionCrudActions
                 });
             });
         } else {
-            $query->whereHas('document', static function (Builder $doc): void {
-                $doc->whereNull('owner_type')->whereNull('owner_id');
+            $query->where(static function (Builder $nested): void {
+                $nested->whereHas('document', static function (Builder $doc): void {
+                    $doc->whereNull('owner_type')->whereNull('owner_id');
+                })->orWhereHas('batch', static function (Builder $batch): void {
+                    $batch->whereNull('owner_type')->whereNull('owner_id');
+                });
             });
         }
 

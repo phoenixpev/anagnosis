@@ -49,8 +49,10 @@ use Phoenixpev\Anagnosis\Events\OcrTemplateDriftDetected;
 use Phoenixpev\Anagnosis\Exporters\ExporterRegistry;
 use Phoenixpev\Anagnosis\Http\Middleware\EnsureAiProviderActive;
 use Phoenixpev\Anagnosis\Http\Middleware\VerifyScanOwnership;
+use Phoenixpev\Anagnosis\Jobs\GenerateSearchablePdf;
 use Phoenixpev\Anagnosis\Jobs\ProcessOcrBatch;
 use Phoenixpev\Anagnosis\Jobs\ProcessOcrDocument;
+use Phoenixpev\Anagnosis\Jobs\ProcessWatchedFolderFile;
 use Phoenixpev\Anagnosis\Notifications\OcrTemplateDriftDetectedNotification;
 use Phoenixpev\Anagnosis\Pdf\MetadataStripper;
 use Phoenixpev\Anagnosis\Pdf\PdfRedactor;
@@ -390,7 +392,7 @@ class OcrServiceProvider extends PackageServiceProvider
         $this->app->singleton(
             ImpactSimulator::class,
             static fn (Container $app): ImpactSimulator => new ImpactSimulator(
-                extractor: $app->make(TemplateExtractor::class),
+                extractor: $app->make(FallbackChainExtractor::class),
             ),
         );
         $this->app->singleton(FilenamePatternFormatter::class, static fn (): FilenamePatternFormatter => new FilenamePatternFormatter);
@@ -500,6 +502,16 @@ class OcrServiceProvider extends PackageServiceProvider
                 $key = $userId !== ''
                     ? 'user:'.$userId
                     : 'job:driver:'.$subject->driver;
+            } elseif ($subject instanceof GenerateSearchablePdf) {
+                $userId = $subject->userId !== null ? trim($subject->userId) : '';
+                $key = $userId !== ''
+                    ? 'user:'.$userId
+                    : 'job:searchable-pdf:'.$subject->scanId;
+            } elseif ($subject instanceof ProcessWatchedFolderFile) {
+                $userId = $subject->userId !== null ? trim($subject->userId) : '';
+                $key = $userId !== ''
+                    ? 'user:'.$userId
+                    : 'job:watch:'.$subject->driver;
             } else {
                 $key = 'global';
             }

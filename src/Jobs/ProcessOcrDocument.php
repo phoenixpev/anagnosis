@@ -109,6 +109,10 @@ final class ProcessOcrDocument implements ShouldQueue
                 'batch_id' => $this->batchId,
             ]);
 
+            if ($this->batchId !== null && $this->batchId !== '') {
+                ProcessOcrBatch::recordScanOutcome($this->batchId, false);
+            }
+
             return;
         }
 
@@ -139,8 +143,12 @@ final class ProcessOcrDocument implements ShouldQueue
         }
 
         if ($storagePaths === []) {
+            $batchOutcomeRecorded = ($meta['batchOutcomeRecorded'] ?? false) === true;
             $meta['status'] = 'failed';
             $meta['lastError'] = 'No source file paths were recorded for this scan.';
+            if ($this->batchId !== null && $this->batchId !== '' && ! $batchOutcomeRecorded) {
+                $meta['batchOutcomeRecorded'] = true;
+            }
             $workspaceStore->putScan($this->scanId, $meta);
 
             Log::warning('OCR queued scan has no stored source file paths.', [
@@ -148,6 +156,10 @@ final class ProcessOcrDocument implements ShouldQueue
                 'driver' => $this->driver,
                 'batch_id' => $this->batchId,
             ]);
+
+            if ($this->batchId !== null && $this->batchId !== '' && ! $batchOutcomeRecorded) {
+                ProcessOcrBatch::recordScanOutcome($this->batchId, false);
+            }
 
             return;
         }
@@ -162,6 +174,7 @@ final class ProcessOcrDocument implements ShouldQueue
             $meta,
             $owner,
             $createScanAction,
+            $workspaceStore,
         ): void {
             $localFiles = [];
             $missingCount = 0;
@@ -245,6 +258,17 @@ final class ProcessOcrDocument implements ShouldQueue
                 userId: $this->userId,
                 ipAddress: null,
             );
+
+            if ($this->batchId !== null && $this->batchId !== '') {
+                $freshMeta = $workspaceStore->getMeta($this->scanId);
+                if ($freshMeta === null || ($freshMeta['batchOutcomeRecorded'] ?? false) !== true) {
+                    if ($freshMeta !== null) {
+                        $freshMeta['batchOutcomeRecorded'] = true;
+                        $workspaceStore->putScan($this->scanId, $freshMeta);
+                    }
+                    ProcessOcrBatch::recordScanOutcome($this->batchId, true);
+                }
+            }
         });
     }
 
@@ -270,14 +294,19 @@ final class ProcessOcrDocument implements ShouldQueue
     {
         $redactedMessage = (new LogRedactor)->redactString($e->getMessage());
         $alreadyFailed = false;
+        $batchOutcomeRecorded = false;
 
         try {
             $workspaceStore = Container::getInstance()->make(WorkspaceStore::class);
             $meta = $workspaceStore->getMeta($this->scanId);
             if ($meta !== null) {
                 $alreadyFailed = ($meta['status'] ?? null) === 'failed';
+                $batchOutcomeRecorded = ($meta['batchOutcomeRecorded'] ?? false) === true;
                 $meta['status'] = 'failed';
                 $meta['lastError'] = $redactedMessage;
+                if ($this->batchId !== null && $this->batchId !== '' && ! $batchOutcomeRecorded) {
+                    $meta['batchOutcomeRecorded'] = true;
+                }
                 $workspaceStore->putScan($this->scanId, $meta);
             }
         } catch (\Throwable) {
@@ -286,6 +315,10 @@ final class ProcessOcrDocument implements ShouldQueue
 
         if (! $alreadyFailed) {
             OcrFailed::dispatch($this->scanId, $this->driver, 'job_failed', $redactedMessage, $this->userId);
+        }
+
+        if ($this->batchId !== null && $this->batchId !== '' && ! $batchOutcomeRecorded) {
+            ProcessOcrBatch::recordScanOutcome($this->batchId, false);
         }
     }
 

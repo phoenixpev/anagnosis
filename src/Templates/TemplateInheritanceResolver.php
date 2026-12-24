@@ -374,15 +374,15 @@ final class TemplateInheritanceResolver
     {
         /** @var array<string, int> $positions */
         $positions = [];
-        /** @var list<array<string, mixed>> $merged */
+        /** @var array<int, array<string, mixed>> $merged */
         $merged = [];
 
         foreach ($parentZones as $zone) {
             $id = is_string($zone['id'] ?? null) ? $zone['id'] : null;
-            if ($id !== null && $id !== '') {
-                $positions[$id] = count($merged);
-            }
             $merged[] = $zone;
+            if ($id !== null && $id !== '') {
+                $positions[$id] = array_key_last($merged);
+            }
         }
 
         foreach ($childZones as $childZone) {
@@ -409,10 +409,10 @@ final class TemplateInheritanceResolver
                 continue;
             }
 
-            if ($id !== null && $id !== '') {
-                $positions[$id] = count($merged);
-            }
             $merged[] = $childZone;
+            if ($id !== null && $id !== '') {
+                $positions[$id] = array_key_last($merged);
+            }
         }
 
         return array_values($merged);
