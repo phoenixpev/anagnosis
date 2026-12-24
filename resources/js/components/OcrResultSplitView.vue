@@ -26,6 +26,7 @@ const {
   lineStripMode = false,
   fontFamily = 'default',
   showMinimap = false,
+  exportFormats = undefined,
   translations = null,
 } = defineProps<{
   scan: ScanResponse | null;
@@ -38,6 +39,7 @@ const {
   lineStripMode?: boolean;
   fontFamily?: OcrFontFamily;
   showMinimap?: boolean;
+  exportFormats?: readonly ExportFormat[];
   translations?: PartialOcrTranslations | null;
 }>();
 
@@ -88,14 +90,45 @@ const reocrDraftRect = shallowRef<BoundingBox | null>(null);
 const liveAnnouncement = shallowRef<string>('');
 let reocrStart: Point2D | null = null;
 
-const EXPORT_FORMATS: ReadonlyArray<{ format: ExportFormat; label: string }> = [
+const ALL_EXPORT_FORMATS: ReadonlyArray<{ format: ExportFormat; label: string }> = [
   { format: 'txt', label: 'Plain Text (.txt)' },
   { format: 'md', label: 'Markdown (.md)' },
   { format: 'json', label: 'JSON (.json)' },
   { format: 'csv', label: 'CSV (.csv)' },
   { format: 'tsv', label: 'TSV (.tsv)' },
+  { format: 'xlsx', label: 'Excel (.xlsx)' },
   { format: 'pdf', label: 'Searchable PDF (.pdf)' },
+  { format: 'pdfa', label: 'Archival PDF/A (.pdf)' },
+  { format: 'hocr', label: 'hOCR (.hocr)' },
+  { format: 'alto', label: 'ALTO XML (.xml)' },
+  { format: 'page_xml', label: 'PAGE XML (.xml)' },
+  { format: 'vcf', label: 'vCard (.vcf)' },
+  { format: 'ics', label: 'iCalendar (.ics)' },
+  { format: 'audit_pdf', label: 'Audit Report PDF (.pdf)' },
 ];
+
+const EXPORT_FORMAT_MAP = new Map<ExportFormat, { format: ExportFormat; label: string }>(
+  ALL_EXPORT_FORMATS.map((entry) => [entry.format, entry]),
+);
+
+const visibleExportFormats = computed<ReadonlyArray<{ format: ExportFormat; label: string }>>(() => {
+  if (exportFormats === undefined) {
+    return ALL_EXPORT_FORMATS;
+  }
+  const seen = new Set<ExportFormat>();
+  const items: Array<{ format: ExportFormat; label: string }> = [];
+  for (const fmt of exportFormats) {
+    if (seen.has(fmt)) {
+      continue;
+    }
+    const entry = EXPORT_FORMAT_MAP.get(fmt);
+    if (entry !== undefined) {
+      seen.add(fmt);
+      items.push(entry);
+    }
+  }
+  return items;
+});
 
 watch(
   () => activePage,
@@ -418,9 +451,13 @@ function closeExportMenu(restoreFocus: boolean): void {
 }
 
 function openExportMenuAt(focusIndex: number): void {
+  const total = visibleExportFormats.value.length;
+  if (total === 0) {
+    return;
+  }
   exportMenuOpen.value = true;
   void nextTick(() => {
-    const safeIdx = Math.max(0, Math.min(EXPORT_FORMATS.length - 1, focusIndex));
+    const safeIdx = Math.max(0, Math.min(total - 1, focusIndex));
     exportItemRefs.get(safeIdx)?.focus();
   });
 }
@@ -434,12 +471,12 @@ function onExportTriggerKeydown(event: KeyboardEvent): void {
 
   if (event.key === 'ArrowUp') {
     event.preventDefault();
-    openExportMenuAt(EXPORT_FORMATS.length - 1);
+    openExportMenuAt(visibleExportFormats.value.length - 1);
   }
 }
 
 function onExportMenuKeydown(index: number, event: KeyboardEvent): void {
-  const total = EXPORT_FORMATS.length;
+  const total = visibleExportFormats.value.length;
   if (total === 0) {
     return;
   }
@@ -865,7 +902,7 @@ function zoomFit(): void {
             {{ t.actions.save_as_template }}
           </button>
 
-          <div ref="exportContainerEl" class="ocr-sv-export-wrap">
+          <div v-if="visibleExportFormats.length > 0" ref="exportContainerEl" class="ocr-sv-export-wrap">
             <button
               ref="exportTriggerEl"
               type="button"
@@ -885,7 +922,7 @@ function zoomFit(): void {
               role="menu"
               class="ocr-sv-export-menu"
             >
-              <li v-for="(item, idx) in EXPORT_FORMATS" :key="item.format" role="none">
+              <li v-for="(item, idx) in visibleExportFormats" :key="item.format" role="none">
                 <button
                   :ref="(el) => setExportItemRef(idx, el)"
                   type="button"

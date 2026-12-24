@@ -441,6 +441,9 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
     if (opts.preprocessOverrides !== undefined) {
       formData.append('preprocess_overrides', JSON.stringify(opts.preprocessOverrides));
     }
+    if (opts.zeroServerImage === true) {
+      formData.append('zero_server_image', '1');
+    }
 
     return formData;
   };
@@ -1009,6 +1012,7 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
     if (opts.async === true) payload['async'] = true;
     if (opts.fixtureKey !== undefined && opts.fixtureKey !== '') payload['fixture_key'] = opts.fixtureKey;
     if (opts.preprocessOverrides !== undefined) payload['preprocess_overrides'] = opts.preprocessOverrides;
+    if (opts.zeroServerImage === true) payload['zero_server_image'] = true;
 
     return payload;
   };

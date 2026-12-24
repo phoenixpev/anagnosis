@@ -929,6 +929,10 @@
   gap: 0.625rem;
 }
 
+.ocr-camera-guide-svg {
+  filter: drop-shadow(0 0 2px rgba(2, 6, 23, 0.92));
+}
+
 /* ==========================================================================
    Reduced Motion Support
    ========================================================================== */
@@ -942,8 +946,12 @@
 
   .ocr-root,
   .ocr-root *,
+  .ocr-root *::before,
+  .ocr-root *::after,
   [data-ocr-root],
   [data-ocr-root] *,
+  [data-ocr-root] *::before,
+  [data-ocr-root] *::after,
   .ocr-motion,
   .ocr-transition {
     animation-duration: 0.01ms !important;
