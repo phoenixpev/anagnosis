@@ -15,8 +15,8 @@ final readonly class PageImageContext
 {
     /**
      * @param  array<string, mixed>  $overrides
-     * @param  list<string>          $appliedStages
-     * @param  list<OcrWarning>      $warnings
+     * @param  list<string>  $appliedStages
+     * @param  list<OcrWarning>  $warnings
      * @param  array<string, mixed>  $metadata
      */
     public function __construct(

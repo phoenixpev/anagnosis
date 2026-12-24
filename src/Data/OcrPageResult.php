@@ -13,8 +13,8 @@ final readonly class OcrPageResult
 {
     /**
      * @param  list<OcrBlock>  $blocks
-     * @param  list<OcrLine>   $lines
-     * @param  list<OcrWord>   $words
+     * @param  list<OcrLine>  $lines
+     * @param  list<OcrWord>  $words
      */
     public function __construct(
         public int $pageNumber,

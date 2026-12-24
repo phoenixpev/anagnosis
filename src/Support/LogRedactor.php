@@ -54,7 +54,7 @@ final class LogRedactor
     ];
 
     public function __construct(
-        private readonly PiiDetector $piiDetector = new PiiDetector(),
+        private readonly PiiDetector $piiDetector = new PiiDetector,
     ) {}
 
     /**

@@ -14,10 +14,10 @@ use Phoenixpev\Anagnosis\Enums\ContextScope;
 final readonly class AiRequest
 {
     /**
-     * @param  list<string>               $imagePaths
+     * @param  list<string>  $imagePaths
      * @param  array<string, mixed>|null  $responseSchema
-     * @param  list<string>               $strippedSensitiveFields
-     * @param  array<string, mixed>       $metadata
+     * @param  list<string>  $strippedSensitiveFields
+     * @param  array<string, mixed>  $metadata
      */
     public function __construct(
         public string $prompt,

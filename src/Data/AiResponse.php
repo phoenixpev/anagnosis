@@ -11,7 +11,7 @@ final readonly class AiResponse
 {
     /**
      * @param  array<string, mixed>|null  $structuredData
-     * @param  array<string, mixed>       $metadata
+     * @param  array<string, mixed>  $metadata
      */
     public function __construct(
         public string $content,

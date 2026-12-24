@@ -15,8 +15,8 @@ use Phoenixpev\Anagnosis\Enums\PdfTextLayerMode;
 final readonly class OcrOptions
 {
     /**
-     * @param  list<string>          $languages
-     * @param  list<int>             $pageNumbers
+     * @param  list<string>  $languages
+     * @param  list<int>  $pageNumbers
      * @param  array<string, mixed>  $preprocessOverrides
      * @param  array<string, mixed>  $customOptions
      */

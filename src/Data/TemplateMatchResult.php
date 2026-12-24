@@ -11,7 +11,7 @@ final readonly class TemplateMatchResult
 {
     /**
      * @param  'auto_applied'|'suggested'|'none'|'manual'  $decision
-     * @param  list<TemplateCandidateScore>                $candidates
+     * @param  list<TemplateCandidateScore>  $candidates
      */
     public function __construct(
         public string $decision,
