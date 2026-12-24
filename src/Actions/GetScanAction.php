@@ -108,6 +108,57 @@ final class GetScanAction
             }
         }
 
+        $resultPayload = $result?->toArray();
+        if ($resultPayload !== null) {
+            $figureRouteName = $this->resolveRouteName('ocr.scans.figures.show', 'api.ocr.scans.figures.show');
+            if ($figureRouteName !== null) {
+                $figureExpiresAt = now()->addMinutes($ttlMinutes);
+                $hydratedFigures = [];
+                foreach ($resultPayload['figures'] as $figure) {
+                    $figureId = $figure['id'] ?? null;
+                    if (is_string($figureId) && $this->isSafeIdentifier($figureId)) {
+                        $figure['preview_url'] = URL::temporarySignedRoute(
+                            $figureRouteName,
+                            $figureExpiresAt,
+                            ['scan' => $scanId, 'figure' => $figureId],
+                        );
+                    }
+                    $hydratedFigures[] = $figure;
+                }
+
+                if ($hydratedFigures === [] && is_array($meta['figures'] ?? null)) {
+                    foreach ($meta['figures'] as $key => $entry) {
+                        if (! is_array($entry)) {
+                            continue;
+                        }
+                        $figureId = is_string($entry['id'] ?? null)
+                            ? $entry['id']
+                            : (is_string($key) ? $key : null);
+                        if ($figureId === null || ! $this->isSafeIdentifier($figureId)) {
+                            continue;
+                        }
+
+                        $hydratedFigures[] = [
+                            'id' => $figureId,
+                            'page' => is_int($entry['page'] ?? null) ? $entry['page'] : 1,
+                            'bbox' => is_array($entry['bbox'] ?? null) ? $entry['bbox'] : ['x' => 0.0, 'y' => 0.0, 'w' => 0.0, 'h' => 0.0],
+                            'mime_type' => is_string($entry['mime_type'] ?? null)
+                                ? $entry['mime_type']
+                                : (is_string($entry['mimeType'] ?? null) ? $entry['mimeType'] : null),
+                            'preview_url' => URL::temporarySignedRoute(
+                                $figureRouteName,
+                                $figureExpiresAt,
+                                ['scan' => $scanId, 'figure' => $figureId],
+                            ),
+                            'caption' => is_string($entry['caption'] ?? null) ? $entry['caption'] : null,
+                        ];
+                    }
+                }
+
+                $resultPayload['figures'] = $hydratedFigures;
+            }
+        }
+
         return [
             'scan_id' => $scanId,
             'status' => $status,
@@ -117,8 +168,13 @@ final class GetScanAction
             'preview_urls' => $previewUrls,
             'redacted_preview_urls' => $redactedPreviewUrls,
             'pii_findings' => $piiFindings,
-            'result' => $result?->toArray(),
+            'result' => $resultPayload,
         ];
+    }
+
+    private function isSafeIdentifier(string $value): bool
+    {
+        return preg_match('/^[A-Za-z0-9_-]{1,120}$/', $value) === 1;
     }
 
     private function signedPreviewTtlMinutes(): int

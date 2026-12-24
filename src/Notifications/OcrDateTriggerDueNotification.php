@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Phoenixpev\Anagnosis\Notifications;
 
 use DateTimeInterface;
+use Illuminate\Bus\Queueable;
+use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Notifications\Messages\MailMessage;
 use Illuminate\Notifications\Notification;
 use Phoenixpev\Anagnosis\Support\LogRedactor;
@@ -14,8 +16,10 @@ use Phoenixpev\Anagnosis\Support\LogRedactor;
  *
  * @api
  */
-final class OcrDateTriggerDueNotification extends Notification
+final class OcrDateTriggerDueNotification extends Notification implements ShouldQueue
 {
+    use Queueable;
+
     public readonly string $dueDate;
 
     /** @var array<string, mixed> */
