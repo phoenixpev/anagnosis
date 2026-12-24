@@ -43,6 +43,7 @@ const emit = defineEmits<{
   'field-focus': [fieldPath: string | null, bbox: BoundingBox | null];
 }>();
 
+const idPrefix = useId();
 const warningAckId = useId();
 const fieldInputRefs = new Map<string, HTMLElement>();
 const searchTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -172,8 +173,19 @@ watch(
 
 watch(
   () => scan?.scan_id,
-  () => {
+  (nextScanId, prevScanId) => {
     warningsAcknowledged.value = false;
+    if (prevScanId !== undefined && nextScanId !== prevScanId) {
+      for (const timer of searchTimers.values()) {
+        clearTimeout(timer);
+      }
+      searchTimers.clear();
+      relationQueries.value = {};
+      undoStatusMessage.value = null;
+      errorJumpIndex.value = 0;
+      mapper.reset();
+    }
+
     const extracted = scan?.result?.extracted_fields;
     if (extracted && Object.keys(extracted).length > 0) {
       mapper.setValues({ ...extracted });
@@ -207,6 +219,122 @@ function setFieldRef(path: string, el: unknown): void {
   } else {
     fieldInputRefs.delete(path);
   }
+}
+
+function domKey(path: string): string {
+  return path.replace(/[^a-zA-Z0-9_-]/g, '-');
+}
+
+function fieldDescribedBy(path: string): string | undefined {
+  const safeKey = domKey(path);
+  const ids: string[] = [];
+  const errs = mapper.errors.value[path] ?? [];
+  const warns = mapper.warnings.value[path] ?? [];
+  errs.forEach((_, idx) => ids.push(`err-${idPrefix}-${safeKey}-${idx}`));
+  warns.forEach((_, idx) => ids.push(`warn-${idPrefix}-${safeKey}-${idx}`));
+  return ids.length > 0 ? ids.join(' ') : undefined;
+}
+
+interface SelectedRelationPill {
+  key: string;
+  label: string;
+  isCreate: boolean;
+  id?: string | number | null;
+}
+
+function getSelectedRelationPills(relKey: string, kind: string): SelectedRelationPill[] {
+  const raw = mapper.values.value[relKey];
+  const candidates = mapper.resolvedRelations.value[relKey]?.candidates ?? [];
+
+  if (kind === 'belongs_to') {
+    if (typeof raw === 'object' && raw !== null && !Array.isArray(raw)) {
+      const rec = raw as { mode?: unknown; id?: unknown; raw_text?: unknown };
+      const id =
+        typeof rec.id === 'string' || typeof rec.id === 'number' ? rec.id : null;
+      const isCreate = rec.mode === 'create';
+      const label =
+        typeof rec.raw_text === 'string' && rec.raw_text.trim().length > 0
+          ? rec.raw_text
+          : id !== null
+            ? (candidates.find((c) => c.id === id)?.label ?? `#${id}`)
+            : '';
+      if (label.length > 0 || id !== null) {
+        return [{ key: `${relKey}-${isCreate ? 'create' : String(id)}`, label, isCreate, id }];
+      }
+    } else if (typeof raw === 'string' || typeof raw === 'number') {
+      const match = candidates.find((c) => c.id === raw);
+      return [{ key: `${relKey}-${String(raw)}`, label: match?.label ?? String(raw), isCreate: false, id: raw }];
+    }
+    return [];
+  }
+
+  if (kind === 'belongs_to_many' && Array.isArray(raw)) {
+    const pills: SelectedRelationPill[] = [];
+    for (const item of raw) {
+      const id =
+        typeof item === 'object' && item !== null && 'id' in item
+          ? (item as { id?: unknown }).id
+          : item;
+      if (typeof id === 'string' || typeof id === 'number') {
+        const match = candidates.find((c) => c.id === id);
+        pills.push({
+          key: `${relKey}-${String(id)}`,
+          label: match?.label ?? String(id),
+          isCreate: false,
+          id,
+        });
+      }
+    }
+    return pills;
+  }
+
+  return [];
+}
+
+function isRelationCandidateSelected(
+  relKey: string,
+  kind: string,
+  candidateId: string | number,
+): boolean {
+  const raw = mapper.values.value[relKey];
+  if (kind === 'belongs_to') {
+    if (typeof raw === 'object' && raw !== null && !Array.isArray(raw)) {
+      return (raw as { id?: unknown }).id === candidateId;
+    }
+    return raw === candidateId;
+  }
+
+  if (kind === 'belongs_to_many' && Array.isArray(raw)) {
+    return raw.some((item) => {
+      const id =
+        typeof item === 'object' && item !== null && 'id' in item
+          ? (item as { id?: unknown }).id
+          : item;
+      return id === candidateId;
+    });
+  }
+
+  return false;
+}
+
+function clearBelongsToRelation(relKey: string): void {
+  mapper.setFieldValue(relKey, null, true);
+}
+
+function removeBelongsToManyItem(relKey: string, idToRemove: string | number): void {
+  const existing = mapper.values.value[relKey];
+  if (!Array.isArray(existing)) {
+    return;
+  }
+  const next = existing
+    .map((item) =>
+      typeof item === 'object' && item !== null && 'id' in item
+        ? (item as { id?: string | number }).id
+        : item,
+    )
+    .filter((id): id is string | number => (typeof id === 'string' || typeof id === 'number') && id !== idToRemove)
+    .map((id) => ({ id }));
+  mapper.setFieldValue(relKey, next, true);
 }
 
 function getNestedRecord(key: string): Record<string, unknown> {
@@ -481,6 +609,8 @@ function bindWord(word: OcrWord, mode: BindMode = 'replace', page = 1): void {
 defineExpose({
   bindWord,
   validateAll: () => mapper.validateAll(),
+  undoCommit: () => mapper.undoCommit(),
+  getProvenance: () => provenanceCopy(),
 });
 </script>
 
@@ -595,7 +725,7 @@ defineExpose({
           }"
         >
           <div class="ocr-mapper-field-head">
-            <label :for="`map-${field.key}`" class="ocr-mapper-field-label">
+            <label :for="`map-${idPrefix}-${domKey(field.key)}`" class="ocr-mapper-field-label">
               {{ field.label }}
               <span v-if="field.required" class="ocr-mapper-req" aria-hidden="true">*</span>
             </label>
@@ -631,7 +761,7 @@ defineExpose({
           </div>
 
           <input
-            :id="`map-${field.key}`"
+            :id="`map-${idPrefix}-${domKey(field.key)}`"
             :ref="(el) => setFieldRef(field.key, el)"
             type="text"
             class="ocr-input ocr-focus-ring"
@@ -642,14 +772,9 @@ defineExpose({
                 (mapper.warnings.value[field.key]?.length ?? 0) > 0,
             }"
             :value="getFieldValue(field.key)"
+            :aria-required="field.required ? 'true' : undefined"
             :aria-invalid="(mapper.errors.value[field.key]?.length ?? 0) > 0 ? 'true' : undefined"
-            :aria-describedby="
-              (mapper.errors.value[field.key]?.length ?? 0) > 0
-                ? `err-${field.key}`
-                : (mapper.warnings.value[field.key]?.length ?? 0) > 0
-                  ? `warn-${field.key}`
-                  : undefined
-            "
+            :aria-describedby="fieldDescribedBy(field.key)"
             @focus="focusFieldPath(field.key)"
             @input="onFieldInput(field.key, $event)"
             @blur="mapper.validateField(field.key)"
@@ -664,7 +789,7 @@ defineExpose({
 
           <p
             v-for="(msg, idx) in mapper.errors.value[field.key] ?? []"
-            :id="idx === 0 ? `err-${field.key}` : undefined"
+            :id="`err-${idPrefix}-${domKey(field.key)}-${idx}`"
             :key="`err-${field.key}-${idx}`"
             class="ocr-mapper-msg-error"
           >
@@ -673,7 +798,7 @@ defineExpose({
 
           <p
             v-for="(warn, idx) in mapper.warnings.value[field.key] ?? []"
-            :id="idx === 0 ? `warn-${field.key}` : undefined"
+            :id="`warn-${idPrefix}-${domKey(field.key)}-${idx}`"
             :key="`warn-${field.key}-${idx}`"
             class="ocr-mapper-msg-warning"
           >
@@ -685,7 +810,10 @@ defineExpose({
       <!-- Relations -->
       <div v-for="rel in relations" :key="rel.key" class="ocr-panel-muted ocr-mapper-relation">
         <div class="ocr-mapper-rel-head">
-          <h4 class="ocr-mapper-rel-title">{{ rel.label }}</h4>
+          <h4 class="ocr-mapper-rel-title">
+            {{ rel.label }}
+            <span v-if="rel.required" class="ocr-mapper-req" aria-hidden="true">*</span>
+          </h4>
           <div class="ocr-mapper-field-pills">
             <span class="ocr-pill ocr-surface-subtle">{{ rel.kind }}</span>
             <span v-if="rel.allow_create" class="ocr-pill ocr-confidence-high">Allow create</span>
@@ -694,15 +822,52 @@ defineExpose({
 
         <!-- BelongsTo / BelongsToMany async scoped search -->
         <template v-if="rel.kind === 'belongs_to' || rel.kind === 'belongs_to_many'">
-          <label :for="`rel-search-${rel.key}`" class="ocr-sr-only">
+          <div
+            v-if="getSelectedRelationPills(rel.key, rel.kind).length > 0"
+            class="ocr-mapper-selected-rels"
+          >
+            <span
+              v-for="pill in getSelectedRelationPills(rel.key, rel.kind)"
+              :key="pill.key"
+              class="ocr-pill ocr-confidence-high ocr-mapper-selected-pill"
+            >
+              <span>{{ pill.isCreate ? `Create: ${pill.label}` : pill.label }}</span>
+              <button
+                type="button"
+                class="ocr-mapper-pill-clear ocr-focus-ring"
+                :aria-label="`Clear ${rel.label}: ${pill.label}`"
+                @click="
+                  rel.kind === 'belongs_to'
+                    ? clearBelongsToRelation(rel.key)
+                    : pill.id !== null && pill.id !== undefined
+                      ? removeBelongsToManyItem(rel.key, pill.id)
+                      : undefined
+                "
+              >
+                ×
+              </button>
+            </span>
+          </div>
+
+          <label :for="`rel-search-${idPrefix}-${domKey(rel.key)}`" class="ocr-sr-only">
             Search {{ rel.label }}
           </label>
           <input
-            :id="`rel-search-${rel.key}`"
+            :id="`rel-search-${idPrefix}-${domKey(rel.key)}`"
+            :ref="(el) => setFieldRef(rel.key, el)"
             type="search"
             class="ocr-input ocr-focus-ring"
+            :class="{
+              'ocr-input-error': (mapper.errors.value[rel.key]?.length ?? 0) > 0,
+              'ocr-input-warning':
+                (mapper.errors.value[rel.key]?.length ?? 0) === 0 &&
+                (mapper.warnings.value[rel.key]?.length ?? 0) > 0,
+            }"
             :placeholder="`Search ${rel.label}…`"
             :value="relationQueries[rel.key] ?? ''"
+            :aria-required="rel.required ? 'true' : undefined"
+            :aria-invalid="(mapper.errors.value[rel.key]?.length ?? 0) > 0 ? 'true' : undefined"
+            :aria-describedby="fieldDescribedBy(rel.key)"
             @input="onRelationSearchInput(rel.key, $event)"
           />
 
@@ -718,6 +883,10 @@ defineExpose({
               <button
                 type="button"
                 class="ocr-btn ocr-btn-sm ocr-mapper-cand-btn ocr-focus-ring"
+                :class="{
+                  'ocr-btn-active': isRelationCandidateSelected(rel.key, rel.kind, cand.id),
+                }"
+                :aria-pressed="isRelationCandidateSelected(rel.key, rel.kind, cand.id)"
                 @click="
                   rel.kind === 'belongs_to'
                     ? selectBelongsToCandidate(rel.key, cand)
@@ -741,22 +910,61 @@ defineExpose({
         </template>
 
         <!-- HasOne nested object -->
-        <div v-else-if="rel.kind === 'has_one'" class="ocr-mapper-nested-grid">
+        <div
+          v-else-if="rel.kind === 'has_one'"
+          :ref="(el) => setFieldRef(rel.key, el)"
+          tabindex="-1"
+          class="ocr-mapper-nested-grid"
+        >
           <div v-for="sub in rel.fields ?? []" :key="`${rel.key}.${sub.key}`">
-            <label :for="`rel-${rel.key}-${sub.key}`" class="ocr-label">{{ sub.label }}</label>
+            <label :for="`rel-${idPrefix}-${domKey(rel.key)}-${domKey(sub.key)}`" class="ocr-label">
+              {{ sub.label }}
+              <span v-if="sub.required" class="ocr-mapper-req" aria-hidden="true">*</span>
+            </label>
             <input
-              :id="`rel-${rel.key}-${sub.key}`"
+              :id="`rel-${idPrefix}-${domKey(rel.key)}-${domKey(sub.key)}`"
+              :ref="(el) => setFieldRef(`${rel.key}.${sub.key}`, el)"
               type="text"
               class="ocr-input ocr-focus-ring"
+              :class="{
+                'ocr-input-error': (mapper.errors.value[`${rel.key}.${sub.key}`]?.length ?? 0) > 0,
+                'ocr-input-warning':
+                  (mapper.errors.value[`${rel.key}.${sub.key}`]?.length ?? 0) === 0 &&
+                  (mapper.warnings.value[`${rel.key}.${sub.key}`]?.length ?? 0) > 0,
+              }"
               :value="String(getNestedRecord(rel.key)[sub.key] ?? '')"
+              :aria-required="sub.required ? 'true' : undefined"
+              :aria-invalid="(mapper.errors.value[`${rel.key}.${sub.key}`]?.length ?? 0) > 0 ? 'true' : undefined"
+              :aria-describedby="fieldDescribedBy(`${rel.key}.${sub.key}`)"
               @focus="focusFieldPath(`${rel.key}.${sub.key}`)"
               @input="updateHasOneField(rel.key, sub.key, $event)"
             />
+            <p
+              v-for="(msg, idx) in mapper.errors.value[`${rel.key}.${sub.key}`] ?? []"
+              :id="`err-${idPrefix}-${domKey(`${rel.key}.${sub.key}`)}-${idx}`"
+              :key="`err-${rel.key}-${sub.key}-${idx}`"
+              class="ocr-mapper-msg-error"
+            >
+              {{ msg }}
+            </p>
+            <p
+              v-for="(warn, idx) in mapper.warnings.value[`${rel.key}.${sub.key}`] ?? []"
+              :id="`warn-${idPrefix}-${domKey(`${rel.key}.${sub.key}`)}-${idx}`"
+              :key="`warn-${rel.key}-${sub.key}-${idx}`"
+              class="ocr-mapper-msg-warning"
+            >
+              {{ warn.message }}
+            </p>
           </div>
         </div>
 
         <!-- HasMany repeatable rows -->
-        <div v-else-if="rel.kind === 'has_many'" class="ocr-mapper-hasmany">
+        <div
+          v-else-if="rel.kind === 'has_many'"
+          :ref="(el) => setFieldRef(rel.key, el)"
+          tabindex="-1"
+          class="ocr-mapper-hasmany"
+        >
           <div
             v-for="(row, rIdx) in getHasManyRows(rel.key)"
             :key="`${rel.key}-row-${rIdx}`"
@@ -764,21 +972,50 @@ defineExpose({
           >
             <div class="ocr-mapper-row-grid">
               <div v-for="sub in rel.fields ?? []" :key="`${rel.key}.${rIdx}.${sub.key}`">
-                <label :for="`hm-${rel.key}-${rIdx}-${sub.key}`" class="ocr-label">{{ sub.label }}</label>
+                <label :for="`hm-${idPrefix}-${domKey(rel.key)}-${rIdx}-${domKey(sub.key)}`" class="ocr-label">
+                  {{ sub.label }}
+                  <span v-if="sub.required" class="ocr-mapper-req" aria-hidden="true">*</span>
+                </label>
                 <input
-                  :id="`hm-${rel.key}-${rIdx}-${sub.key}`"
+                  :id="`hm-${idPrefix}-${domKey(rel.key)}-${rIdx}-${domKey(sub.key)}`"
+                  :ref="(el) => setFieldRef(`${rel.key}.${rIdx}.${sub.key}`, el)"
                   type="text"
                   class="ocr-input ocr-focus-ring"
+                  :class="{
+                    'ocr-input-error': (mapper.errors.value[`${rel.key}.${rIdx}.${sub.key}`]?.length ?? 0) > 0,
+                    'ocr-input-warning':
+                      (mapper.errors.value[`${rel.key}.${rIdx}.${sub.key}`]?.length ?? 0) === 0 &&
+                      (mapper.warnings.value[`${rel.key}.${rIdx}.${sub.key}`]?.length ?? 0) > 0,
+                  }"
                   :value="String(row[sub.key] ?? '')"
+                  :aria-required="sub.required ? 'true' : undefined"
+                  :aria-invalid="(mapper.errors.value[`${rel.key}.${rIdx}.${sub.key}`]?.length ?? 0) > 0 ? 'true' : undefined"
+                  :aria-describedby="fieldDescribedBy(`${rel.key}.${rIdx}.${sub.key}`)"
                   @focus="focusFieldPath(`${rel.key}.${rIdx}.${sub.key}`)"
                   @input="updateHasManyCell(rel.key, rIdx, sub.key, $event)"
                 />
+                <p
+                  v-for="(msg, idx) in mapper.errors.value[`${rel.key}.${rIdx}.${sub.key}`] ?? []"
+                  :id="`err-${idPrefix}-${domKey(`${rel.key}.${rIdx}.${sub.key}`)}-${idx}`"
+                  :key="`err-${rel.key}-${rIdx}-${sub.key}-${idx}`"
+                  class="ocr-mapper-msg-error"
+                >
+                  {{ msg }}
+                </p>
+                <p
+                  v-for="(warn, idx) in mapper.warnings.value[`${rel.key}.${rIdx}.${sub.key}`] ?? []"
+                  :id="`warn-${idPrefix}-${domKey(`${rel.key}.${rIdx}.${sub.key}`)}-${idx}`"
+                  :key="`warn-${rel.key}-${rIdx}-${sub.key}-${idx}`"
+                  class="ocr-mapper-msg-warning"
+                >
+                  {{ warn.message }}
+                </p>
               </div>
             </div>
             <button
               type="button"
               class="ocr-btn ocr-btn-ghost ocr-btn-sm ocr-focus-ring"
-              :aria-label="`Remove row ${rIdx + 1}`"
+              :aria-label="`Remove ${rel.label} row ${rIdx + 1}`"
               @click="removeHasManyRow(rel.key, rIdx)"
             >
               Remove row
@@ -790,9 +1027,27 @@ defineExpose({
             class="ocr-btn ocr-btn-sm ocr-focus-ring"
             @click="addHasManyRow(rel)"
           >
-            Add row
+            Add {{ rel.label }} row
           </button>
         </div>
+
+        <p
+          v-for="(msg, idx) in mapper.errors.value[rel.key] ?? []"
+          :id="`err-${idPrefix}-${domKey(rel.key)}-${idx}`"
+          :key="`err-rel-${rel.key}-${idx}`"
+          class="ocr-mapper-msg-error"
+        >
+          {{ msg }}
+        </p>
+
+        <p
+          v-for="(warn, idx) in mapper.warnings.value[rel.key] ?? []"
+          :id="`warn-${idPrefix}-${domKey(rel.key)}-${idx}`"
+          :key="`warn-rel-${rel.key}-${idx}`"
+          class="ocr-mapper-msg-warning"
+        >
+          {{ warn.message }}
+        </p>
       </div>
 
       <!-- Computed values summary -->
@@ -841,9 +1096,10 @@ defineExpose({
       <button
         type="button"
         class="ocr-btn ocr-btn-sm ocr-focus-ring"
+        :disabled="mapper.isUndoing.value"
         @click="handleUndo"
       >
-        {{ t.actions.undo }}
+        {{ mapper.isUndoing.value ? 'Undoing…' : t.actions.undo }}
       </button>
     </div>
     <p v-else-if="undoStatusMessage" class="ocr-banner ocr-banner-info ocr-mapper-undo-toast" role="status" aria-live="polite">
@@ -1046,6 +1302,38 @@ defineExpose({
   font-size: 0.875rem;
   font-weight: 600;
   color: var(--ocr-text);
+}
+
+.ocr-mapper-selected-rels {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem;
+}
+
+.ocr-mapper-selected-pill {
+  gap: 0.25rem;
+  padding-right: 0.25rem;
+}
+
+.ocr-mapper-pill-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.5rem;
+  min-height: 1.5rem;
+  padding: 0;
+  border: 0;
+  border-radius: 9999px;
+  background: transparent;
+  color: inherit;
+  font-size: 0.875rem;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.ocr-mapper-pill-clear:hover {
+  background-color: var(--ocr-surface);
 }
 
 .ocr-mapper-candidates {

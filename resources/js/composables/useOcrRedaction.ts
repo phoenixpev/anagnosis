@@ -39,6 +39,7 @@ export interface UseOcrRedactionReturn {
   isCommitting: Readonly<Ref<boolean>>;
   error: Readonly<Ref<string | null>>;
   addBox: (page: number, bbox: BoundingBox, opts?: AddRedactionBoxOptions) => RedactionBox;
+  updateBox: (page: number, id: string, bbox: BoundingBox) => boolean;
   removeBox: (page: number, id: string) => void;
   clearPage: (page: number) => void;
   clearAll: () => void;
@@ -123,6 +124,23 @@ export function useOcrRedaction(options: UseOcrRedactionOptions = {}): UseOcrRed
     };
 
     return newBox;
+  };
+
+  const updateBox = (page: number, id: string, bbox: BoundingBox): boolean => {
+    const pageNumber = Math.max(1, Math.round(page));
+    const existing = boxesByPage.value[pageNumber];
+    if (existing === undefined || !existing.some((box) => box.id === id)) {
+      return false;
+    }
+
+    pushHistory();
+    boxesByPage.value = {
+      ...boxesByPage.value,
+      [pageNumber]: existing.map((box) =>
+        box.id === id ? { ...box, bbox: clampBbox(bbox) } : box,
+      ),
+    };
+    return true;
   };
 
   const removeBox = (page: number, id: string): void => {
@@ -257,6 +275,7 @@ export function useOcrRedaction(options: UseOcrRedactionOptions = {}): UseOcrRed
     isCommitting: readonly(isCommitting),
     error: readonly(error),
     addBox,
+    updateBox,
     removeBox,
     clearPage,
     clearAll,

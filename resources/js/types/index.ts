@@ -479,7 +479,9 @@ export interface OcrFieldSchema {
   default?: unknown;
   options?: Record<string, unknown>;
   rules?: string[];
+  help?: string | null;
   help_text?: string | null;
+  frontend?: Record<string, unknown>;
 }
 
 export type OcrRelationKind = 'belongs_to' | 'has_one' | 'has_many' | 'belongs_to_many';
@@ -489,24 +491,32 @@ export interface OcrRelationSchema {
   label: string;
   kind: OcrRelationKind;
   required?: boolean;
+  nullable?: boolean;
   allow_create?: boolean;
+  display_column?: string;
+  search_columns?: string[];
   display_field?: string;
   search_fields?: string[];
   fields?: OcrFieldSchema[];
-  min_items?: number;
-  max_items?: number;
+  min_items?: number | null;
+  max_items?: number | null;
 }
 
 export interface OcrTargetSchema {
   key: string;
   label: string;
   description?: string | null;
-  can_create: boolean;
+  can_create?: boolean;
   can_update?: boolean;
   supports_upsert?: boolean;
   fields: OcrFieldSchema[];
   relations: OcrRelationSchema[];
+  computed_keys?: string[];
   computed_fields?: OcrFieldSchema[];
+  sensitive_fields?: string[];
+  pii_fields?: string[];
+  provenance_enabled?: boolean;
+  requires_approval?: boolean;
 }
 
 export interface RelationCandidate {
@@ -815,10 +825,19 @@ export interface AuditLogEntry {
 
 export interface PaginatedResponse<T> {
   data: T[];
-  current_page: number;
-  last_page: number;
-  per_page: number;
-  total: number;
+  links?:
+    | Record<string, string | null>
+    | Array<{ url: string | null; label: string; active: boolean }>;
+  meta?: {
+    current_page: number;
+    last_page: number;
+    per_page: number;
+    total: number;
+  };
+  current_page?: number;
+  last_page?: number;
+  per_page?: number;
+  total?: number;
 }
 
 export interface OcrTranslations {

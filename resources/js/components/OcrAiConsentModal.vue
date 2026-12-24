@@ -123,7 +123,11 @@ const safePrivacyPolicyUrl = computed<string | null>(() => {
   }
 
   const trimmed = raw.trim();
-  if (trimmed.startsWith('https://') || trimmed.startsWith('http://') || trimmed.startsWith('/')) {
+  if (
+    trimmed.startsWith('https://') ||
+    trimmed.startsWith('http://') ||
+    (trimmed.startsWith('/') && !trimmed.startsWith('//'))
+  ) {
     return trimmed;
   }
 
@@ -260,12 +264,7 @@ watch(
       inspectorExpanded.value = false;
       attachModalEffects();
       await nextTick();
-      const first = getFocusableElements()[0];
-      if (first !== undefined) {
-        first.focus();
-      } else {
-        dialogRef.value?.focus();
-      }
+      dialogRef.value?.focus();
       return;
     }
 
@@ -403,7 +402,7 @@ function handleOpenRedaction(): void {
                   rel="noopener noreferrer"
                   class="ocr-consent-policy-link ocr-focus-ring"
                 >
-                  View privacy policy
+                  View privacy policy<span class="ocr-sr-only"> (opens in a new tab)</span>
                 </a>
               </dd>
             </div>
@@ -486,28 +485,28 @@ function handleOpenRedaction(): void {
 
           <!-- Pseudonymization toggle -->
           <div class="ocr-consent-toggle-row">
-            <input
-              :id="pseudonymizeId"
-              v-model="localPseudonymize"
-              type="checkbox"
-              class="ocr-consent-checkbox ocr-focus-ring"
-            />
             <label :for="pseudonymizeId" class="ocr-consent-check-label">
-              {{ t.consent.pseudonymize_label }}
+              <input
+                :id="pseudonymizeId"
+                v-model="localPseudonymize"
+                type="checkbox"
+                class="ocr-consent-checkbox ocr-focus-ring"
+              />
+              <span>{{ t.consent.pseudonymize_label }}</span>
             </label>
           </div>
 
           <!-- Explicit unchecked-by-default confirmation checkbox -->
           <div class="ocr-panel-muted ocr-consent-confirm-box">
-            <input
-              ref="confirmCheckboxEl"
-              :id="confirmCheckboxId"
-              v-model="confirmed"
-              type="checkbox"
-              class="ocr-consent-checkbox ocr-focus-ring"
-            />
             <label :for="confirmCheckboxId" class="ocr-consent-confirm-label">
-              {{ confirmLabelText }}
+              <input
+                ref="confirmCheckboxEl"
+                :id="confirmCheckboxId"
+                v-model="confirmed"
+                type="checkbox"
+                class="ocr-consent-checkbox ocr-focus-ring"
+              />
+              <span>{{ confirmLabelText }}</span>
             </label>
           </div>
         </div>
@@ -743,13 +742,9 @@ function handleOpenRedaction(): void {
 .ocr-consent-toggle-row {
   display: flex;
   align-items: center;
-  gap: 0.625rem;
 }
 
 .ocr-consent-confirm-box {
-  display: flex;
-  align-items: flex-start;
-  gap: 0.625rem;
   padding: 0.75rem 0.875rem;
   border-color: var(--ocr-border-strong);
 }
@@ -764,12 +759,20 @@ function handleOpenRedaction(): void {
 }
 
 .ocr-consent-check-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.625rem;
+  min-height: 1.5rem;
   font-size: 0.875rem;
   color: var(--ocr-text);
   cursor: pointer;
 }
 
 .ocr-consent-confirm-label {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.625rem;
+  min-height: 1.5rem;
   font-size: 0.875rem;
   font-weight: 600;
   color: var(--ocr-text);

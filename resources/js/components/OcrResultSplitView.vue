@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, shallowRef, useId, useTemplateRef, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, shallowRef, useId, useTemplateRef, watch } from 'vue';
 import type {
   BoundingBox,
   ExportFormat,
@@ -43,9 +43,17 @@ const emit = defineEmits<{
 const confidenceSliderId = useId();
 const textAreaId = useId();
 const exportMenuId = useId();
+const editorTabId = useId();
+const syncTabId = useId();
+const editorPanelId = useId();
+const syncPanelId = useId();
 const exportContainerRef = useTemplateRef<HTMLElement>('exportContainerEl');
+const exportTriggerRef = useTemplateRef<HTMLButtonElement>('exportTriggerEl');
+const editorTabRef = useTemplateRef<HTMLButtonElement>('editorTabEl');
+const syncTabRef = useTemplateRef<HTMLButtonElement>('syncTabEl');
 const wordButtonRefs = new Map<number, HTMLButtonElement>();
 const syncChipRefs = new Map<number, HTMLButtonElement>();
+const exportItemRefs = new Map<number, HTMLButtonElement>();
 
 const t = computed(() => resolveTranslations(translations));
 
@@ -111,6 +119,17 @@ const currentPage = computed<OcrPageResult | null>(() => {
 });
 
 const currentWords = computed<readonly OcrWord[]>(() => currentPage.value?.words ?? []);
+const rovingWordIndex = computed<number>(() => {
+  const total = currentWords.value.length;
+  if (total === 0) {
+    return 0;
+  }
+  const idx = selectedWordIndex.value;
+  if (idx === null || idx < 0 || idx >= total) {
+    return 0;
+  }
+  return idx;
+});
 
 const currentPreviewUrl = computed<string | null>(() => {
   if (!scan) {
@@ -166,6 +185,14 @@ function setSyncChipRef(index: number, el: unknown): void {
     syncChipRefs.set(index, el);
   } else {
     syncChipRefs.delete(index);
+  }
+}
+
+function setExportItemRef(index: number, el: unknown): void {
+  if (el instanceof HTMLButtonElement) {
+    exportItemRefs.set(index, el);
+  } else {
+    exportItemRefs.delete(index);
   }
 }
 
@@ -273,6 +300,121 @@ function onOverlayKeydown(index: number, event: KeyboardEvent): void {
     const prevIdx = (index - 1 + total) % total;
     selectedWordIndex.value = prevIdx;
     wordButtonRefs.get(prevIdx)?.focus();
+    return;
+  }
+
+  if (event.key === 'Home') {
+    event.preventDefault();
+    selectedWordIndex.value = 0;
+    wordButtonRefs.get(0)?.focus();
+    return;
+  }
+
+  if (event.key === 'End') {
+    event.preventDefault();
+    const lastIdx = total - 1;
+    selectedWordIndex.value = lastIdx;
+    wordButtonRefs.get(lastIdx)?.focus();
+  }
+}
+
+function onTabKeydown(mode: 'editor' | 'sync', event: KeyboardEvent): void {
+  let targetMode: 'editor' | 'sync' | null = null;
+  if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+    targetMode = mode === 'editor' ? 'sync' : 'editor';
+  } else if (event.key === 'Home') {
+    targetMode = 'editor';
+  } else if (event.key === 'End') {
+    targetMode = 'sync';
+  }
+
+  if (targetMode === null) {
+    return;
+  }
+
+  event.preventDefault();
+  rightPaneMode.value = targetMode;
+  void nextTick(() => {
+    if (targetMode === 'editor') {
+      editorTabRef.value?.focus();
+    } else {
+      syncTabRef.value?.focus();
+    }
+  });
+}
+
+function closeExportMenu(restoreFocus: boolean): void {
+  if (!exportMenuOpen.value) {
+    return;
+  }
+  exportMenuOpen.value = false;
+  if (restoreFocus) {
+    void nextTick(() => {
+      exportTriggerRef.value?.focus();
+    });
+  }
+}
+
+function openExportMenuAt(focusIndex: number): void {
+  exportMenuOpen.value = true;
+  void nextTick(() => {
+    const safeIdx = Math.max(0, Math.min(EXPORT_FORMATS.length - 1, focusIndex));
+    exportItemRefs.get(safeIdx)?.focus();
+  });
+}
+
+function onExportTriggerKeydown(event: KeyboardEvent): void {
+  if (event.key === 'ArrowDown' || event.key === 'Enter' || event.key === ' ') {
+    event.preventDefault();
+    openExportMenuAt(0);
+    return;
+  }
+
+  if (event.key === 'ArrowUp') {
+    event.preventDefault();
+    openExportMenuAt(EXPORT_FORMATS.length - 1);
+  }
+}
+
+function onExportMenuKeydown(index: number, event: KeyboardEvent): void {
+  const total = EXPORT_FORMATS.length;
+  if (total === 0) {
+    return;
+  }
+
+  if (event.key === 'ArrowDown') {
+    event.preventDefault();
+    exportItemRefs.get((index + 1) % total)?.focus();
+    return;
+  }
+
+  if (event.key === 'ArrowUp') {
+    event.preventDefault();
+    exportItemRefs.get((index - 1 + total) % total)?.focus();
+    return;
+  }
+
+  if (event.key === 'Home') {
+    event.preventDefault();
+    exportItemRefs.get(0)?.focus();
+    return;
+  }
+
+  if (event.key === 'End') {
+    event.preventDefault();
+    exportItemRefs.get(total - 1)?.focus();
+    return;
+  }
+
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    event.stopPropagation();
+    closeExportMenu(true);
+    return;
+  }
+
+  if (event.key === 'Tab') {
+    closeExportMenu(false);
   }
 }
 
@@ -285,7 +427,8 @@ function onDocumentClick(event: MouseEvent): void {
 
 function onDocumentKeydown(event: KeyboardEvent): void {
   if (event.key === 'Escape' && exportMenuOpen.value) {
-    exportMenuOpen.value = false;
+    event.preventDefault();
+    closeExportMenu(true);
   }
 }
 
@@ -314,7 +457,7 @@ onBeforeUnmount(() => {
 });
 
 function handleExport(format: ExportFormat): void {
-  exportMenuOpen.value = false;
+  closeExportMenu(true);
   emit('export', format);
 }
 
@@ -448,12 +591,14 @@ function zoomFit(): void {
 
           <div ref="exportContainerEl" class="ocr-sv-export-wrap">
             <button
+              ref="exportTriggerEl"
               type="button"
               class="ocr-btn ocr-btn-primary ocr-btn-sm ocr-focus-ring"
               aria-haspopup="menu"
               :aria-expanded="exportMenuOpen"
               :aria-controls="exportMenuId"
-              @click="exportMenuOpen = !exportMenuOpen"
+              @click="exportMenuOpen ? closeExportMenu(false) : openExportMenuAt(0)"
+              @keydown="onExportTriggerKeydown"
             >
               {{ t.actions.export }}
             </button>
@@ -464,12 +609,14 @@ function zoomFit(): void {
               role="menu"
               class="ocr-sv-export-menu"
             >
-              <li v-for="item in EXPORT_FORMATS" :key="item.format" role="none">
+              <li v-for="(item, idx) in EXPORT_FORMATS" :key="item.format" role="none">
                 <button
+                  :ref="(el) => setExportItemRef(idx, el)"
                   type="button"
                   role="menuitem"
                   class="ocr-sv-export-item ocr-focus-ring"
                   @click="handleExport(item.format)"
+                  @keydown="onExportMenuKeydown(idx, $event)"
                 >
                   {{ item.label }}
                 </button>
@@ -507,6 +654,7 @@ function zoomFit(): void {
               :key="`w-${currentPageNumber}-${idx}`"
               :ref="(el) => setWordRef(idx, el)"
               type="button"
+              :tabindex="idx === rovingWordIndex ? 0 : -1"
               :class="wordClass(word, idx)"
               :style="bboxStyle(word.bbox)"
               :aria-label="`${word.text} (${Math.round(word.confidence * 100)}% confidence)`"
@@ -542,29 +690,46 @@ function zoomFit(): void {
           <div class="ocr-sv-pane-header">
             <div class="ocr-sv-pane-tabs" role="tablist" aria-label="Text view mode">
               <button
+                :id="editorTabId"
+                ref="editorTabEl"
                 type="button"
                 role="tab"
                 class="ocr-btn ocr-btn-sm ocr-focus-ring"
                 :class="{ 'ocr-btn-active': rightPaneMode === 'editor' }"
                 :aria-selected="rightPaneMode === 'editor'"
+                :aria-controls="editorPanelId"
+                :tabindex="rightPaneMode === 'editor' ? 0 : -1"
                 @click="rightPaneMode = 'editor'"
+                @keydown="onTabKeydown('editor', $event)"
               >
                 {{ editable ? 'Editable text' : 'Extracted text' }}
               </button>
               <button
+                :id="syncTabId"
+                ref="syncTabEl"
                 type="button"
                 role="tab"
                 class="ocr-btn ocr-btn-sm ocr-focus-ring"
                 :class="{ 'ocr-btn-active': rightPaneMode === 'sync' }"
                 :aria-selected="rightPaneMode === 'sync'"
+                :aria-controls="syncPanelId"
+                :tabindex="rightPaneMode === 'sync' ? 0 : -1"
                 @click="rightPaneMode = 'sync'"
+                @keydown="onTabKeydown('sync', $event)"
               >
                 Word sync ({{ currentWords.length }})
               </button>
             </div>
           </div>
 
-          <div v-if="rightPaneMode === 'editor'" class="ocr-sv-editor-wrap">
+          <div
+            v-if="rightPaneMode === 'editor'"
+            :id="editorPanelId"
+            role="tabpanel"
+            :aria-labelledby="editorTabId"
+            tabindex="0"
+            class="ocr-sv-editor-wrap ocr-focus-ring"
+          >
             <label :for="textAreaId" class="ocr-sr-only">Extracted OCR text</label>
             <textarea
               v-if="editable"
@@ -576,20 +741,32 @@ function zoomFit(): void {
             <pre v-else class="ocr-sv-readonly-pre">{{ localText }}</pre>
           </div>
 
-          <div v-else class="ocr-sv-chips-wrap" role="list" aria-label="Recognized words">
-            <button
-              v-for="(word, idx) in currentWords"
-              :key="`c-${currentPageNumber}-${idx}`"
-              :ref="(el) => setSyncChipRef(idx, el)"
-              type="button"
-              role="listitem"
-              :class="chipClass(word, idx)"
-              :title="`${Math.round(word.confidence * 100)}% confidence`"
-              @click="selectWord(word, idx, $event, false)"
-            >
-              <span>{{ word.text }}</span>
-              <span class="ocr-sv-chip-pct ocr-tabular">{{ Math.round(word.confidence * 100) }}%</span>
-            </button>
+          <div
+            v-else
+            :id="syncPanelId"
+            role="tabpanel"
+            :aria-labelledby="syncTabId"
+            tabindex="0"
+            class="ocr-sv-panel-scroll ocr-focus-ring"
+          >
+            <ul class="ocr-sv-chips-wrap" aria-label="Recognized words">
+              <li
+                v-for="(word, idx) in currentWords"
+                :key="`c-${currentPageNumber}-${idx}`"
+                class="ocr-sv-chip-item"
+              >
+                <button
+                  :ref="(el) => setSyncChipRef(idx, el)"
+                  type="button"
+                  :class="chipClass(word, idx)"
+                  :title="`${Math.round(word.confidence * 100)}% confidence`"
+                  @click="selectWord(word, idx, $event, false)"
+                >
+                  <span>{{ word.text }}</span>
+                  <span class="ocr-sv-chip-pct ocr-tabular">{{ Math.round(word.confidence * 100) }}%</span>
+                </button>
+              </li>
+            </ul>
           </div>
         </div>
       </div>
@@ -788,8 +965,15 @@ function zoomFit(): void {
   border: 1px solid rgba(29, 78, 216, 0.4);
 }
 
-.ocr-sv-word-dimmed {
-  opacity: 0.2;
+.ocr-sv-word-box.ocr-sv-word-dimmed {
+  opacity: 0.35;
+}
+
+.ocr-sv-chip.ocr-sv-word-dimmed {
+  opacity: 1;
+  background-color: var(--ocr-surface-subtle);
+  color: var(--ocr-text-muted);
+  border: 1px dashed var(--ocr-control-border);
 }
 
 .ocr-sv-field-highlight {
@@ -849,14 +1033,23 @@ function zoomFit(): void {
   word-break: break-word;
 }
 
-.ocr-sv-chips-wrap {
+.ocr-sv-panel-scroll {
   flex: 1;
-  padding: 0.75rem;
   overflow-y: auto;
+}
+
+.ocr-sv-chips-wrap {
+  list-style: none;
+  margin: 0;
+  padding: 0.75rem;
   display: flex;
   flex-wrap: wrap;
   align-content: flex-start;
   gap: 0.375rem;
+}
+
+.ocr-sv-chip-item {
+  display: inline-flex;
 }
 
 .ocr-sv-chip {

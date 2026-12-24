@@ -69,6 +69,10 @@ const zoneAnchorTextId = useId();
 const zoneDirectionId = useId();
 const zoneRegexId = useId();
 const zoneTextId = useId();
+const zoneXId = useId();
+const zoneYId = useId();
+const zoneWId = useId();
+const zoneHId = useId();
 const packImportId = useId();
 
 const t = computed(() => resolveTranslations(translations));
@@ -100,7 +104,10 @@ watch(
   (next) => {
     if (next !== null && next !== undefined) {
       builder.setTemplate(next);
+      return;
     }
+    builder.reset();
+    saveSuccessMessage.value = null;
   },
 );
 
@@ -164,6 +171,11 @@ const selectedZone = computed(() => {
 });
 
 const pages = computed(() => scan?.result?.pages ?? []);
+const extraPages = computed(() => pages.value.filter((p) => p.page_number > 1));
+
+const activeDrawToolLabel = computed<string>(
+  () => ZONE_TYPES.find((item) => item.value === drawTool.value)?.label ?? drawTool.value,
+);
 
 const previewUrl = computed<string | null>(() => {
   if (!scan) {
@@ -198,12 +210,11 @@ const availableTargetFieldPaths = computed<string[]>(() => {
     paths.push(field.path ?? field.key);
   }
   for (const rel of targetSchema.relations) {
+    paths.push(rel.key);
     if (rel.fields && rel.fields.length > 0) {
       for (const sub of rel.fields) {
         paths.push(`${rel.key}.${sub.key}`);
       }
-    } else {
-      paths.push(rel.key);
     }
   }
   return paths;
@@ -257,6 +268,7 @@ type DragState =
 
 let activeDrag: DragState | null = null;
 let revokeDownloadTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingDownloadUrl: string | null = null;
 
 function createZoneId(type: ZoneType): string {
   const randomPart =
@@ -360,6 +372,35 @@ function onWindowPointerMove(event: PointerEvent): void {
   }
 }
 
+function createZoneFromRect(bbox: BoundingBox): void {
+  const count = builder.zones.value.length + 1;
+  const zoneType = drawTool.value;
+  const newZone: OcrTemplateZone = {
+    id: createZoneId(zoneType),
+    type: zoneType,
+    key: zoneType === 'field' || zoneType === 'repeating_group' ? `${zoneType}_${count}` : undefined,
+    label: `${activeDrawToolLabel.value} ${count}`,
+    page_target: activePage.value,
+    bbox: clampBbox(bbox),
+    strategy: zoneType === 'field' ? 'zone' : zoneType === 'repeating_group' ? 'table' : undefined,
+    transforms: zoneType === 'field' ? [{ type: 'trim' }] : undefined,
+    weight: zoneType === 'anchor' ? 1.0 : undefined,
+    required: zoneType === 'anchor' ? true : undefined,
+    fuzzy_tolerance: zoneType === 'anchor' ? 0.8 : undefined,
+  };
+  builder.addZone(newZone);
+}
+
+function addDefaultZone(): void {
+  const offset = (builder.zones.value.length % 5) * 0.03;
+  createZoneFromRect({
+    x: 0.1 + offset,
+    y: 0.1 + offset,
+    w: 0.3,
+    h: 0.08,
+  });
+}
+
 function onWindowPointerUp(): void {
   const completed = activeDrag;
   activeDrag = null;
@@ -371,22 +412,7 @@ function onWindowPointerUp(): void {
     draftRect.value.w >= 0.015 &&
     draftRect.value.h >= 0.012
   ) {
-    const count = builder.zones.value.length + 1;
-    const zoneType = drawTool.value;
-    const newZone: OcrTemplateZone = {
-      id: createZoneId(zoneType),
-      type: zoneType,
-      key: zoneType === 'field' ? `field_${count}` : undefined,
-      label: `${ZONE_TYPES.find((z) => z.value === zoneType)?.label ?? zoneType} ${count}`,
-      page_target: activePage.value,
-      bbox: { ...draftRect.value },
-      strategy: zoneType === 'field' ? 'zone' : undefined,
-      transforms: zoneType === 'field' ? [{ type: 'trim' }] : undefined,
-      weight: zoneType === 'anchor' ? 1.0 : undefined,
-      required: zoneType === 'anchor' ? true : undefined,
-      fuzzy_tolerance: zoneType === 'anchor' ? 0.8 : undefined,
-    };
-    builder.addZone(newZone);
+    createZoneFromRect({ ...draftRect.value });
   }
 
   draftRect.value = null;
@@ -429,6 +455,12 @@ function onResizePointerDown(zone: { readonly id: string; readonly bbox: Readonl
 }
 
 function onZoneKeydown(zone: { readonly id: string; readonly bbox: Readonly<BoundingBox> }, event: KeyboardEvent): void {
+  if (event.key === 'Enter' || event.key === ' ') {
+    event.preventDefault();
+    builder.selectZone(zone.id);
+    return;
+  }
+
   if (event.key === 'Delete' || event.key === 'Backspace') {
     event.preventDefault();
     builder.removeZone(zone.id);
@@ -454,6 +486,55 @@ function onZoneKeydown(zone: { readonly id: string; readonly bbox: Readonly<Boun
       h: zone.bbox.h,
     },
   });
+}
+
+function onResizeKeydown(zone: { readonly id: string; readonly bbox: Readonly<BoundingBox> }, event: KeyboardEvent): void {
+  const step = event.shiftKey ? 0.02 : 0.005;
+  let dw = 0;
+  let dh = 0;
+
+  if (event.key === 'ArrowLeft') dw = -step;
+  else if (event.key === 'ArrowRight') dw = step;
+  else if (event.key === 'ArrowUp') dh = -step;
+  else if (event.key === 'ArrowDown') dh = step;
+  else return;
+
+  event.preventDefault();
+  builder.updateZone(zone.id, {
+    bbox: {
+      x: zone.bbox.x,
+      y: zone.bbox.y,
+      w: clamp(zone.bbox.w + dw, 0.02, Math.max(0.02, 1 - zone.bbox.x)),
+      h: clamp(zone.bbox.h + dh, 0.015, Math.max(0.015, 1 - zone.bbox.y)),
+    },
+  });
+}
+
+function onZoneCoordPctInput(axis: 'x' | 'y' | 'w' | 'h', event: Event): void {
+  const el = event.target;
+  if (!(el instanceof HTMLInputElement)) {
+    return;
+  }
+  const zone = selectedZone.value;
+  if (!zone) {
+    return;
+  }
+  const parsed = Number.parseFloat(el.value);
+  if (!Number.isFinite(parsed)) {
+    return;
+  }
+  const ratio = clamp(parsed / 100, 0, 1);
+  const next: BoundingBox = { ...zone.bbox };
+  if (axis === 'x') {
+    next.x = clamp(ratio, 0, Math.max(0, 1 - next.w));
+  } else if (axis === 'y') {
+    next.y = clamp(ratio, 0, Math.max(0, 1 - next.h));
+  } else if (axis === 'w') {
+    next.w = clamp(ratio, 0.01, Math.max(0.01, 1 - next.x));
+  } else {
+    next.h = clamp(ratio, 0.01, Math.max(0.01, 1 - next.y));
+  }
+  patchSelected({ bbox: next });
 }
 
 function slugify(value: string): string {
@@ -657,10 +738,23 @@ function onTextValue(event: Event, key: 'label' | 'key' | 'target_field_path' | 
   else if (key === 'text') patchSelected({ text: value });
 }
 
+function revokePendingDownloadUrl(): void {
+  if (revokeDownloadTimer !== null) {
+    clearTimeout(revokeDownloadTimer);
+    revokeDownloadTimer = null;
+  }
+  if (pendingDownloadUrl !== null) {
+    URL.revokeObjectURL(pendingDownloadUrl);
+    pendingDownloadUrl = null;
+  }
+}
+
 function handleExportPack(): void {
+  revokePendingDownloadUrl();
   const pack = builder.exportPack();
   const blob = new Blob([JSON.stringify(pack, null, 2)], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
+  pendingDownloadUrl = url;
   const anchor = document.createElement('a');
   anchor.href = url;
   anchor.download = `${builder.template.value.slug || 'ocr-template'}.pack.json`;
@@ -668,12 +762,8 @@ function handleExportPack(): void {
   anchor.click();
   anchor.remove();
 
-  if (revokeDownloadTimer !== null) {
-    clearTimeout(revokeDownloadTimer);
-  }
   revokeDownloadTimer = setTimeout(() => {
-    URL.revokeObjectURL(url);
-    revokeDownloadTimer = null;
+    revokePendingDownloadUrl();
   }, 1000);
 }
 
@@ -715,10 +805,7 @@ async function handleSave(): Promise<void> {
 
 onBeforeUnmount(() => {
   stopPointerTracking();
-  if (revokeDownloadTimer !== null) {
-    clearTimeout(revokeDownloadTimer);
-    revokeDownloadTimer = null;
-  }
+  revokePendingDownloadUrl();
 });
 </script>
 
@@ -798,7 +885,8 @@ onBeforeUnmount(() => {
           type="file"
           accept="application/json,.json"
           class="ocr-sr-only"
-          aria-label="Import template pack JSON file"
+          tabindex="-1"
+          aria-hidden="true"
           @change="handleImportFile"
         />
         <button
@@ -876,6 +964,7 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="ocr-btn ocr-btn-sm ocr-focus-ring"
+            :aria-label="`Remap ${item.zone.label}`"
             @click="builder.selectZone(item.zone.id)"
           >
             Remap
@@ -883,6 +972,7 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="ocr-btn ocr-btn-ghost ocr-btn-sm ocr-focus-ring"
+            :aria-label="`Delete zone ${item.zone.label}`"
             @click="builder.removeZone(item.zone.id)"
           >
             Delete zone
@@ -906,9 +996,18 @@ onBeforeUnmount(() => {
         type="button"
         class="ocr-btn ocr-btn-sm ocr-focus-ring"
         :class="{ 'ocr-btn-active': drawTool === item.value }"
+        :aria-pressed="drawTool === item.value"
         @click="drawTool = item.value"
       >
         {{ item.label }}
+      </button>
+
+      <button
+        type="button"
+        class="ocr-btn ocr-btn-sm ocr-focus-ring"
+        @click="addDefaultZone"
+      >
+        Add {{ activeDrawToolLabel }} zone
       </button>
 
       <div v-if="pages.length > 1" class="ocr-tb-page-picker">
@@ -956,25 +1055,32 @@ onBeforeUnmount(() => {
           <div
             v-for="zone in visibleZones"
             :key="zone.id"
-            tabindex="0"
-            role="button"
-            class="ocr-tb-zone ocr-focus-ring"
+            role="group"
+            class="ocr-tb-zone"
             :class="[
               zoneCssClass(zone.type),
               builder.selectedZoneId.value === zone.id ? 'ocr-tb-zone-selected' : '',
             ]"
             :style="zoneStyle(zone.bbox)"
             :aria-label="`${zone.type} zone: ${zone.label}`"
-            :aria-pressed="builder.selectedZoneId.value === zone.id"
-            @pointerdown.stop="onZonePointerDown(zone, $event)"
-            @keydown="onZoneKeydown(zone, $event)"
           >
-            <span class="ocr-tb-zone-tag">{{ zone.label }}</span>
             <button
               type="button"
-              class="ocr-tb-resize-handle"
+              class="ocr-tb-zone-hit ocr-focus-ring"
+              :aria-label="`Select and move ${zone.type} zone: ${zone.label}`"
+              :aria-pressed="builder.selectedZoneId.value === zone.id"
+              @click="builder.selectZone(zone.id)"
+              @pointerdown.stop="onZonePointerDown(zone, $event)"
+              @keydown.stop="onZoneKeydown(zone, $event)"
+            >
+              <span class="ocr-tb-zone-tag">{{ zone.label }}</span>
+            </button>
+            <button
+              type="button"
+              class="ocr-tb-resize-handle ocr-focus-ring"
               :aria-label="`Resize ${zone.label}`"
               @pointerdown.stop="onResizePointerDown(zone)"
+              @keydown.stop="onResizeKeydown(zone, $event)"
             />
           </div>
 
@@ -1004,6 +1110,7 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="ocr-tb-zone-select ocr-focus-ring"
+                :aria-pressed="builder.selectedZoneId.value === zone.id"
                 @click="builder.selectZone(zone.id)"
               >
                 <span class="ocr-tb-zone-name">{{ zone.label }}</span>
@@ -1072,8 +1179,7 @@ onBeforeUnmount(() => {
                 <option value="">All pages</option>
                 <option value="1">Page 1</option>
                 <option
-                  v-for="p in pages"
-                  v-show="p.page_number > 1"
+                  v-for="p in extraPages"
                   :key="`pg-${p.page_number}`"
                   :value="String(p.page_number)"
                 >
@@ -1346,6 +1452,61 @@ onBeforeUnmount(() => {
             </div>
           </template>
 
+          <div class="ocr-tb-form-grid" role="group" aria-label="Zone coordinates in percent">
+            <div>
+              <label :for="zoneXId" class="ocr-label">X (%)</label>
+              <input
+                :id="zoneXId"
+                type="number"
+                min="0"
+                max="99"
+                step="0.5"
+                class="ocr-input ocr-tabular ocr-focus-ring"
+                :value="Number((selectedZone.bbox.x * 100).toFixed(1))"
+                @input="onZoneCoordPctInput('x', $event)"
+              />
+            </div>
+            <div>
+              <label :for="zoneYId" class="ocr-label">Y (%)</label>
+              <input
+                :id="zoneYId"
+                type="number"
+                min="0"
+                max="99"
+                step="0.5"
+                class="ocr-input ocr-tabular ocr-focus-ring"
+                :value="Number((selectedZone.bbox.y * 100).toFixed(1))"
+                @input="onZoneCoordPctInput('y', $event)"
+              />
+            </div>
+            <div>
+              <label :for="zoneWId" class="ocr-label">Width (%)</label>
+              <input
+                :id="zoneWId"
+                type="number"
+                min="1"
+                max="100"
+                step="0.5"
+                class="ocr-input ocr-tabular ocr-focus-ring"
+                :value="Number((selectedZone.bbox.w * 100).toFixed(1))"
+                @input="onZoneCoordPctInput('w', $event)"
+              />
+            </div>
+            <div>
+              <label :for="zoneHId" class="ocr-label">Height (%)</label>
+              <input
+                :id="zoneHId"
+                type="number"
+                min="1"
+                max="100"
+                step="0.5"
+                class="ocr-input ocr-tabular ocr-focus-ring"
+                :value="Number((selectedZone.bbox.h * 100).toFixed(1))"
+                @input="onZoneCoordPctInput('h', $event)"
+              />
+            </div>
+          </div>
+
           <p class="ocr-subtle ocr-tabular ocr-mono ocr-tb-coords">
             x {{ selectedZone.bbox.x.toFixed(3) }}, y {{ selectedZone.bbox.y.toFixed(3) }},
             w {{ selectedZone.bbox.w.toFixed(3) }}, h {{ selectedZone.bbox.h.toFixed(3) }}
@@ -1466,7 +1627,7 @@ onBeforeUnmount(() => {
   border: 0;
   border-radius: 0;
   border-bottom: 1px solid var(--ocr-border-subtle);
-  padding: 0.875rem;
+  padding: 1rem;
   overflow: auto;
 }
 
@@ -1511,6 +1672,15 @@ onBeforeUnmount(() => {
 
 .ocr-tb-zone {
   position: absolute;
+  border-radius: 2px;
+}
+
+.ocr-tb-zone-hit {
+  position: absolute;
+  inset: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
   cursor: move;
   border-radius: 2px;
 }
@@ -1541,15 +1711,27 @@ onBeforeUnmount(() => {
 
 .ocr-tb-resize-handle {
   position: absolute;
-  right: -0.375rem;
-  bottom: -0.375rem;
-  width: 0.875rem;
-  height: 0.875rem;
+  right: -0.75rem;
+  bottom: -0.75rem;
+  width: 1.5rem;
+  height: 1.5rem;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 4px;
+  border: 0;
+  background: transparent;
+  cursor: nwse-resize;
+  padding: 0;
+}
+
+.ocr-tb-resize-handle::after {
+  content: '';
+  width: 0.75rem;
+  height: 0.75rem;
   border-radius: 2px;
   border: 1.5px solid var(--ocr-accent);
   background-color: var(--ocr-surface);
-  cursor: nwse-resize;
-  padding: 0;
 }
 
 .ocr-tb-draft {

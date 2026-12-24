@@ -60,6 +60,24 @@ const promptInput = shallowRef<string>('');
 const selectedScope = shallowRef<ContextScope>('text_only');
 const pseudonymizeToggle = shallowRef<boolean>(false);
 const lastRequestParams = shallowRef<AiAssistParams | null>(null);
+const streamStatusAnnouncement = shallowRef<string>('');
+
+watch(
+  () => ai.isStreaming.value,
+  (streaming, wasStreaming) => {
+    if (streaming && !wasStreaming) {
+      streamStatusAnnouncement.value = 'AI response streaming started.';
+    } else if (!streaming && wasStreaming) {
+      if (ai.error.value) {
+        streamStatusAnnouncement.value = 'AI response stopped with an error.';
+      } else if (ai.streamedText.value.length > 0) {
+        streamStatusAnnouncement.value = 'AI response draft ready.';
+      } else {
+        streamStatusAnnouncement.value = 'AI response cancelled.';
+      }
+    }
+  },
+);
 
 watch(
   () => capabilities,
@@ -97,12 +115,16 @@ const allowImageContext = computed<boolean>(
 );
 
 const activePayloadPreview = computed<string>(() => {
-  if (selectedScope.value === 'selected_excerpt' && selectedText.trim().length > 0) {
+  if (selectedScope.value === 'selected_excerpt') {
     return selectedText;
   }
 
   return ocrText;
 });
+
+const isExcerptEmpty = computed<boolean>(
+  () => selectedScope.value === 'selected_excerpt' && selectedText.trim().length === 0,
+);
 
 const payloadBytes = computed<number>(() => {
   if (activePayloadPreview.value.length === 0) {
@@ -156,6 +178,10 @@ function onPseudonymizeChange(event: Event): void {
 }
 
 async function runAction(action: AiActionDescriptor): Promise<void> {
+  if (isExcerptEmpty.value) {
+    return;
+  }
+
   const params: AiAssistParams = {
     action_key: action.key,
     prompt: null,
@@ -174,7 +200,7 @@ async function runAction(action: AiActionDescriptor): Promise<void> {
 
 async function runFreeformPrompt(): Promise<void> {
   const trimmed = promptInput.value.trim();
-  if (trimmed.length === 0) {
+  if (trimmed.length === 0 || isExcerptEmpty.value) {
     return;
   }
 
@@ -224,6 +250,11 @@ function handleApplyFields(): void {
   if (structuredFields.value !== null) {
     emit('apply-fields', structuredFields.value);
   }
+}
+
+function handleDiscardDraft(): void {
+  ai.resetStream();
+  streamStatusAnnouncement.value = 'AI draft discarded.';
 }
 </script>
 
@@ -299,6 +330,10 @@ function handleApplyFields(): void {
       </label>
     </div>
 
+    <p v-if="isExcerptEmpty" class="ocr-banner ocr-banner-info ocr-ai-empty-excerpt">
+      Select an excerpt in the document before running AI Assist with "Selected excerpt" scope.
+    </p>
+
     <!-- Registered action chips -->
     <div v-if="registeredActions.length > 0" class="ocr-ai-chips" role="group" aria-label="AI actions">
       <button
@@ -307,7 +342,7 @@ function handleApplyFields(): void {
         type="button"
         class="ocr-btn ocr-btn-sm ocr-focus-ring"
         :title="action.description"
-        :disabled="ai.isStreaming.value || !scanId"
+        :disabled="ai.isStreaming.value || !scanId || isExcerptEmpty"
         @click="runAction(action)"
       >
         {{ action.label }}
@@ -333,7 +368,7 @@ function handleApplyFields(): void {
         <button
           type="submit"
           class="ocr-btn ocr-btn-primary ocr-btn-sm ocr-focus-ring"
-          :disabled="ai.isStreaming.value || promptInput.trim().length === 0 || !scanId"
+          :disabled="ai.isStreaming.value || promptInput.trim().length === 0 || !scanId || isExcerptEmpty"
         >
           Run prompt
         </button>
@@ -361,11 +396,15 @@ function handleApplyFields(): void {
       </button>
     </div>
 
+    <!-- Transition-only status announcements for screen readers -->
+    <p class="ocr-sr-only" aria-live="polite">
+      {{ streamStatusAnnouncement }}
+    </p>
+
     <!-- SSE streaming output viewer -->
     <div
       v-if="ai.isStreaming.value || ai.streamedText.value.length > 0"
       class="ocr-panel-muted ocr-ai-output"
-      aria-live="polite"
     >
       <div class="ocr-ai-output-header">
         <span class="ocr-ai-status">
@@ -450,7 +489,7 @@ function handleApplyFields(): void {
           <button
             type="button"
             class="ocr-btn ocr-btn-ghost ocr-btn-sm ocr-focus-ring"
-            @click="ai.resetStream()"
+            @click="handleDiscardDraft"
           >
             {{ t.actions.discard }}
           </button>
@@ -561,6 +600,11 @@ function handleApplyFields(): void {
   width: 1rem;
   height: 1rem;
   accent-color: var(--ocr-accent);
+}
+
+.ocr-ai-empty-excerpt {
+  margin: 0;
+  font-size: 0.8125rem;
 }
 
 .ocr-ai-chips {
