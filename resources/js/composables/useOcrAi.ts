@@ -51,12 +51,22 @@ export interface AiAssistParams {
   ocr_text?: string;
 }
 
+export interface SavePromptInput {
+  label: string;
+  prompt: string;
+  default_scope?: ContextScope;
+}
+
 export interface UseOcrAiOptions {
   prefix?: string;
   capabilities?: MaybeRef<AiCapabilities | null>;
   ocrText?: MaybeRef<string>;
   initialPiiFindings?: MaybeRef<readonly PiiFinding[]>;
+  initialSavedPrompts?: MaybeRef<readonly SavedPrompt[]>;
   defaultScope?: ContextScope;
+  inputCostPerMillionUsd?: number;
+  outputCostPerMillionUsd?: number;
+  estimatedOutputTokens?: number;
 }
 
 export interface UseOcrAiReturn {
@@ -73,6 +83,9 @@ export interface UseOcrAiReturn {
   consentModalOpen: Readonly<Ref<boolean>>;
   diffHunks: DeepReadonly<Ref<DiffHunk[]>>;
   savedPrompts: DeepReadonly<Ref<SavedPrompt[]>>;
+  isLoadingPrompts: Readonly<Ref<boolean>>;
+  tokenEstimate: ComputedRef<number>;
+  estimatedCostUsd: ComputedRef<number>;
   lastMeta: DeepReadonly<Ref<AiMetaEventData | null>>;
   lastDone: DeepReadonly<Ref<AiDoneEventData | null>>;
   error: Readonly<Ref<string | null>>;
@@ -87,6 +100,31 @@ export interface UseOcrAiReturn {
   resetStream: () => void;
   acceptHunk: (id: string) => void;
   rejectHunk: (id: string) => void;
+  setDiffHunks: (hunks: readonly DiffHunk[]) => void;
+  applyAcceptedHunks: (original: string) => string;
+  loadSavedPrompts: () => Promise<SavedPrompt[]>;
+  savePrompt: (input: SavePromptInput) => Promise<SavedPrompt | null>;
+  deletePrompt: (id: string) => Promise<boolean>;
+}
+
+const DEFAULT_COST_PER_MILLION_USD: Readonly<Record<string, { input: number; output: number }>> = {
+  openai: { input: 0.4, output: 1.6 },
+  anthropic: { input: 3.0, output: 15.0 },
+  gemini: { input: 0.3, output: 2.5 },
+  ollama: { input: 0, output: 0 },
+  browser: { input: 0, output: 0 },
+  fake: { input: 0, output: 0 },
+};
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function estimateUtf8Tokens(text: string): number {
+  if (text.length === 0) {
+    return 0;
+  }
+  return Math.ceil(new TextEncoder().encode(text).length / 4);
 }
 
 function buildPolicyConfirmationKey(provider: string | null, policyHash: string | null): string {
@@ -115,7 +153,10 @@ export function useOcrAi(
   const grounding = ref<Record<string, AiGroundingEntry>>({});
   const consentModalOpen = shallowRef<boolean>(false);
   const diffHunks = ref<DiffHunk[]>([]);
-  const savedPrompts = ref<SavedPrompt[]>([]);
+  const savedPrompts = ref<SavedPrompt[]>(
+    options.initialSavedPrompts !== undefined ? [...(toValue(options.initialSavedPrompts) ?? [])] : [],
+  );
+  const isLoadingPrompts = shallowRef<boolean>(false);
   const lastMeta = shallowRef<AiMetaEventData | null>(null);
   const lastDone = shallowRef<AiDoneEventData | null>(null);
   const error = shallowRef<string | null>(null);
@@ -132,11 +173,39 @@ export function useOcrAi(
     () => privacyProfile.value?.requires_consent === true,
   );
 
+  const tokenEstimate = computed<number>(() => {
+    const rawText = options.ocrText !== undefined ? toValue(options.ocrText) : '';
+    const localEstimate = estimateUtf8Tokens(rawText);
+    if (localEstimate > 0) {
+      return localEstimate;
+    }
+    return lastMeta.value?.estimated_input_tokens ?? 0;
+  });
+
+  const estimatedCostUsd = computed<number>(() => {
+    const serverCost = lastDone.value?.estimated_cost_usd;
+    if (typeof serverCost === 'number' && Number.isFinite(serverCost)) {
+      return serverCost;
+    }
+
+    const providerKey = (activeCapabilities.value?.active_provider ?? lastMeta.value?.provider ?? '').toLowerCase();
+    const fallbackRate = DEFAULT_COST_PER_MILLION_USD[providerKey] ?? { input: 0, output: 0 };
+    const inputRate = options.inputCostPerMillionUsd ?? fallbackRate.input;
+    const outputRate = options.outputCostPerMillionUsd ?? fallbackRate.output;
+    const inputTokens = lastDone.value?.input_tokens ?? tokenEstimate.value;
+    const outputTokens = lastDone.value?.output_tokens ?? options.estimatedOutputTokens ?? 0;
+
+    const cost = ((Math.max(0, inputTokens) * Math.max(0, inputRate)) + (Math.max(0, outputTokens) * Math.max(0, outputRate))) / 1_000_000;
+    return Number(cost.toFixed(6));
+  });
+
   // Explicit consent is tracked strictly in memory per (provider, consent_policy_hash).
   const confirmedPolicyKeys = new Set<string>();
   let pendingParams: AiAssistParams | null = null;
   let activeController: AbortController | null = null;
+  let promptsController: AbortController | null = null;
   let streamSeq = 0;
+  let promptsSeq = 0;
 
   if (options.capabilities !== undefined) {
     watch(
@@ -158,6 +227,18 @@ export function useOcrAi(
       (next) => {
         if (next !== undefined) {
           piiFindings.value = [...next];
+        }
+      },
+      { immediate: true },
+    );
+  }
+
+  if (options.initialSavedPrompts !== undefined) {
+    watch(
+      () => toValue(options.initialSavedPrompts),
+      (next) => {
+        if (next !== undefined) {
+          savedPrompts.value = [...next];
         }
       },
       { immediate: true },
@@ -270,8 +351,14 @@ export function useOcrAi(
               case 'grounding':
                 grounding.value = { ...grounding.value, ...event.data.fields };
                 return;
+              case 'diff':
+                diffHunks.value = event.data.hunks.map((hunk) => ({ ...hunk }));
+                return;
               case 'done':
                 lastDone.value = event.data;
+                if (Array.isArray(event.data.diff_hunks) && event.data.diff_hunks.length > 0) {
+                  diffHunks.value = event.data.diff_hunks.map((hunk) => ({ ...hunk }));
+                }
                 if (streamedText.value.length === 0 && typeof event.data.content === 'string') {
                   streamedText.value = event.data.content;
                 }
@@ -422,9 +509,204 @@ export function useOcrAi(
     );
   };
 
+  const setDiffHunks = (hunks: readonly DiffHunk[]): void => {
+    diffHunks.value = hunks.map((hunk) => ({ ...hunk }));
+  };
+
+  const applyAcceptedHunks = (original: string): string => {
+    const hunks = diffHunks.value;
+    if (hunks.length === 0) {
+      return original;
+    }
+
+    const originalLines = original === '' ? [] : original.replace(/\r\n|\r/g, '\n').split('\n');
+    const sorted = hunks
+      .map((hunk, position) => ({ hunk, position }))
+      .sort((a, b) => (a.hunk.start_line - b.hunk.start_line) || (a.position - b.position));
+
+    const result: string[] = [];
+    let cursor = 0;
+
+    for (const { hunk } of sorted) {
+      const startIdx = Math.max(0, hunk.start_line - 1);
+      if (startIdx > cursor) {
+        result.push(...originalLines.slice(cursor, startIdx));
+        cursor = startIdx;
+      }
+
+      const origLines =
+        hunk.original_lines !== undefined
+          ? hunk.original_lines
+          : hunk.original === ''
+            ? []
+            : hunk.original.replace(/\r\n|\r/g, '\n').split('\n');
+      const propLines =
+        hunk.proposed_lines !== undefined
+          ? hunk.proposed_lines
+          : hunk.proposed === ''
+            ? []
+            : hunk.proposed.replace(/\r\n|\r/g, '\n').split('\n');
+
+      if (hunk.type === 'equal') {
+        result.push(...origLines);
+      } else if (hunk.status === 'accepted') {
+        result.push(...propLines);
+      } else {
+        result.push(...origLines);
+      }
+
+      cursor = Math.max(cursor, startIdx + origLines.length);
+    }
+
+    if (cursor < originalLines.length) {
+      result.push(...originalLines.slice(cursor));
+    }
+
+    return result.join('\n');
+  };
+
+  const loadSavedPrompts = async (): Promise<SavedPrompt[]> => {
+    promptsController?.abort();
+    const seq = ++promptsSeq;
+    const controller = new AbortController();
+    promptsController = controller;
+    isLoadingPrompts.value = true;
+    error.value = null;
+
+    try {
+      const { data } = await ocrFetchJson<unknown>(joinOcrUrl(prefix, '/ai/prompts'), {
+        method: 'GET',
+        signal: controller.signal,
+      });
+
+      if (seq !== promptsSeq) {
+        return savedPrompts.value;
+      }
+
+      const list: SavedPrompt[] = Array.isArray(data)
+        ? (data as SavedPrompt[])
+        : isPlainRecord(data) && Array.isArray(data['prompts'])
+          ? (data['prompts'] as SavedPrompt[])
+          : isPlainRecord(data) && Array.isArray(data['data'])
+            ? (data['data'] as SavedPrompt[])
+            : [];
+
+      savedPrompts.value = list;
+      return list;
+    } catch (cause) {
+      if (isAbortError(cause) || seq !== promptsSeq) {
+        return savedPrompts.value;
+      }
+      error.value = cause instanceof Error ? cause.message : 'Failed to load saved prompts.';
+      return savedPrompts.value;
+    } finally {
+      if (promptsController === controller) {
+        promptsController = null;
+        isLoadingPrompts.value = false;
+      }
+    }
+  };
+
+  const savePrompt = async (input: SavePromptInput): Promise<SavedPrompt | null> => {
+    const label = input.label.trim();
+    const prompt = input.prompt.trim();
+    if (label.length === 0 || prompt.length === 0) {
+      error.value = 'Prompt label and text are required.';
+      return null;
+    }
+
+    promptsController?.abort();
+    const seq = ++promptsSeq;
+    const controller = new AbortController();
+    promptsController = controller;
+    isLoadingPrompts.value = true;
+    error.value = null;
+
+    try {
+      const { data } = await ocrFetchJson<SavedPrompt | { prompt?: SavedPrompt }>(
+        joinOcrUrl(prefix, '/ai/prompts'),
+        {
+          method: 'POST',
+          signal: controller.signal,
+          body: JSON.stringify({
+            label,
+            prompt,
+            default_scope: input.default_scope ?? scope.value,
+          }),
+        },
+      );
+
+      if (seq !== promptsSeq) {
+        return null;
+      }
+
+      const saved: SavedPrompt =
+        isPlainRecord(data) && isPlainRecord(data['prompt'])
+          ? (data['prompt'] as unknown as SavedPrompt)
+          : (data as SavedPrompt);
+
+      savedPrompts.value = [
+        saved,
+        ...savedPrompts.value.filter((item) => item.id !== saved.id),
+      ];
+      return saved;
+    } catch (cause) {
+      if (isAbortError(cause) || seq !== promptsSeq) {
+        return null;
+      }
+      error.value = cause instanceof Error ? cause.message : 'Failed to save prompt.';
+      return null;
+    } finally {
+      if (promptsController === controller) {
+        promptsController = null;
+        isLoadingPrompts.value = false;
+      }
+    }
+  };
+
+  const deletePrompt = async (id: string): Promise<boolean> => {
+    if (!id) {
+      return false;
+    }
+
+    promptsController?.abort();
+    const seq = ++promptsSeq;
+    const controller = new AbortController();
+    promptsController = controller;
+    isLoadingPrompts.value = true;
+    error.value = null;
+
+    try {
+      await ocrFetchJson<unknown>(joinOcrUrl(prefix, `/ai/prompts/${encodeURIComponent(id)}`), {
+        method: 'DELETE',
+        signal: controller.signal,
+      });
+
+      if (seq !== promptsSeq) {
+        return false;
+      }
+
+      savedPrompts.value = savedPrompts.value.filter((item) => item.id !== id);
+      return true;
+    } catch (cause) {
+      if (isAbortError(cause) || seq !== promptsSeq) {
+        return false;
+      }
+      error.value = cause instanceof Error ? cause.message : 'Failed to delete prompt.';
+      return false;
+    } finally {
+      if (promptsController === controller) {
+        promptsController = null;
+        isLoadingPrompts.value = false;
+      }
+    }
+  };
+
   if (getCurrentScope()) {
     onScopeDispose(() => {
       cancelStream();
+      promptsController?.abort();
+      promptsController = null;
       pendingParams = null;
     });
   }
@@ -443,6 +725,9 @@ export function useOcrAi(
     consentModalOpen: readonly(consentModalOpen),
     diffHunks: readonly(diffHunks),
     savedPrompts: readonly(savedPrompts),
+    isLoadingPrompts: readonly(isLoadingPrompts),
+    tokenEstimate,
+    estimatedCostUsd,
     lastMeta: readonly(lastMeta),
     lastDone: readonly(lastDone),
     error: readonly(error),
@@ -457,5 +742,10 @@ export function useOcrAi(
     resetStream,
     acceptHunk,
     rejectHunk,
+    setDiffHunks,
+    applyAcceptedHunks,
+    loadSavedPrompts,
+    savePrompt,
+    deletePrompt,
   };
 }

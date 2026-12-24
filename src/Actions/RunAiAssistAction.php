@@ -8,9 +8,16 @@ use Illuminate\Contracts\Auth\Authenticatable;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
+use Phoenixpev\Anagnosis\Ai\ContextBudgetGuard;
+use Phoenixpev\Anagnosis\Ai\DiffHunkBuilder;
+use Phoenixpev\Anagnosis\Ai\Grounding\HallucinationGrounder;
 use Phoenixpev\Anagnosis\Ai\OcrAiManager;
+use Phoenixpev\Anagnosis\Ai\Privacy\AiQuotaGuard;
+use Phoenixpev\Anagnosis\Ai\Privacy\PiiPseudonymizer;
+use Phoenixpev\Anagnosis\Ai\Privacy\SensitivePayloadStripper;
 use Phoenixpev\Anagnosis\Contracts\WorkspaceStore;
 use Phoenixpev\Anagnosis\Data\AiRequest;
+use Phoenixpev\Anagnosis\Data\AiStreamChunk;
 use Phoenixpev\Anagnosis\Data\BoundingBox;
 use Phoenixpev\Anagnosis\Data\OcrResult;
 use Phoenixpev\Anagnosis\Enums\ContextScope;
@@ -23,7 +30,9 @@ use Symfony\Component\HttpFoundation\StreamedResponse;
 
 /**
  * Invokes OcrAiManager::run() or stream() with consent validation (428),
- * locality enforcement (403), sensitive/redaction stripping, and §3.7C SSE framing.
+ * locality enforcement (403), budget guard (422), quota guard (429),
+ * sensitive/redaction stripping, reversible PII pseudonymization, grounding,
+ * diff hunks, and §3.7C SSE framing.
  */
 final class RunAiAssistAction
 {
@@ -32,6 +41,12 @@ final class RunAiAssistAction
         private readonly WorkspaceStore $workspaceStore,
         private readonly OcrTargetRegistry $targetRegistry,
         private readonly ScratchFileManager $scratchFiles = new ScratchFileManager,
+        private readonly AiQuotaGuard $quotaGuard = new AiQuotaGuard,
+        private readonly ContextBudgetGuard $budgetGuard = new ContextBudgetGuard,
+        private readonly HallucinationGrounder $grounder = new HallucinationGrounder,
+        private readonly DiffHunkBuilder $diffBuilder = new DiffHunkBuilder,
+        private readonly PiiPseudonymizer $pseudonymizer = new PiiPseudonymizer,
+        private readonly SensitivePayloadStripper $payloadStripper = new SensitivePayloadStripper,
     ) {}
 
     /**
@@ -115,14 +130,22 @@ final class RunAiAssistAction
             ? $result->fileHash
             : (is_string($meta['fileHash'] ?? null) ? $meta['fileHash'] : null);
 
+        $effectiveProvider = $this->aiManager->provider($effectiveProviderKey);
+        if ($effectiveProvider === null) {
+            throw new OcrException(
+                message: (string) __('anagnosis::ocr.errors.ai_disabled'),
+                errorCode: 'ai_disabled',
+                httpStatus: 404,
+            );
+        }
+
+        $profile = $effectiveProvider->privacyProfile();
+        $isExternalVision = $profile->locality === DataLocality::External
+            || $profile->requiresConsent;
+
         $imagePaths = [];
         $scratchDirToClean = null;
         if ($scope === ContextScope::ImageAndText && (bool) config('ocr.ai.allow_image_context', false)) {
-            $profile = $this->aiManager->provider($effectiveProviderKey)?->privacyProfile();
-            $isExternalVision = $profile === null
-                || $profile->locality === DataLocality::External
-                || $profile->requiresConsent;
-
             [$imagePaths, $scratchDirToClean] = $this->materializePageImages(
                 $scanId,
                 $pageNumbers,
@@ -133,20 +156,75 @@ final class RunAiAssistAction
             );
         }
 
+        $originalDocumentText = $documentText;
+        $requestDocumentText = $documentText;
+        $requestPrompt = $prompt;
+        $strippedSensitiveFields = [];
+        $pseudonymizedCount = 0;
+        /** @var array<string, string> $piiMap */
+        $piiMap = [];
+
+        if ($pseudonymize) {
+            // Strip sensitive fields and redaction zones BEFORE pseudonymizing so redacted values never enter $piiMap.
+            $preStripped = $this->payloadStripper->strip(
+                request: new AiRequest(
+                    prompt: $requestPrompt,
+                    actionKey: $actionKey,
+                    scope: $scope,
+                    documentText: $requestDocumentText,
+                    imagePaths: $imagePaths,
+                    stream: $stream,
+                ),
+                sensitiveValues: $sensitiveValues,
+                redactionZones: $redactionZones,
+                ocrResult: $result,
+                profile: $profile,
+                pseudonymizePii: false,
+            );
+            $requestDocumentText = $preStripped['request']->documentText ?? '';
+            $requestPrompt = $preStripped['request']->prompt;
+            $strippedSensitiveFields = $preStripped['stripped_keys'];
+
+            $masked = $this->pseudonymizer->pseudonymize($requestDocumentText, $requestPrompt);
+            $requestDocumentText = $masked['maskedText'] ?? '';
+            $requestPrompt = $masked['maskedPrompt'];
+            $piiMap = $masked['map'];
+            $pseudonymizedCount = $masked['count'];
+        }
+
         $aiRequest = new AiRequest(
-            prompt: $prompt,
+            prompt: $requestPrompt,
             actionKey: $actionKey,
             scope: $scope,
-            documentText: $documentText,
+            documentText: $requestDocumentText,
             imagePaths: $imagePaths,
             stream: $stream,
+            strippedSensitiveFields: $strippedSensitiveFields,
+            pseudonymizedCount: $pseudonymizedCount,
             metadata: [
                 'scan_id' => $scanId,
                 'target_key' => $targetKey,
                 'page_numbers' => $pageNumbers,
-                'pseudonymize_pii' => $pseudonymize,
+                // Disable duplicate pseudonymization inside SensitivePayloadStripper when handled locally above.
+                'pseudonymize_pii' => false,
             ],
         );
+
+        try {
+            $budget = $this->budgetGuard->assertWithinBudget(
+                request: $aiRequest,
+                limits: $effectiveProvider->limits(),
+                providerKey: $effectiveProviderKey,
+            );
+            $this->quotaGuard->check($user, $budget['estimated_input_tokens'], 1);
+        } catch (\Throwable $e) {
+            unset($piiMap);
+            if ($scratchDirToClean !== null) {
+                $this->scratchFiles->cleanupDirectory($scratchDirToClean);
+            }
+
+            throw $e;
+        }
 
         if (! $stream) {
             try {
@@ -164,15 +242,36 @@ final class RunAiAssistAction
                     ipAddress: $ipAddress,
                 );
 
-                return $response->toArray();
+                $restoredContent = $piiMap !== []
+                    ? $this->pseudonymizer->restore($response->content, $piiMap)
+                    : $response->content;
+                $restoredStructured = $response->structuredData !== null && $piiMap !== []
+                    ? $this->restoreStructuredData($response->structuredData, $piiMap)
+                    : $response->structuredData;
+
+                $usedTokens = max(0, ($response->inputTokens ?? $budget['estimated_input_tokens']) + ($response->outputTokens ?? (int) ceil(strlen($restoredContent) / 4)));
+                $this->quotaGuard->recordUsage($user, $usedTokens, 1);
+
+                $payload = $response->toArray();
+                $payload['content'] = $restoredContent;
+                $payload['structured_data'] = $restoredStructured;
+                $payload['diff_hunks'] = $this->diffBuilder->build($originalDocumentText, $restoredContent);
+
+                $groundingTarget = $this->resolveGroundingTarget($actionKey, $restoredStructured, $restoredContent);
+                if ($groundingTarget !== null) {
+                    $payload['grounding'] = $this->grounder->verify($groundingTarget, $result);
+                }
+
+                return $payload;
             } finally {
+                unset($piiMap);
                 if ($scratchDirToClean !== null) {
                     $this->scratchFiles->cleanupDirectory($scratchDirToClean);
                 }
             }
         }
 
-        // Validate and open the generator BEFORE returning StreamedResponse so 404/428/403/422 emit proper HTTP status.
+        // Validate and open the generator BEFORE returning StreamedResponse so 404/428/403/422/429 emit proper HTTP status.
         try {
             $generator = $this->aiManager->stream(
                 request: $aiRequest,
@@ -188,6 +287,7 @@ final class RunAiAssistAction
                 ipAddress: $ipAddress,
             );
         } catch (\Throwable $e) {
+            unset($piiMap);
             if ($scratchDirToClean !== null) {
                 $this->scratchFiles->cleanupDirectory($scratchDirToClean);
             }
@@ -195,14 +295,117 @@ final class RunAiAssistAction
             throw $e;
         }
 
-        return new StreamedResponse(function () use ($generator, $scratchDirToClean, $scanId, $effectiveProviderKey): void {
+        $estimatedInputTokens = $budget['estimated_input_tokens'];
+
+        return new StreamedResponse(function () use (
+            $generator,
+            $scratchDirToClean,
+            $scanId,
+            $effectiveProviderKey,
+            $originalDocumentText,
+            $result,
+            $actionKey,
+            $user,
+            $estimatedInputTokens,
+            &$piiMap,
+        ): void {
+            $deltaBuffer = '';
+            $accumulatedRestored = '';
+            $recordedUsage = false;
+            $hadStreamError = false;
+            $inputTokens = $estimatedInputTokens;
+            $outputTokens = 0;
+
             try {
                 foreach ($generator as $chunk) {
                     if (connection_aborted() === 1) {
                         break;
                     }
 
+                    if ($chunk->event === 'delta') {
+                        $deltaText = $chunk->text !== ''
+                            ? $chunk->text
+                            : (is_string($chunk->data['text'] ?? null) ? $chunk->data['text'] : '');
+
+                        if ($piiMap !== []) {
+                            [$emitText, $deltaBuffer] = $this->restoreStreamingDelta($deltaBuffer.$deltaText, $piiMap, flush: false);
+                        } else {
+                            $emitText = $deltaText;
+                        }
+
+                        if ($emitText !== '') {
+                            $accumulatedRestored .= $emitText;
+                            $emittedChunk = new AiStreamChunk(
+                                event: 'delta',
+                                text: $emitText,
+                                data: ['text' => $emitText],
+                                isFinal: false,
+                            );
+                            echo $emittedChunk->toSse();
+                            if (ob_get_level() > 0) {
+                                @ob_flush();
+                            }
+                            flush();
+                        }
+
+                        continue;
+                    }
+
+                    if ($chunk->event === 'done') {
+                        if ($deltaBuffer !== '' && $piiMap !== []) {
+                            [$flushed, $deltaBuffer] = $this->restoreStreamingDelta($deltaBuffer, $piiMap, flush: true);
+                            if ($flushed !== '') {
+                                $accumulatedRestored .= $flushed;
+                                echo (new AiStreamChunk('delta', $flushed, ['text' => $flushed], false))->toSse();
+                            }
+                        }
+
+                        $doneData = $chunk->data;
+                        $rawContent = is_string($doneData['content'] ?? null) ? $doneData['content'] : $accumulatedRestored;
+                        $restoredContent = $piiMap !== []
+                            ? $this->pseudonymizer->restore($rawContent, $piiMap)
+                            : $rawContent;
+                        $accumulatedRestored = $restoredContent;
+
+                        $rawStructured = array_key_exists('structured_data', $doneData) && is_array($doneData['structured_data'])
+                            ? $this->stringKeyedArray($doneData['structured_data'])
+                            : null;
+                        $restoredStructured = $rawStructured !== null && $piiMap !== []
+                            ? $this->restoreStructuredData($rawStructured, $piiMap)
+                            : $rawStructured;
+
+                        $inputTokens = is_int($doneData['input_tokens'] ?? null) ? $doneData['input_tokens'] : $estimatedInputTokens;
+                        $outputTokens = is_int($doneData['output_tokens'] ?? null) ? $doneData['output_tokens'] : (int) ceil(strlen($restoredContent) / 4);
+
+                        $groundingTarget = $this->resolveGroundingTarget($actionKey, $restoredStructured, $restoredContent);
+                        if ($groundingTarget !== null) {
+                            $groundingReport = $this->grounder->verify($groundingTarget, $result);
+                            echo (new AiStreamChunk(
+                                event: 'grounding',
+                                text: '',
+                                data: ['fields' => $groundingReport],
+                                isFinal: false,
+                            ))->toSse();
+                        }
+
+                        $doneData['content'] = $restoredContent;
+                        $doneData['structured_data'] = $restoredStructured;
+                        $doneData['diff_hunks'] = $this->diffBuilder->build($originalDocumentText, $restoredContent);
+
+                        $this->quotaGuard->recordUsage($user, max(0, $inputTokens + $outputTokens), 1);
+                        $recordedUsage = true;
+
+                        echo (new AiStreamChunk('done', '', $doneData, true))->toSse();
+                        if (ob_get_level() > 0) {
+                            @ob_flush();
+                        }
+                        flush();
+
+                        continue;
+                    }
+
                     if ($chunk->event === 'error') {
+                        $hadStreamError = true;
                         $this->logStreamError(
                             scanId: $scanId,
                             providerKey: $effectiveProviderKey,
@@ -227,6 +430,14 @@ final class RunAiAssistAction
                     exception: $e,
                 );
             } finally {
+                if (! $recordedUsage && ! $hadStreamError && $accumulatedRestored !== '') {
+                    try {
+                        $this->quotaGuard->recordUsage($user, max(0, $inputTokens + max($outputTokens, (int) ceil(strlen($accumulatedRestored) / 4))), 1);
+                    } catch (\Throwable) {
+                        // Never mask stream cleanup with quota persistence errors.
+                    }
+                }
+                $piiMap = [];
                 if ($scratchDirToClean !== null) {
                     $this->scratchFiles->cleanupDirectory($scratchDirToClean);
                 }
@@ -617,5 +828,120 @@ final class RunAiAssistAction
         }
 
         return $user instanceof Model ? $user : null;
+    }
+
+    /**
+     * Restore placeholders across streaming deltas while holding back an incomplete `[TOKEN` suffix.
+     *
+     * @param  array<string, string>  $piiMap
+     * @return array{0: string, 1: string}
+     */
+    private function restoreStreamingDelta(string $text, #[\SensitiveParameter] array $piiMap, bool $flush): array
+    {
+        if ($flush || $text === '') {
+            return [$this->pseudonymizer->restore($text, $piiMap), ''];
+        }
+
+        $openPos = strrpos($text, '[');
+        if ($openPos !== false) {
+            $tail = substr($text, $openPos);
+            if (! str_contains($tail, ']') && strlen($tail) <= 32) {
+                $ready = substr($text, 0, $openPos);
+
+                return [$this->pseudonymizer->restore($ready, $piiMap), $tail];
+            }
+        }
+
+        return [$this->pseudonymizer->restore($text, $piiMap), ''];
+    }
+
+    /**
+     * @param  array<array-key, mixed>  $data
+     * @param  array<string, string>  $piiMap
+     * @return array<string, mixed>
+     */
+    private function restoreStructuredData(array $data, #[\SensitiveParameter] array $piiMap): array
+    {
+        $restored = [];
+        foreach ($data as $key => $value) {
+            if (! is_string($key)) {
+                continue;
+            }
+
+            if (is_string($value)) {
+                $restored[$key] = $this->pseudonymizer->restore($value, $piiMap);
+            } elseif (is_array($value)) {
+                $restored[$key] = $this->restoreNestedArray($value, $piiMap);
+            } else {
+                $restored[$key] = $value;
+            }
+        }
+
+        return $restored;
+    }
+
+    /**
+     * @param  array<array-key, mixed>  $values
+     * @param  array<string, string>  $piiMap
+     * @return array<array-key, mixed>
+     */
+    private function restoreNestedArray(array $values, #[\SensitiveParameter] array $piiMap): array
+    {
+        $restored = [];
+        foreach ($values as $key => $value) {
+            if (is_string($value)) {
+                $restored[$key] = $this->pseudonymizer->restore($value, $piiMap);
+            } elseif (is_array($value)) {
+                $restored[$key] = $this->restoreNestedArray($value, $piiMap);
+            } else {
+                $restored[$key] = $value;
+            }
+        }
+
+        return $restored;
+    }
+
+    /**
+     * @param  array<string, mixed>|null  $structuredData
+     * @return array<string, mixed>|null
+     */
+    private function resolveGroundingTarget(?string $actionKey, ?array $structuredData, string $content): ?array
+    {
+        if ($structuredData !== null && $structuredData !== []) {
+            return $structuredData;
+        }
+
+        if ($actionKey !== 'extract_structured' || trim($content) === '') {
+            return null;
+        }
+
+        $candidate = trim($content);
+        if (preg_match('/```(?:json)?\s*(.*?)\s*```/is', $candidate, $match) === 1) {
+            $candidate = trim($match[1]);
+        }
+
+        try {
+            $decoded = json_decode($candidate, true, 32, JSON_THROW_ON_ERROR);
+        } catch (\JsonException) {
+            return null;
+        }
+
+        return is_array($decoded) && $decoded !== [] ? $this->stringKeyedArray($decoded) : null;
+    }
+
+    /**
+     * @param  array<array-key, mixed>  $input
+     * @return array<string, mixed>
+     */
+    private function stringKeyedArray(array $input): array
+    {
+        $result = [];
+        foreach ($input as $key => $value) {
+            if (is_string($key)) {
+                $result[$key] = $value;
+            }
+        }
+
+        return $result;
     }
 }

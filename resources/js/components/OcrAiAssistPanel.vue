@@ -6,10 +6,12 @@ import type {
   AiActionDescriptor,
   AiCapabilities,
   ContextScope,
+  DiffHunk,
   PiiFinding,
+  SavedPrompt,
 } from '../types';
 import { DEFAULT_OCR_PREFIX } from '../utils/http';
-import { resolveTranslations } from '../utils/i18n';
+import { formatTranslation, resolveTranslations } from '../utils/i18n';
 import type { PartialOcrTranslations } from '../utils/i18n';
 import OcrAiConsentModal from './OcrAiConsentModal.vue';
 import OcrPrivacyBadge from './OcrPrivacyBadge.vue';
@@ -21,6 +23,8 @@ const {
   piiFindings = [],
   targetKey = null,
   capabilities = undefined,
+  savedPrompts = undefined,
+  diffHunks = undefined,
   prefix = DEFAULT_OCR_PREFIX,
   activePage = 1,
   translations = null,
@@ -31,6 +35,8 @@ const {
   piiFindings?: readonly PiiFinding[];
   targetKey?: string | null;
   capabilities?: AiCapabilities | null;
+  savedPrompts?: readonly SavedPrompt[];
+  diffHunks?: readonly DiffHunk[];
   prefix?: string;
   activePage?: number;
   translations?: PartialOcrTranslations | null;
@@ -45,6 +51,8 @@ const emit = defineEmits<{
 const promptId = useId();
 const scopeId = useId();
 const pseudoId = useId();
+const savedPromptSelectId = useId();
+const promptLabelId = useId();
 
 const t = computed(() => resolveTranslations(translations));
 
@@ -53,14 +61,27 @@ const ai = useOcrAi(computed(() => scanId), {
   capabilities: capabilities !== undefined ? computed(() => capabilities ?? null) : undefined,
   ocrText: computed(() => ocrText),
   initialPiiFindings: computed(() => piiFindings),
+  initialSavedPrompts: savedPrompts !== undefined ? computed(() => savedPrompts) : undefined,
 });
 
 const localCapabilities = shallowRef<AiCapabilities | null>(capabilities ?? null);
 const promptInput = shallowRef<string>('');
+const promptLabelInput = shallowRef<string>('');
+const selectedSavedPromptId = shallowRef<string>('');
 const selectedScope = shallowRef<ContextScope>('text_only');
 const pseudonymizeToggle = shallowRef<boolean>(false);
 const lastRequestParams = shallowRef<AiAssistParams | null>(null);
 const streamStatusAnnouncement = shallowRef<string>('');
+
+watch(
+  () => diffHunks,
+  (next) => {
+    if (next !== undefined) {
+      ai.setDiffHunks(next);
+    }
+  },
+  { immediate: true },
+);
 
 watch(
   () => ai.isStreaming.value,
@@ -155,6 +176,88 @@ const structuredFields = computed<Record<string, unknown> | null>(() => {
 const hasPartialDraft = computed<boolean>(
   () => !ai.isStreaming.value && ai.streamedText.value.length > 0,
 );
+
+const acceptedHunkCount = computed<number>(
+  () => ai.diffHunks.value.filter((h) => h.status === 'accepted').length,
+);
+
+const tokenEstimateLabel = computed<string>(() =>
+  formatTranslation(t.value.ai.token_estimate, { tokens: ai.tokenEstimate.value }),
+);
+
+const costEstimateLabel = computed<string | null>(() => {
+  if (ai.estimatedCostUsd.value <= 0) {
+    return null;
+  }
+  return formatTranslation(t.value.ai.cost_estimate, {
+    cost: ai.estimatedCostUsd.value.toFixed(4),
+  });
+});
+
+function onSavedPromptSelect(event: Event): void {
+  const target = event.target;
+  if (!(target instanceof HTMLSelectElement)) {
+    return;
+  }
+  selectedSavedPromptId.value = target.value;
+  const chosen = ai.savedPrompts.value.find((item) => item.id === target.value);
+  if (chosen !== undefined) {
+    promptInput.value = chosen.prompt;
+    selectedScope.value = chosen.default_scope;
+    ai.setScope(chosen.default_scope);
+    streamStatusAnnouncement.value = `Loaded saved prompt "${chosen.label}".`;
+  }
+}
+
+async function handleLoadSavedPrompts(): Promise<void> {
+  await ai.loadSavedPrompts();
+  streamStatusAnnouncement.value = `Loaded ${ai.savedPrompts.value.length} saved prompt${ai.savedPrompts.value.length === 1 ? '' : 's'}.`;
+}
+
+async function handleSavePrompt(): Promise<void> {
+  const label = promptLabelInput.value.trim();
+  const prompt = promptInput.value.trim();
+  if (label.length === 0 || prompt.length === 0) {
+    return;
+  }
+  const saved = await ai.savePrompt({
+    label,
+    prompt,
+    default_scope: selectedScope.value,
+  });
+  if (saved !== null) {
+    selectedSavedPromptId.value = saved.id;
+    promptLabelInput.value = '';
+    streamStatusAnnouncement.value = `Saved prompt "${saved.label}".`;
+  }
+}
+
+async function handleDeleteSavedPrompt(): Promise<void> {
+  const id = selectedSavedPromptId.value;
+  if (!id) {
+    return;
+  }
+  const deleted = await ai.deletePrompt(id);
+  if (deleted) {
+    selectedSavedPromptId.value = '';
+    streamStatusAnnouncement.value = 'Deleted saved prompt.';
+  }
+}
+
+function handleAcceptHunk(id: string): void {
+  ai.acceptHunk(id);
+  streamStatusAnnouncement.value = 'Diff change accepted.';
+}
+
+function handleRejectHunk(id: string): void {
+  ai.rejectHunk(id);
+  streamStatusAnnouncement.value = 'Diff change rejected.';
+}
+
+function handleApplyAcceptedHunks(): void {
+  emit('apply-text', ai.applyAcceptedHunks(ocrText));
+  streamStatusAnnouncement.value = 'Applied accepted diff changes.';
+}
 
 function onScopeChange(event: Event): void {
   const target = event.target;
@@ -355,6 +458,48 @@ function handleDiscardDraft(): void {
       class="ocr-ai-prompt-form"
       @submit.prevent="runFreeformPrompt"
     >
+      <!-- Saved prompts bar -->
+      <div class="ocr-ai-saved-bar">
+        <div class="ocr-ai-saved-select-wrap">
+          <label :for="savedPromptSelectId" class="ocr-sr-only">{{ t.ai.saved_prompts }}</label>
+          <select
+            :id="savedPromptSelectId"
+            class="ocr-select ocr-ai-select ocr-focus-ring"
+            :value="selectedSavedPromptId"
+            :disabled="ai.isLoadingPrompts.value"
+            @change="onSavedPromptSelect"
+          >
+            <option value="">{{ t.ai.saved_prompts }} ({{ ai.savedPrompts.value.length }})</option>
+            <option
+              v-for="item in ai.savedPrompts.value"
+              :key="item.id"
+              :value="item.id"
+            >
+              {{ item.label }}
+            </option>
+          </select>
+        </div>
+
+        <button
+          type="button"
+          class="ocr-btn ocr-btn-sm ocr-focus-ring"
+          :disabled="ai.isLoadingPrompts.value"
+          @click="handleLoadSavedPrompts"
+        >
+          {{ t.ai.load_saved_prompts }}
+        </button>
+
+        <button
+          v-if="selectedSavedPromptId"
+          type="button"
+          class="ocr-btn ocr-btn-ghost ocr-btn-sm ocr-focus-ring"
+          :disabled="ai.isLoadingPrompts.value"
+          @click="handleDeleteSavedPrompt"
+        >
+          {{ t.ai.delete_prompt }}
+        </button>
+      </div>
+
       <label :for="promptId" class="ocr-label">Prompt</label>
       <textarea
         :id="promptId"
@@ -380,6 +525,32 @@ function handleDiscardDraft(): void {
         >
           {{ t.actions.cancel }}
         </button>
+
+        <div class="ocr-ai-save-prompt-group">
+          <label :for="promptLabelId" class="ocr-sr-only">{{ t.ai.prompt_label_placeholder }}</label>
+          <input
+            :id="promptLabelId"
+            v-model="promptLabelInput"
+            type="text"
+            class="ocr-input ocr-ai-label-input ocr-focus-ring"
+            :placeholder="t.ai.prompt_label_placeholder"
+          />
+          <button
+            type="button"
+            class="ocr-btn ocr-btn-sm ocr-focus-ring"
+            :disabled="ai.isLoadingPrompts.value || promptLabelInput.trim().length === 0 || promptInput.trim().length === 0"
+            @click="handleSavePrompt"
+          >
+            {{ t.ai.save_prompt }}
+          </button>
+        </div>
+
+        <span v-if="ai.tokenEstimate.value > 0" class="ocr-pill ocr-surface-subtle ocr-tabular">
+          {{ tokenEstimateLabel }}
+        </span>
+        <span v-if="costEstimateLabel" class="ocr-pill ocr-surface-subtle ocr-tabular">
+          {{ costEstimateLabel }}
+        </span>
       </div>
     </form>
 
@@ -436,6 +607,7 @@ function handleDiscardDraft(): void {
           :key="entry.fieldKey"
           class="ocr-pill ocr-tabular"
           :class="entry.grounded ? 'ocr-confidence-high' : 'ocr-confidence-medium'"
+          :title="entry.grounded ? 'Verified against OCR page words' : t.ai.unverified_badge"
         >
           {{ entry.fieldKey }}:
           {{
@@ -495,6 +667,75 @@ function handleDiscardDraft(): void {
           </button>
         </template>
       </div>
+    </div>
+
+    <!-- Selective diff-hunks accept/reject UI -->
+    <div v-if="ai.diffHunks.value.length > 0" class="ocr-panel-muted ocr-ai-diffs" role="region" :aria-label="t.ai.diff_title">
+      <div class="ocr-ai-diffs-header">
+        <h4 class="ocr-ai-diffs-title">
+          {{ t.ai.diff_title }} ({{ ai.diffHunks.value.length }})
+        </h4>
+        <button
+          type="button"
+          class="ocr-btn ocr-btn-primary ocr-btn-sm ocr-focus-ring"
+          :disabled="acceptedHunkCount === 0"
+          @click="handleApplyAcceptedHunks"
+        >
+          {{ t.ai.apply_accepted }} ({{ acceptedHunkCount }})
+        </button>
+      </div>
+
+      <ul class="ocr-ai-hunk-list">
+        <li
+          v-for="hunk in ai.diffHunks.value"
+          :key="hunk.id"
+          class="ocr-ai-hunk"
+        >
+          <div class="ocr-ai-hunk-meta">
+            <span class="ocr-pill ocr-surface-subtle ocr-tabular">
+              Lines {{ hunk.start_line }}–{{ hunk.end_line }}
+            </span>
+            <span v-if="hunk.label" class="ocr-pill ocr-surface-subtle">{{ hunk.label }}</span>
+            <span
+              class="ocr-pill"
+              :class="
+                hunk.status === 'accepted'
+                  ? 'ocr-confidence-high'
+                  : hunk.status === 'rejected'
+                    ? 'ocr-severity-error'
+                    : 'ocr-confidence-medium'
+              "
+            >
+              {{ hunk.status }}
+            </span>
+            <div class="ocr-ai-hunk-btns">
+              <button
+                type="button"
+                class="ocr-btn ocr-btn-sm ocr-focus-ring"
+                :class="{ 'ocr-btn-active': hunk.status === 'accepted' }"
+                :aria-pressed="hunk.status === 'accepted'"
+                :aria-label="`${t.ai.accept_hunk} hunk ${hunk.id}`"
+                @click="handleAcceptHunk(hunk.id)"
+              >
+                {{ t.ai.accept_hunk }}
+              </button>
+              <button
+                type="button"
+                class="ocr-btn ocr-btn-sm ocr-focus-ring"
+                :class="{ 'ocr-btn-active': hunk.status === 'rejected' }"
+                :aria-pressed="hunk.status === 'rejected'"
+                :aria-label="`${t.ai.reject_hunk} hunk ${hunk.id}`"
+                @click="handleRejectHunk(hunk.id)"
+              >
+                {{ t.ai.reject_hunk }}
+              </button>
+            </div>
+          </div>
+
+          <pre v-if="hunk.original" class="ocr-ai-hunk-pre ocr-diff-removed">- {{ hunk.original }}</pre>
+          <pre v-if="hunk.proposed" class="ocr-ai-hunk-pre ocr-diff-added">+ {{ hunk.proposed }}</pre>
+        </li>
+      </ul>
     </div>
 
     <!-- Mandatory Consent Modal -->
@@ -713,5 +954,94 @@ function handleDiscardDraft(): void {
   flex-wrap: wrap;
   align-items: center;
   gap: 0.375rem;
+}
+
+.ocr-ai-saved-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.375rem;
+}
+
+.ocr-ai-saved-select-wrap {
+  min-width: 10rem;
+}
+
+.ocr-ai-save-prompt-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.375rem;
+}
+
+.ocr-ai-label-input {
+  width: 10rem;
+  min-height: 1.75rem;
+  padding: 0.1875rem 0.5rem;
+  font-size: 0.75rem;
+}
+
+.ocr-ai-diffs {
+  display: flex;
+  flex-direction: column;
+  gap: 0.625rem;
+  padding: 0.75rem;
+}
+
+.ocr-ai-diffs-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.ocr-ai-diffs-title {
+  margin: 0;
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--ocr-text);
+}
+
+.ocr-ai-hunk-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.ocr-ai-hunk {
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+  padding: 0.5rem;
+  border-radius: var(--ocr-radius-sm);
+  border: 1px solid var(--ocr-control-border);
+  background-color: var(--ocr-surface);
+}
+
+.ocr-ai-hunk-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.375rem;
+}
+
+.ocr-ai-hunk-btns {
+  display: inline-flex;
+  gap: 0.25rem;
+  margin-left: auto;
+}
+
+.ocr-ai-hunk-pre {
+  margin: 0;
+  padding: 0.375rem 0.5rem;
+  border-radius: var(--ocr-radius-sm);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+  font-size: 0.75rem;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 </style>

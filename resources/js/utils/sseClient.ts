@@ -6,6 +6,7 @@
 
 import type {
   AiDeltaEventData,
+  AiDiffEventData,
   AiDoneEventData,
   AiErrorEventData,
   AiGroundingEntry,
@@ -13,6 +14,7 @@ import type {
   AiMetaEventData,
   AiSseEvent,
   DataLocality,
+  DiffHunk,
 } from '../types';
 import { buildCsrfHeaders, OcrApiError, parseErrorPayload } from './http';
 
@@ -202,12 +204,87 @@ function parseGroundingEventData(parsed: Record<string, unknown>): AiGroundingEv
   return { fields };
 }
 
+const VALID_HUNK_STATUSES = new Set<DiffHunk['status']>(['pending', 'accepted', 'rejected']);
+const VALID_HUNK_TYPES = new Set<NonNullable<DiffHunk['type']>>(['equal', 'insert', 'delete', 'replace']);
+
+function parseDiffHunks(raw: unknown): DiffHunk[] | null {
+  if (!Array.isArray(raw)) {
+    return null;
+  }
+
+  const hunks: DiffHunk[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const entry: unknown = raw[i];
+    if (!isRecord(entry)) {
+      return null;
+    }
+
+    const id = typeof entry['id'] === 'string' && entry['id'].length > 0 ? entry['id'] : `hunk-${i + 1}`;
+    const startLine =
+      typeof entry['start_line'] === 'number' && Number.isFinite(entry['start_line'])
+        ? entry['start_line']
+        : 1;
+    const origLines = isStringArray(entry['original_lines']) ? entry['original_lines'] : undefined;
+    const propLines = isStringArray(entry['proposed_lines']) ? entry['proposed_lines'] : undefined;
+    const original =
+      typeof entry['original'] === 'string'
+        ? entry['original']
+        : origLines !== undefined
+          ? origLines.join('\n')
+          : '';
+    const proposed =
+      typeof entry['proposed'] === 'string'
+        ? entry['proposed']
+        : propLines !== undefined
+          ? propLines.join('\n')
+          : '';
+    const endLine =
+      typeof entry['end_line'] === 'number' && Number.isFinite(entry['end_line'])
+        ? entry['end_line']
+        : Math.max(startLine, startLine + Math.max(0, (origLines?.length ?? original.split('\n').length) - 1));
+    const rawStatus = entry['status'];
+    const status: DiffHunk['status'] =
+      typeof rawStatus === 'string' && VALID_HUNK_STATUSES.has(rawStatus as DiffHunk['status'])
+        ? (rawStatus as DiffHunk['status'])
+        : 'pending';
+
+    const hunk: DiffHunk = {
+      id,
+      start_line: startLine,
+      end_line: endLine,
+      original,
+      proposed,
+      status,
+    };
+
+    if (entry['label'] === null || typeof entry['label'] === 'string') {
+      hunk.label = entry['label'];
+    }
+    const rawType = entry['type'];
+    if (typeof rawType === 'string' && VALID_HUNK_TYPES.has(rawType as NonNullable<DiffHunk['type']>)) {
+      hunk.type = rawType as NonNullable<DiffHunk['type']>;
+    }
+    if (origLines !== undefined) {
+      hunk.original_lines = origLines;
+    }
+    if (propLines !== undefined) {
+      hunk.proposed_lines = propLines;
+    }
+
+    hunks.push(hunk);
+  }
+
+  return hunks;
+}
+
 function parseDoneEventData(parsed: Record<string, unknown>): AiDoneEventData | null {
   const content = parsed['content'];
   const structuredData = parsed['structured_data'];
   const inputTokens = parsed['input_tokens'];
   const outputTokens = parsed['output_tokens'];
   const auditLogId = parsed['audit_log_id'];
+  const rawDiffHunks = parsed['diff_hunks'];
+  const rawEstimatedCostUsd = parsed['estimated_cost_usd'];
 
   if (typeof content !== 'string') {
     return null;
@@ -244,13 +321,28 @@ function parseDoneEventData(parsed: Record<string, unknown>): AiDoneEventData | 
     return null;
   }
 
-  return {
+  const result: AiDoneEventData = {
     content,
     structured_data: normalizedStructuredData ?? null,
     input_tokens: inputTokens ?? null,
     output_tokens: outputTokens ?? null,
     audit_log_id: auditLogId ?? null,
   };
+
+  if (rawDiffHunks !== undefined) {
+    const parsedHunks = parseDiffHunks(rawDiffHunks);
+    if (parsedHunks !== null) {
+      result.diff_hunks = parsedHunks;
+    }
+  }
+
+  if (typeof rawEstimatedCostUsd === 'number' && Number.isFinite(rawEstimatedCostUsd)) {
+    result.estimated_cost_usd = rawEstimatedCostUsd;
+  } else if (rawEstimatedCostUsd === null) {
+    result.estimated_cost_usd = null;
+  }
+
+  return result;
 }
 
 export function parseAiSseEvent(eventName: string, rawData: string): AiSseEvent | null {
@@ -287,6 +379,10 @@ export function parseAiSseEvent(eventName: string, rawData: string): AiSseEvent 
     case 'grounding': {
       const grounding = parseGroundingEventData(parsed);
       return grounding !== null ? { event: 'grounding', data: grounding } : null;
+    }
+    case 'diff': {
+      const hunks = parseDiffHunks(parsed['hunks']);
+      return hunks !== null ? { event: 'diff', data: { hunks } satisfies AiDiffEventData } : null;
     }
     case 'done': {
       const done = parseDoneEventData(parsed);

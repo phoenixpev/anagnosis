@@ -13,38 +13,67 @@ use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Facades\Route;
 use Phoenixpev\Anagnosis\Ai\Actions\AiActionRegistry;
+use Phoenixpev\Anagnosis\Ai\ContextBudgetGuard;
+use Phoenixpev\Anagnosis\Ai\DiffHunkBuilder;
+use Phoenixpev\Anagnosis\Ai\Grounding\HallucinationGrounder;
 use Phoenixpev\Anagnosis\Ai\OcrAiManager;
 use Phoenixpev\Anagnosis\Ai\Privacy\AiConsentValidator;
+use Phoenixpev\Anagnosis\Ai\Privacy\AiQuotaGuard;
 use Phoenixpev\Anagnosis\Ai\Privacy\AuditLogger;
+use Phoenixpev\Anagnosis\Ai\Privacy\GdprManager;
+use Phoenixpev\Anagnosis\Ai\Privacy\PiiPseudonymizer;
 use Phoenixpev\Anagnosis\Ai\Privacy\SensitivePayloadStripper;
+use Phoenixpev\Anagnosis\Ai\StructuredOutputNegotiator;
+use Phoenixpev\Anagnosis\Ai\TemplateDrafter;
+use Phoenixpev\Anagnosis\Console\Commands\BenchmarkCommand;
 use Phoenixpev\Anagnosis\Console\Commands\DoctorCommand;
 use Phoenixpev\Anagnosis\Console\Commands\ExportTemplatesCommand;
 use Phoenixpev\Anagnosis\Console\Commands\ImportTemplatesCommand;
+use Phoenixpev\Anagnosis\Console\Commands\IngestCommand;
 use Phoenixpev\Anagnosis\Console\Commands\InstallCommand;
+use Phoenixpev\Anagnosis\Console\Commands\LangInstallCommand;
 use Phoenixpev\Anagnosis\Console\Commands\MakeOcrAiProviderCommand;
 use Phoenixpev\Anagnosis\Console\Commands\MakeOcrDriverCommand;
 use Phoenixpev\Anagnosis\Console\Commands\MakeOcrFieldTypeCommand;
 use Phoenixpev\Anagnosis\Console\Commands\MakeOcrTargetCommand;
 use Phoenixpev\Anagnosis\Console\Commands\PruneCommand;
+use Phoenixpev\Anagnosis\Console\Commands\ScanCommand;
+use Phoenixpev\Anagnosis\Console\Commands\StateExportCommand;
+use Phoenixpev\Anagnosis\Console\Commands\StateImportCommand;
+use Phoenixpev\Anagnosis\Console\Commands\WatchCommand;
 use Phoenixpev\Anagnosis\Contracts\AuditLogger as AuditLoggerContract;
 use Phoenixpev\Anagnosis\Contracts\FieldTypeRegistry as FieldTypeRegistryContract;
 use Phoenixpev\Anagnosis\Contracts\TemplateStore;
 use Phoenixpev\Anagnosis\Contracts\WorkspaceStore;
+use Phoenixpev\Anagnosis\Events\OcrTemplateDriftDetected;
 use Phoenixpev\Anagnosis\Exporters\ExporterRegistry;
 use Phoenixpev\Anagnosis\Http\Middleware\EnsureAiProviderActive;
 use Phoenixpev\Anagnosis\Http\Middleware\VerifyScanOwnership;
 use Phoenixpev\Anagnosis\Jobs\ProcessOcrBatch;
 use Phoenixpev\Anagnosis\Jobs\ProcessOcrDocument;
+use Phoenixpev\Anagnosis\Notifications\OcrTemplateDriftDetectedNotification;
+use Phoenixpev\Anagnosis\Pdf\MetadataStripper;
+use Phoenixpev\Anagnosis\Pdf\PdfRedactor;
+use Phoenixpev\Anagnosis\Pdf\PdfUtility;
 use Phoenixpev\Anagnosis\Pdf\PurePhpPdfInspector;
 use Phoenixpev\Anagnosis\Pdf\PurePhpSearchablePdfBuilder;
+use Phoenixpev\Anagnosis\Pipeline\Layout\HeaderFooterMask;
+use Phoenixpev\Anagnosis\Pipeline\Layout\MarkdownFormatter;
+use Phoenixpev\Anagnosis\Pipeline\Layout\SidebarFootnoteSplitter;
+use Phoenixpev\Anagnosis\Pipeline\Layout\TableInferencer;
+use Phoenixpev\Anagnosis\Pipeline\Layout\XyCutColumnSegmenter;
 use Phoenixpev\Anagnosis\Pipeline\PostProcessPipeline;
 use Phoenixpev\Anagnosis\Pipeline\PreProcessPipeline;
 use Phoenixpev\Anagnosis\Pipeline\Profiles\ProfileRegistry;
 use Phoenixpev\Anagnosis\Pipeline\QualityAdvisor;
+use Phoenixpev\Anagnosis\Pipeline\Specialized\BarcodeDecoder;
 use Phoenixpev\Anagnosis\Storage\BinaryLocator;
 use Phoenixpev\Anagnosis\Storage\CacheWorkspaceStore;
+use Phoenixpev\Anagnosis\Storage\ChunkedUploadManager;
 use Phoenixpev\Anagnosis\Storage\DatabaseWorkspaceStore;
+use Phoenixpev\Anagnosis\Storage\DuplicateDetector;
 use Phoenixpev\Anagnosis\Storage\FileSecurityValidator;
+use Phoenixpev\Anagnosis\Storage\RetentionPruner;
 use Phoenixpev\Anagnosis\Storage\ScratchFileManager;
 use Phoenixpev\Anagnosis\Support\LogRedactor;
 use Phoenixpev\Anagnosis\Support\PiiDetector;
@@ -55,10 +84,16 @@ use Phoenixpev\Anagnosis\Targets\TargetPersister;
 use Phoenixpev\Anagnosis\Targets\TargetValidator;
 use Phoenixpev\Anagnosis\Targets\UndoTokenStore;
 use Phoenixpev\Anagnosis\Templates\DatabaseTemplateStore;
+use Phoenixpev\Anagnosis\Templates\DriftAnalyzer;
+use Phoenixpev\Anagnosis\Templates\FallbackChainExtractor;
+use Phoenixpev\Anagnosis\Templates\FilenamePatternFormatter;
+use Phoenixpev\Anagnosis\Templates\ImpactSimulator;
 use Phoenixpev\Anagnosis\Templates\JsonFileTemplateStore;
+use Phoenixpev\Anagnosis\Templates\PerPageSplitter;
 use Phoenixpev\Anagnosis\Templates\PiiAnchorGuard;
 use Phoenixpev\Anagnosis\Templates\ShiftAligner;
 use Phoenixpev\Anagnosis\Templates\TemplateExtractor;
+use Phoenixpev\Anagnosis\Templates\TemplateInheritanceResolver;
 use Phoenixpev\Anagnosis\Templates\TemplateMatcher;
 use Phoenixpev\Anagnosis\Templates\TemplatePackValidator;
 use Phoenixpev\Anagnosis\Templates\TransformPipeline;
@@ -96,6 +131,7 @@ class OcrServiceProvider extends PackageServiceProvider
         $this->registerRateLimiters();
         $this->registerDefaultGates();
         $this->registerOctaneFlushListeners();
+        $this->registerDriftNotificationListener();
         $this->registerRoutes();
     }
 
@@ -111,10 +147,67 @@ class OcrServiceProvider extends PackageServiceProvider
         $this->app->singleton(PurePhpPdfInspector::class, static fn (): PurePhpPdfInspector => new PurePhpPdfInspector);
         $this->app->singleton(PurePhpSearchablePdfBuilder::class, static fn (): PurePhpSearchablePdfBuilder => new PurePhpSearchablePdfBuilder);
         $this->app->singleton(
+            MetadataStripper::class,
+            static fn (Container $app): MetadataStripper => new MetadataStripper(
+                inspector: $app->make(PurePhpPdfInspector::class),
+                binaryLocator: $app->make(BinaryLocator::class),
+                scratchFiles: $app->make(ScratchFileManager::class),
+            ),
+        );
+        $this->app->singleton(
+            PdfUtility::class,
+            static fn (Container $app): PdfUtility => new PdfUtility(
+                binaryLocator: $app->make(BinaryLocator::class),
+                inspector: $app->make(PurePhpPdfInspector::class),
+                metadataStripper: $app->make(MetadataStripper::class),
+                scratchFiles: $app->make(ScratchFileManager::class),
+            ),
+        );
+        $this->app->singleton(
+            PdfRedactor::class,
+            static fn (Container $app): PdfRedactor => new PdfRedactor(
+                inspector: $app->make(PurePhpPdfInspector::class),
+                metadataStripper: $app->make(MetadataStripper::class),
+                binaryLocator: $app->make(BinaryLocator::class),
+                scratchFiles: $app->make(ScratchFileManager::class),
+            ),
+        );
+        $this->app->singleton(
+            RetentionPruner::class,
+            static fn (Container $app): RetentionPruner => new RetentionPruner(
+                logRedactor: $app->make(LogRedactor::class),
+            ),
+        );
+        $this->app->singleton(DuplicateDetector::class, static fn (): DuplicateDetector => new DuplicateDetector);
+        $this->app->singleton(
             FileSecurityValidator::class,
             static fn (Container $app): FileSecurityValidator => new FileSecurityValidator(
                 $app,
                 $app->make(PurePhpPdfInspector::class),
+            ),
+        );
+        $this->app->singleton(
+            ChunkedUploadManager::class,
+            static fn (Container $app): ChunkedUploadManager => new ChunkedUploadManager(
+                securityValidator: $app->make(FileSecurityValidator::class),
+            ),
+        );
+        $this->app->singleton(HeaderFooterMask::class, static fn (): HeaderFooterMask => new HeaderFooterMask);
+        $this->app->singleton(XyCutColumnSegmenter::class, static fn (): XyCutColumnSegmenter => new XyCutColumnSegmenter);
+        $this->app->singleton(TableInferencer::class, static fn (): TableInferencer => new TableInferencer);
+        $this->app->singleton(SidebarFootnoteSplitter::class, static fn (): SidebarFootnoteSplitter => new SidebarFootnoteSplitter);
+        $this->app->singleton(
+            MarkdownFormatter::class,
+            static fn (Container $app): MarkdownFormatter => new MarkdownFormatter(
+                headerFooterMask: $app->make(HeaderFooterMask::class),
+                columnSegmenter: $app->make(XyCutColumnSegmenter::class),
+                tableInferencer: $app->make(TableInferencer::class),
+            ),
+        );
+        $this->app->singleton(
+            BarcodeDecoder::class,
+            static fn (Container $app): BarcodeDecoder => new BarcodeDecoder(
+                binaryLocator: $app->make(BinaryLocator::class),
             ),
         );
         $this->app->singleton(ProfileRegistry::class, static fn (): ProfileRegistry => new ProfileRegistry);
@@ -217,7 +310,31 @@ class OcrServiceProvider extends PackageServiceProvider
         $this->app->alias(OcrManager::class, 'ocr');
 
         $this->app->singleton(AiConsentValidator::class, static fn (): AiConsentValidator => new AiConsentValidator);
-        $this->app->singleton(SensitivePayloadStripper::class, static fn (): SensitivePayloadStripper => new SensitivePayloadStripper);
+        $this->app->singleton(
+            SensitivePayloadStripper::class,
+            static fn (Container $app): SensitivePayloadStripper => new SensitivePayloadStripper(
+                piiDetector: $app->make(PiiDetector::class),
+            ),
+        );
+        $this->app->singleton(
+            PiiPseudonymizer::class,
+            static fn (Container $app): PiiPseudonymizer => new PiiPseudonymizer(
+                piiDetector: $app->make(PiiDetector::class),
+            ),
+        );
+        $this->app->singleton(GdprManager::class, static fn (): GdprManager => new GdprManager);
+        $this->app->singleton(AiQuotaGuard::class, static fn (): AiQuotaGuard => new AiQuotaGuard);
+        $this->app->singleton(HallucinationGrounder::class, static fn (): HallucinationGrounder => new HallucinationGrounder);
+        $this->app->singleton(StructuredOutputNegotiator::class, static fn (): StructuredOutputNegotiator => new StructuredOutputNegotiator);
+        $this->app->singleton(ContextBudgetGuard::class, static fn (): ContextBudgetGuard => new ContextBudgetGuard);
+        $this->app->singleton(DiffHunkBuilder::class, static fn (): DiffHunkBuilder => new DiffHunkBuilder);
+        $this->app->singleton(
+            TemplateDrafter::class,
+            static fn (Container $app): TemplateDrafter => new TemplateDrafter(
+                negotiator: $app->make(StructuredOutputNegotiator::class),
+                validator: $app->make(TemplatePackValidator::class),
+            ),
+        );
 
         $this->app->singleton(OcrAiManager::class, static fn (Container $app): OcrAiManager => new OcrAiManager(
             actionRegistry: $app->make(AiActionRegistry::class),
@@ -253,6 +370,30 @@ class OcrServiceProvider extends PackageServiceProvider
                 matcher: $app->make(TemplateMatcher::class),
             ),
         );
+        $this->app->singleton(
+            FallbackChainExtractor::class,
+            static fn (Container $app): FallbackChainExtractor => new FallbackChainExtractor(
+                extractor: $app->make(TemplateExtractor::class),
+                aligner: $app->make(ShiftAligner::class),
+                transforms: $app->make(TransformPipeline::class),
+                matcher: $app->make(TemplateMatcher::class),
+            ),
+        );
+        $this->app->singleton(
+            PerPageSplitter::class,
+            static fn (Container $app): PerPageSplitter => new PerPageSplitter(
+                matcher: $app->make(TemplateMatcher::class),
+            ),
+        );
+        $this->app->singleton(TemplateInheritanceResolver::class, static fn (): TemplateInheritanceResolver => new TemplateInheritanceResolver);
+        $this->app->singleton(DriftAnalyzer::class, static fn (): DriftAnalyzer => new DriftAnalyzer);
+        $this->app->singleton(
+            ImpactSimulator::class,
+            static fn (Container $app): ImpactSimulator => new ImpactSimulator(
+                extractor: $app->make(TemplateExtractor::class),
+            ),
+        );
+        $this->app->singleton(FilenamePatternFormatter::class, static fn (): FilenamePatternFormatter => new FilenamePatternFormatter);
     }
 
     private function registerTargetServices(): void
@@ -322,6 +463,13 @@ class OcrServiceProvider extends PackageServiceProvider
             MakeOcrDriverCommand::class,
             MakeOcrAiProviderCommand::class,
             MakeOcrFieldTypeCommand::class,
+            ScanCommand::class,
+            LangInstallCommand::class,
+            WatchCommand::class,
+            IngestCommand::class,
+            BenchmarkCommand::class,
+            StateExportCommand::class,
+            StateImportCommand::class,
         ]);
     }
 
@@ -421,6 +569,44 @@ class OcrServiceProvider extends PackageServiceProvider
                 $events->listen($eventClass, $flush);
             }
         }
+    }
+
+    private function registerDriftNotificationListener(): void
+    {
+        if (! $this->app->bound('events')) {
+            return;
+        }
+
+        $events = $this->app->make('events');
+        $events->listen(OcrTemplateDriftDetected::class, static function (OcrTemplateDriftDetected $event): void {
+            $resolver = config('ocr.notifications.notifiable_resolver');
+            if (! is_callable($resolver)) {
+                return;
+            }
+
+            if (! class_exists(OcrTemplateDriftDetectedNotification::class)) {
+                return;
+            }
+
+            $resolved = $resolver($event);
+            if ($resolved === null) {
+                return;
+            }
+
+            $notifiables = is_iterable($resolved) ? $resolved : [$resolved];
+            $notification = OcrTemplateDriftDetectedNotification::fromEvent($event);
+
+            foreach ($notifiables as $notifiable) {
+                if (! is_object($notifiable)) {
+                    continue;
+                }
+
+                $notify = [$notifiable, 'notify'];
+                if (is_callable($notify)) {
+                    $notify($notification);
+                }
+            }
+        });
     }
 
     protected function registerRoutes(): void

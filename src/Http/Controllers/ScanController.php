@@ -9,17 +9,24 @@ use Illuminate\Http\Request;
 use Illuminate\Http\Response;
 use Illuminate\Routing\Controller;
 use Illuminate\Support\Facades\Log;
+use Phoenixpev\Anagnosis\Actions\ApplyTemplateAction;
 use Phoenixpev\Anagnosis\Actions\CreateScanAction;
 use Phoenixpev\Anagnosis\Actions\DeleteScanAction;
 use Phoenixpev\Anagnosis\Actions\ExportScanAction;
 use Phoenixpev\Anagnosis\Actions\GetScanAction;
 use Phoenixpev\Anagnosis\Actions\PatchTextLayerAction;
 use Phoenixpev\Anagnosis\Actions\PreprocessPreviewAction;
+use Phoenixpev\Anagnosis\Actions\RedactPdfAction;
 use Phoenixpev\Anagnosis\Actions\RedactScanAction;
+use Phoenixpev\Anagnosis\Actions\ReocrRegionAction;
+use Phoenixpev\Anagnosis\Data\BoundingBox;
 use Phoenixpev\Anagnosis\Exceptions\OcrException;
+use Phoenixpev\Anagnosis\Http\Requests\ApplyTemplateRequest;
 use Phoenixpev\Anagnosis\Http\Requests\PatchTextLayerRequest;
 use Phoenixpev\Anagnosis\Http\Requests\PreprocessPreviewRequest;
+use Phoenixpev\Anagnosis\Http\Requests\RedactPdfRequest;
 use Phoenixpev\Anagnosis\Http\Requests\RedactScanRequest;
+use Phoenixpev\Anagnosis\Http\Requests\ReocrRegionRequest;
 use Phoenixpev\Anagnosis\Http\Requests\StoreScanRequest;
 use Phoenixpev\Anagnosis\Http\Resources\ScanResource;
 use Phoenixpev\Anagnosis\Support\LogRedactor;
@@ -153,6 +160,92 @@ final class ScanController extends Controller
         ];
 
         return response($artifact->contents, 200, $headers);
+    }
+
+    public function reocrRegion(
+        ReocrRegionRequest $request,
+        string $scan,
+        ReocrRegionAction $action,
+    ): JsonResponse {
+        $validated = $request->validated();
+        $page = is_int($validated['page'] ?? null) ? $validated['page'] : 1;
+        $rawBbox = is_array($validated['bbox'] ?? null) ? $validated['bbox'] : $validated;
+        /** @var array<string, mixed> $bboxData */
+        $bboxData = [];
+        foreach ($rawBbox as $k => $v) {
+            if (is_string($k)) {
+                $bboxData[$k] = $v;
+            }
+        }
+
+        $overrides = [];
+        foreach (['driver', 'languages', 'dpi', 'oem', 'psm', 'fixture_key'] as $key) {
+            if (array_key_exists($key, $validated) && $validated[$key] !== null) {
+                $overrides[$key] = $validated[$key];
+            }
+        }
+
+        try {
+            $payload = $action->execute($scan, $page, BoundingBox::fromArray($bboxData), $overrides);
+        } catch (OcrException $e) {
+            return $this->respondWithOcrException($e);
+        }
+
+        return response()->json($payload);
+    }
+
+    public function applyTemplate(
+        ApplyTemplateRequest $request,
+        string $scan,
+        ApplyTemplateAction $action,
+    ): JsonResponse {
+        $validated = $request->validated();
+        $templateId = is_string($validated['template_id'] ?? null) ? $validated['template_id'] : '';
+        /** @var array<string, mixed> $context */
+        $context = [];
+        if (is_array($validated['context'] ?? null)) {
+            foreach ($validated['context'] as $k => $v) {
+                if (is_string($k)) {
+                    $context[$k] = $v;
+                }
+            }
+        }
+
+        try {
+            $payload = $action->execute($scan, $templateId, $request->user(), $context);
+        } catch (OcrException $e) {
+            return $this->respondWithOcrException($e);
+        }
+
+        return response()->json($payload);
+    }
+
+    public function redactPdf(
+        RedactPdfRequest $request,
+        string $scan,
+        RedactPdfAction $action,
+    ): JsonResponse {
+        $validated = $request->validated();
+        $rawBoxes = $validated['boxes'] ?? [];
+        /** @var list<array<string, mixed>> $boxes */
+        $boxes = is_array($rawBoxes) ? array_values(array_filter($rawBoxes, 'is_array')) : [];
+        $pdfPassword = is_string($validated['pdf_password'] ?? null) && $validated['pdf_password'] !== ''
+            ? $validated['pdf_password']
+            : null;
+
+        try {
+            $payload = $action->execute(
+                scanId: $scan,
+                boxes: $boxes,
+                pdfPassword: $pdfPassword,
+                user: $request->user(),
+                ipAddress: $request->ip(),
+            );
+        } catch (OcrException $e) {
+            return $this->respondWithOcrException($e);
+        }
+
+        return response()->json($payload);
     }
 
     private function respondWithOcrException(OcrException $e): JsonResponse

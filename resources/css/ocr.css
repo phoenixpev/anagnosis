@@ -100,6 +100,18 @@
   --ocr-redaction-stripe: rgba(255, 255, 255, 0.16);
   --ocr-redaction-text: #f8fafc;
 
+  /* v1.1 Diff hunks & drift heatmap */
+  --ocr-diff-add-bg: #ecfdf5;
+  --ocr-diff-add-fg: #065f46;
+  --ocr-diff-add-border: #059669;
+  --ocr-diff-del-bg: #fef2f2;
+  --ocr-diff-del-fg: #991b1b;
+  --ocr-diff-del-border: #dc2626;
+  --ocr-drift-bg: rgba(217, 119, 6, 0.22);
+  --ocr-drift-border: #b45309;
+  --ocr-drift-fg: #78350f;
+  --ocr-sheet-radius: 1rem;
+
   /* Radii & elevation */
   --ocr-radius-sm: 0.375rem;
   --ocr-radius-md: 0.5rem;
@@ -208,6 +220,17 @@
   --ocr-redaction-border: #fb7185;
   --ocr-redaction-stripe: rgba(248, 250, 252, 0.14);
   --ocr-redaction-text: #f8fafc;
+
+  /* v1.1 Diff hunks & drift heatmap */
+  --ocr-diff-add-bg: #064e3b;
+  --ocr-diff-add-fg: #a7f3d0;
+  --ocr-diff-add-border: #34d399;
+  --ocr-diff-del-bg: #450a0a;
+  --ocr-diff-del-fg: #fecaca;
+  --ocr-diff-del-border: #f87171;
+  --ocr-drift-bg: rgba(251, 191, 36, 0.22);
+  --ocr-drift-border: #fbbf24;
+  --ocr-drift-fg: #fde68a;
 
   /* Elevation */
   --ocr-shadow-sm: 0 1px 2px 0 rgba(2, 6, 23, 0.45);
@@ -746,6 +769,102 @@
   align-items: center;
   justify-content: center;
   box-shadow: var(--ocr-shadow-sm);
+}
+
+/* ==========================================================================
+   v1.1 Power Workflows Shared Utility Classes
+   ========================================================================== */
+
+.ocr-font-default {
+  font-family: inherit;
+}
+
+.ocr-font-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+}
+
+.ocr-font-dyslexic {
+  font-family: Verdana, "Trebuchet MS", Tahoma, system-ui, sans-serif;
+  letter-spacing: 0.04em;
+  word-spacing: 0.16em;
+  line-height: 1.65;
+}
+
+.ocr-diff-added {
+  background-color: var(--ocr-diff-add-bg);
+  color: var(--ocr-diff-add-fg);
+  border: 1px solid var(--ocr-diff-add-border);
+}
+
+.ocr-diff-removed {
+  background-color: var(--ocr-diff-del-bg);
+  color: var(--ocr-diff-del-fg);
+  border: 1px solid var(--ocr-diff-del-border);
+}
+
+.ocr-drift-overlay {
+  background-color: var(--ocr-drift-bg);
+  border: 2px dashed var(--ocr-drift-border);
+  color: var(--ocr-drift-fg);
+  background-image: repeating-linear-gradient(
+    -45deg,
+    transparent,
+    transparent 5px,
+    rgba(180, 83, 9, 0.14) 5px,
+    rgba(180, 83, 9, 0.14) 8px
+  );
+}
+
+.ocr-minimap-rail {
+  background-color: var(--ocr-surface-muted);
+  border-bottom: 1px solid var(--ocr-border-subtle);
+}
+
+.ocr-minimap-tile {
+  border: 1px solid var(--ocr-control-border);
+  background-color: var(--ocr-surface);
+  color: var(--ocr-text);
+}
+
+.ocr-minimap-tile-active {
+  border: 2px solid var(--ocr-accent);
+  background-color: var(--ocr-accent-soft);
+}
+
+.ocr-linestrip-row {
+  border: 1px solid var(--ocr-control-border);
+  border-radius: var(--ocr-radius-sm);
+  background-color: var(--ocr-surface);
+  color: var(--ocr-text);
+}
+
+.ocr-sheet-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  background-color: var(--ocr-surface-overlay);
+}
+
+.ocr-sheet-panel {
+  width: 100%;
+  max-height: 85vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: var(--ocr-sheet-radius) var(--ocr-sheet-radius) 0 0;
+  border: 1px solid var(--ocr-control-border);
+  border-bottom: 0;
+  background-color: var(--ocr-surface-elevated);
+  color: var(--ocr-text);
+  box-shadow: var(--ocr-shadow-lg);
+}
+
+.ocr-sheet-body {
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 /* ==========================================================================
