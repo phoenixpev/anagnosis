@@ -9,6 +9,7 @@ import {
   useOcr,
 } from '@phoenixpev/anagnosis'
 import type {
+  BoundingBox,
   CapabilitiesPayload,
   DiffHunk,
   ExportFormat,
@@ -69,6 +70,14 @@ const localError = shallowRef<string | null>(null)
 const statusMessage = shallowRef<string | null>(null)
 const exportingFormat = shallowRef<ExportFormat | null>(null)
 const localPreviewUrl = shallowRef<string | null>(null)
+const isReocringRegion = shallowRef(false)
+const reocrResultSummary = shallowRef<{
+  page: number
+  text: string
+  confidence: number
+  durationMs: number
+  driver: string
+} | null>(null)
 
 const QUICK_FILL_LABELS: Readonly<Record<string, string>> = {
   name: 'Name',
@@ -101,6 +110,7 @@ const preprocessSectionRef = useTemplateRef<HTMLElement>('preprocessSectionEl')
 const sampleButtonRefs = new Map<string, HTMLButtonElement>()
 
 let sampleAbortController: AbortController | null = null
+let reocrAbortController: AbortController | null = null
 let revokeDownloadTimer: ReturnType<typeof setTimeout> | null = null
 let pendingDownloadUrl: string | null = null
 let lastFailedSample: DemoSampleItem | null = null
@@ -229,9 +239,81 @@ watch(
   },
 )
 
+function resetReocrState(): void {
+  reocrAbortController?.abort()
+  reocrAbortController = null
+  isReocringRegion.value = false
+  reocrResultSummary.value = null
+}
+
+async function handleReocrRegion(payload: { page: number; bbox: BoundingBox }): Promise<void> {
+  const scan = activeScan.value
+  if (scan === null) {
+    return
+  }
+
+  reocrAbortController?.abort()
+  const controller = new AbortController()
+  reocrAbortController = controller
+  const requestScanId = scan.scan_id
+
+  isReocringRegion.value = true
+  reocrResultSummary.value = null
+  localError.value = null
+  statusMessage.value = `Re-running OCR on selected region (page ${payload.page})...`
+
+  try {
+    const { data } = await ocrFetchJson<{
+      page: number
+      text: string
+      confidence: number
+      duration_ms: number
+      driver: string
+    }>(joinOcrUrl(DEFAULT_OCR_PREFIX, `/scans/${encodeURIComponent(requestScanId)}/reocr-region`), {
+      method: 'POST',
+      signal: controller.signal,
+      body: JSON.stringify({
+        page: payload.page,
+        bbox: payload.bbox,
+        driver: demoState.value.ocrDriver,
+        fixture_key: activeSampleId.value ?? undefined,
+      }),
+    })
+
+    if (controller.signal.aborted || activeScan.value?.scan_id !== requestScanId) {
+      return
+    }
+
+    reocrResultSummary.value = {
+      page: data.page,
+      text: data.text,
+      confidence: data.confidence,
+      durationMs: data.duration_ms,
+      driver: data.driver,
+    }
+    const snippet = data.text.trim()
+    statusMessage.value = snippet.length > 0
+      ? `Region re-OCR (${Math.round(data.confidence * 100)}%, ${Math.round(data.duration_ms)} ms): "${snippet.slice(0, 80)}"`
+      : `Region re-OCR returned empty text (${Math.round(data.duration_ms)} ms).`
+  } catch (cause) {
+    if (isAbortError(cause) || activeScan.value?.scan_id !== requestScanId) {
+      return
+    }
+    localError.value =
+      cause instanceof Error ? cause.message : 'Region re-OCR failed.'
+    statusMessage.value = null
+  } finally {
+    if (reocrAbortController === controller) {
+      reocrAbortController = null
+      isReocringRegion.value = false
+    }
+  }
+}
+
 watch(
   () => activeScan.value?.scan_id,
   (nextId) => {
+    resetReocrState()
     if (nextId !== undefined) {
       activePage.value = 1
     }
@@ -596,6 +678,7 @@ onBeforeUnmount(() => {
   sampleButtonRefs.clear()
   sampleAbortController?.abort()
   sampleAbortController = null
+  resetReocrState()
   revokeDownloadUrl()
   revokeLocalPreview()
   ocr.cancel()
@@ -965,6 +1048,35 @@ onBeforeUnmount(() => {
         </Link>
       </div>
 
+      <div
+        v-if="reocrResultSummary"
+        role="status"
+        class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-teal-300 bg-teal-50 px-3.5 py-2 text-xs text-teal-950 dark:border-teal-700 dark:bg-teal-950/60 dark:text-teal-100"
+      >
+        <span class="min-w-0 truncate">
+          <strong>Region re-OCR (p{{ reocrResultSummary.page }}):</strong>
+          {{ reocrResultSummary.text.trim() || '(no text detected)' }}
+          <span class="ml-1 font-mono tabular-nums opacity-85">
+            {{ Math.round(reocrResultSummary.confidence * 100) }}% · {{ Math.round(reocrResultSummary.durationMs) }} ms · {{ reocrResultSummary.driver }}
+          </span>
+        </span>
+        <button
+          type="button"
+          class="ocr-focus-ring rounded border border-(--demo-control-border) bg-(--demo-surface) px-2 py-0.5 font-medium text-slate-800 dark:text-slate-100"
+          @click="reocrResultSummary = null"
+        >
+          Dismiss
+        </button>
+      </div>
+
+      <p
+        v-else-if="isReocringRegion"
+        role="status"
+        class="rounded-lg border border-(--demo-border) bg-(--demo-surface-inset) px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200"
+      >
+        Running region re-OCR...
+      </p>
+
       <OcrResultSplitView
         :scan="activeScan"
         :editable="true"
@@ -972,6 +1084,7 @@ onBeforeUnmount(() => {
         :active-page="activePage"
         @update:active-page="activePage = $event"
         @update:text="handleTextUpdate"
+        @reocr-region="handleReocrRegion"
         @save-as-template="handleSaveAsTemplate"
         @export="handleExport"
       />

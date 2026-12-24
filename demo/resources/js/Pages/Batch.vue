@@ -39,15 +39,29 @@ const QUEUE_LANES: readonly QueueLane[] = [
 
 const {
   batches = [],
+  activeBatchId = null,
   extractions = [],
 } = defineProps<{
   batches?: OcrBatchSummary[]
+  activeBatchId?: string | null
   extractions?: OcrExtractionItem[]
 }>()
 
+function resolveSelectedBatchId(
+  list: readonly OcrBatchSummary[],
+  preferredId: string | null,
+): string | null {
+  if (preferredId !== null && list.some((batch) => batch.id === preferredId)) {
+    return preferredId
+  }
+  return list[0]?.id ?? null
+}
+
 const localBatches = ref<OcrBatchSummary[]>([...batches])
 const localExtractions = ref<OcrExtractionItem[]>([...extractions])
-const selectedBatchId = shallowRef<string | null>(batches[0]?.id ?? null)
+const selectedBatchId = shallowRef<string | null>(
+  resolveSelectedBatchId(batches, activeBatchId),
+)
 const isSeeding = shallowRef(false)
 const seedError = shallowRef<string | null>(null)
 const statusMessage = shallowRef<string | null>(null)
@@ -62,7 +76,16 @@ watch(
       selectedBatchId.value === null ||
       !next.some((batch) => batch.id === selectedBatchId.value)
     ) {
-      selectedBatchId.value = next[0]?.id ?? null
+      selectedBatchId.value = resolveSelectedBatchId(next, activeBatchId)
+    }
+  },
+)
+
+watch(
+  () => activeBatchId,
+  (nextId) => {
+    if (nextId !== null && localBatches.value.some((batch) => batch.id === nextId)) {
+      selectedBatchId.value = nextId
     }
   },
 )

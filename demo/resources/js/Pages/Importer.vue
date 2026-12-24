@@ -445,6 +445,7 @@ async function handleChangeTemplate(templateId: string): Promise<void> {
   })
   if (result !== null) {
     activeScan.value = result
+    resetTriageForScan(result)
     statusMessage.value = 'Template applied to invoice scan.'
   } else if (ocr.error.value !== null) {
     localError.value = ocr.error.value
