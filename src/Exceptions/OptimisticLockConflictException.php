@@ -35,7 +35,7 @@ class OptimisticLockConflictException extends OcrException
     }
 
     /**
-     * @return array{code: string, message: string, locked_by?: string, expected_version?: int, current_version?: int}
+     * @return array{code: string, message: string, locked_by?: string, expected_version?: int, current_version?: int, version_lock?: int}
      */
     public function toArray(): array
     {
@@ -54,6 +54,7 @@ class OptimisticLockConflictException extends OcrException
 
         if ($this->currentVersion !== null) {
             $payload['current_version'] = $this->currentVersion;
+            $payload['version_lock'] = $this->currentVersion;
         }
 
         return $payload;
