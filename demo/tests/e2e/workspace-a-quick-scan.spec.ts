@@ -143,7 +143,7 @@ test.describe('Workspace A — Quick scan', () => {
 
         await expect(dialog).toBeHidden()
         await expect(aiPanel).toContainText('Draft ready')
-        await expect(aiPanel.locator('pre')).not.toHaveText('')
+        await expect(aiPanel.locator('pre.ocr-ai-stream-pre')).not.toHaveText('')
         await expect(aiPanel.getByRole('button', { name: 'Apply Text' })).toBeVisible()
 
         // Verify corresponding entry exists in /audit-logs
