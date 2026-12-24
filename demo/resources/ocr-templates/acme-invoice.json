@@ -1,0 +1,340 @@
+{
+    "format": "phoenixpev.anagnosis.template_pack",
+    "schema_version": 1,
+    "exported_at": "2026-12-24T00:00:00Z",
+    "templates": [
+        {
+            "slug": "acme-invoice",
+            "name": "Acme Standard Invoice",
+            "description": "Shift-aligned layout template for Acme Supplies Ltd invoices mapped to the InvoiceTarget schema.",
+            "target_key": "invoice",
+            "ocr_profile": "balanced",
+            "mode": "standard",
+            "schema_version": 1,
+            "version": 1,
+            "filename_pattern": "{issued_at}_acme_{invoice_number}.pdf",
+            "auto_tags": [
+                "vendor-acme",
+                "invoice"
+            ],
+            "definition": {
+                "page_aspect_ratio": 0.707,
+                "expected_page_count": 1,
+                "margin_mask": {
+                    "top_pct": 0.0,
+                    "bottom_pct": 0.0,
+                    "left_pct": 0.0,
+                    "right_pct": 0.0
+                },
+                "zones": [
+                    {
+                        "id": "z_anchor_acme_header",
+                        "type": "anchor",
+                        "label": "Vendor Header",
+                        "page_target": 1,
+                        "bbox": {
+                            "x": 0.1,
+                            "y": 0.06,
+                            "w": 0.34,
+                            "h": 0.028
+                        },
+                        "text": "ACME SUPPLIES LTD",
+                        "weight": 2.0,
+                        "required": true,
+                        "fuzzy_tolerance": 0.8
+                    },
+                    {
+                        "id": "z_anchor_tax_invoice",
+                        "type": "anchor",
+                        "label": "Document Heading",
+                        "page_target": 1,
+                        "bbox": {
+                            "x": 0.69,
+                            "y": 0.06,
+                            "w": 0.21,
+                            "h": 0.026
+                        },
+                        "text": "TAX INVOICE",
+                        "weight": 1.5,
+                        "required": true,
+                        "fuzzy_tolerance": 0.8
+                    },
+                    {
+                        "id": "z_anchor_invoice_no",
+                        "type": "anchor",
+                        "label": "Invoice Number Label",
+                        "page_target": 1,
+                        "bbox": {
+                            "x": 0.087,
+                            "y": 0.14,
+                            "w": 0.152,
+                            "h": 0.02
+                        },
+                        "text": "Invoice No:",
+                        "weight": 1.0,
+                        "required": false,
+                        "fuzzy_tolerance": 0.8
+                    },
+                    {
+                        "id": "z_neg_utility_statement",
+                        "type": "negative_anchor",
+                        "label": "Reject Utility Statement",
+                        "page_target": 1,
+                        "bbox": {
+                            "x": 0.062,
+                            "y": 0.065,
+                            "w": 0.52,
+                            "h": 0.02
+                        },
+                        "text": "MONTHLY ELECTRICITY STATEMENT",
+                        "weight": 1.0,
+                        "required": false,
+                        "fuzzy_tolerance": 0.85
+                    },
+                    {
+                        "id": "z_field_invoice_number",
+                        "type": "field",
+                        "key": "invoice_number",
+                        "label": "Invoice Number",
+                        "page_target": 1,
+                        "strategy": "anchor_relative",
+                        "anchor_text": "Invoice No:",
+                        "direction": "right_of",
+                        "bbox": {
+                            "x": 0.248,
+                            "y": 0.135,
+                            "w": 0.18,
+                            "h": 0.03
+                        },
+                        "target_field_path": "invoice_number",
+                        "transforms": [
+                            {
+                                "type": "trim"
+                            },
+                            {
+                                "type": "uppercase"
+                            }
+                        ]
+                    },
+                    {
+                        "id": "z_field_issued_at",
+                        "type": "field",
+                        "key": "issued_at",
+                        "label": "Issued Date",
+                        "page_target": 1,
+                        "strategy": "anchor_relative",
+                        "anchor_text": "Issued:",
+                        "direction": "right_of",
+                        "bbox": {
+                            "x": 0.198,
+                            "y": 0.16,
+                            "w": 0.16,
+                            "h": 0.028
+                        },
+                        "target_field_path": "issued_at",
+                        "transforms": [
+                            {
+                                "type": "trim"
+                            }
+                        ]
+                    },
+                    {
+                        "id": "z_field_due_at",
+                        "type": "field",
+                        "key": "due_at",
+                        "label": "Due Date",
+                        "page_target": 1,
+                        "strategy": "anchor_relative",
+                        "anchor_text": "Due Date:",
+                        "direction": "right_of",
+                        "bbox": {
+                            "x": 0.222,
+                            "y": 0.18,
+                            "w": 0.16,
+                            "h": 0.028
+                        },
+                        "target_field_path": "due_at",
+                        "transforms": [
+                            {
+                                "type": "trim"
+                            }
+                        ]
+                    },
+                    {
+                        "id": "z_field_tax_ref",
+                        "type": "field",
+                        "key": "tax_ref",
+                        "label": "Tax Reference",
+                        "page_target": 1,
+                        "strategy": "anchor_relative",
+                        "anchor_text": "Tax Ref:",
+                        "direction": "right_of",
+                        "bbox": {
+                            "x": 0.21,
+                            "y": 0.2,
+                            "w": 0.2,
+                            "h": 0.028
+                        },
+                        "target_field_path": "tax_ref",
+                        "transforms": [
+                            {
+                                "type": "trim"
+                            },
+                            {
+                                "type": "uppercase"
+                            }
+                        ]
+                    },
+                    {
+                        "id": "z_group_items",
+                        "type": "repeating_group",
+                        "key": "items",
+                        "label": "Line Items",
+                        "page_target": 1,
+                        "strategy": "table",
+                        "bbox": {
+                            "x": 0.09,
+                            "y": 0.252,
+                            "w": 0.82,
+                            "h": 0.16
+                        },
+                        "target_field_path": "items",
+                        "skip_header_rows": 1,
+                        "stop_pattern": "^Subtotal:",
+                        "columns": [
+                            {
+                                "key": "description",
+                                "x": 0.09,
+                                "w": 0.484,
+                                "transforms": [
+                                    {
+                                        "type": "trim"
+                                    },
+                                    {
+                                        "type": "collapse_spaces"
+                                    }
+                                ]
+                            },
+                            {
+                                "key": "quantity",
+                                "x": 0.574,
+                                "w": 0.061,
+                                "transforms": [
+                                    {
+                                        "type": "trim"
+                                    }
+                                ]
+                            },
+                            {
+                                "key": "unit_price",
+                                "x": 0.635,
+                                "w": 0.125,
+                                "transforms": [
+                                    {
+                                        "type": "trim"
+                                    },
+                                    {
+                                        "type": "strip_prefix",
+                                        "prefix": "$"
+                                    }
+                                ]
+                            },
+                            {
+                                "key": "line_total",
+                                "x": 0.76,
+                                "w": 0.15,
+                                "transforms": [
+                                    {
+                                        "type": "trim"
+                                    },
+                                    {
+                                        "type": "strip_prefix",
+                                        "prefix": "$"
+                                    }
+                                ]
+                            }
+                        ]
+                    },
+                    {
+                        "id": "z_field_subtotal",
+                        "type": "field",
+                        "key": "subtotal",
+                        "label": "Subtotal",
+                        "page_target": 1,
+                        "strategy": "anchor_relative",
+                        "anchor_text": "Subtotal:",
+                        "direction": "right_of",
+                        "bbox": {
+                            "x": 0.775,
+                            "y": 0.42,
+                            "w": 0.14,
+                            "h": 0.03
+                        },
+                        "target_field_path": "subtotal",
+                        "transforms": [
+                            {
+                                "type": "trim"
+                            },
+                            {
+                                "type": "strip_prefix",
+                                "prefix": "$"
+                            }
+                        ]
+                    },
+                    {
+                        "id": "z_field_tax_amount",
+                        "type": "field",
+                        "key": "tax_amount",
+                        "label": "Tax Amount",
+                        "page_target": 1,
+                        "strategy": "anchor_relative",
+                        "anchor_text": "Tax (10%):",
+                        "direction": "right_of",
+                        "bbox": {
+                            "x": 0.79,
+                            "y": 0.445,
+                            "w": 0.125,
+                            "h": 0.03
+                        },
+                        "target_field_path": "tax_amount",
+                        "transforms": [
+                            {
+                                "type": "trim"
+                            },
+                            {
+                                "type": "strip_prefix",
+                                "prefix": "$"
+                            }
+                        ]
+                    },
+                    {
+                        "id": "z_field_total_amount",
+                        "type": "field",
+                        "key": "total_amount",
+                        "label": "Total Amount",
+                        "page_target": 1,
+                        "strategy": "anchor_relative",
+                        "anchor_text": "Total Due:",
+                        "direction": "right_of",
+                        "bbox": {
+                            "x": 0.788,
+                            "y": 0.478,
+                            "w": 0.135,
+                            "h": 0.034
+                        },
+                        "target_field_path": "total_amount",
+                        "transforms": [
+                            {
+                                "type": "trim"
+                            },
+                            {
+                                "type": "strip_prefix",
+                                "prefix": "$"
+                            }
+                        ]
+                    }
+                ]
+            }
+        }
+    ]
+}
