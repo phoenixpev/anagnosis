@@ -417,7 +417,7 @@ onBeforeUnmount(() => {
           <div class="flex flex-wrap items-center gap-2">
             <Link
               :href="activeStep.href"
-              class="ocr-focus-ring inline-flex items-center rounded-lg border border-(--demo-border) bg-(--demo-surface) px-3 py-1.5 text-xs font-medium text-teal-800 hover:bg-teal-50 dark:text-teal-200 dark:hover:bg-teal-950/60"
+              class="ocr-focus-ring inline-flex items-center rounded-lg border border-(--demo-control-border) bg-(--demo-surface) px-3 py-1.5 text-xs font-medium text-teal-800 hover:bg-teal-50 dark:text-teal-200 dark:hover:bg-teal-950/60"
               @click="handleNavigateClick"
             >
               {{ activeStep.linkLabel }}
@@ -425,7 +425,7 @@ onBeforeUnmount(() => {
             <Link
               v-if="activeStep.secondaryHref && activeStep.secondaryLabel"
               :href="activeStep.secondaryHref"
-              class="ocr-focus-ring inline-flex items-center rounded-lg border border-(--demo-border) bg-(--demo-surface) px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+              class="ocr-focus-ring inline-flex items-center rounded-lg border border-(--demo-control-border) bg-(--demo-surface) px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
               @click="handleNavigateClick"
             >
               {{ activeStep.secondaryLabel }}
@@ -436,7 +436,7 @@ onBeforeUnmount(() => {
             <button
               type="button"
               :disabled="isFirstStep"
-              class="ocr-focus-ring rounded-lg border border-(--demo-border) bg-(--demo-surface) px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-45 dark:text-slate-100 dark:hover:bg-slate-800"
+              class="ocr-focus-ring rounded-lg border border-(--demo-control-border) bg-(--demo-surface) px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-45 dark:text-slate-100 dark:hover:bg-slate-800"
               @click="prevStep"
             >
               Previous

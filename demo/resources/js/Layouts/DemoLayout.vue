@@ -172,8 +172,10 @@ const visibleFlash = computed(() => {
   return null
 })
 
-const themeButtonLabel = computed(() =>
-  isDark.value ? 'Switch to light theme' : 'Switch to dark theme',
+const themeButtonClasses = computed(() =>
+  isDark.value
+    ? 'border-teal-700 bg-teal-50 text-teal-950 hover:bg-teal-100 dark:border-teal-400 dark:bg-teal-950/70 dark:text-teal-100 dark:hover:bg-teal-900/70'
+    : 'border-(--demo-control-border) bg-(--demo-surface) text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800',
 )
 
 function isNavActive(href: string): boolean {
@@ -289,6 +291,9 @@ function handleResetDemo(): void {
       onFinish: () => {
         isResetting.value = false
         confirmingReset.value = false
+        void nextTick(() => {
+          resetTriggerRef.value?.focus()
+        })
       },
     },
   )
@@ -437,10 +442,21 @@ watch(mobileNavOpen, (opened) => {
 
 let removeNavigateListener: (() => void) | null = null
 let removeSuccessListener: (() => void) | null = null
+let desktopMediaQuery: MediaQueryList | null = null
+
+function handleDesktopMediaChange(event: MediaQueryListEvent): void {
+  if (event.matches && mobileNavOpen.value) {
+    closeMobileNav(false)
+  }
+}
 
 onMounted(() => {
   isDark.value = document.documentElement.classList.contains('dark')
   window.addEventListener('keydown', handleKeydown)
+  if (typeof window.matchMedia === 'function') {
+    desktopMediaQuery = window.matchMedia('(min-width: 1024px)')
+    desktopMediaQuery.addEventListener('change', handleDesktopMediaChange)
+  }
   removeNavigateListener = router.on('navigate', () => {
     mobileNavOpen.value = false
     confirmingReset.value = false
@@ -452,6 +468,8 @@ onMounted(() => {
 
 onUnmounted(() => {
   window.removeEventListener('keydown', handleKeydown)
+  desktopMediaQuery?.removeEventListener('change', handleDesktopMediaChange)
+  desktopMediaQuery = null
   restoreMobileBodyScroll()
   removeNavigateListener?.()
   removeSuccessListener?.()
@@ -615,7 +633,7 @@ onUnmounted(() => {
             </button>
           </div>
 
-          <nav aria-label="Mobile workspaces" class="flex-1 overflow-y-auto px-3 py-4">
+          <nav aria-label="Mobile workspaces" class="flex-1 overflow-y-auto overscroll-contain px-3 py-4">
             <ul class="flex flex-col gap-1">
               <li v-for="item in NAV_ITEMS" :key="item.id">
                 <Link
@@ -805,34 +823,13 @@ onUnmounted(() => {
               <button
                 type="button"
                 :aria-pressed="isDark"
-                :aria-label="themeButtonLabel"
-                :title="themeButtonLabel"
-                class="ocr-focus-ring inline-flex h-8 items-center gap-1.5 rounded-lg border border-(--demo-control-border) bg-(--demo-surface) px-2.5 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800"
+                aria-label="Dark theme"
+                title="Dark theme"
+                class="ocr-focus-ring inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium"
+                :class="themeButtonClasses"
                 @click="toggleTheme"
               >
                 <svg
-                  v-if="isDark"
-                  class="h-3.5 w-3.5"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  aria-hidden="true"
-                >
-                  <circle cx="12" cy="12" r="4" />
-                  <path d="M12 2v2" />
-                  <path d="M12 20v2" />
-                  <path d="m4.93 4.93 1.41 1.41" />
-                  <path d="m17.66 17.66 1.41 1.41" />
-                  <path d="M2 12h2" />
-                  <path d="M20 12h2" />
-                  <path d="m6.34 17.66-1.41 1.41" />
-                  <path d="m19.07 4.93-1.41 1.41" />
-                </svg>
-                <svg
-                  v-else
                   class="h-3.5 w-3.5"
                   viewBox="0 0 24 24"
                   fill="none"
@@ -844,7 +841,7 @@ onUnmounted(() => {
                 >
                   <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
                 </svg>
-                <span>{{ isDark ? 'Light' : 'Dark' }}</span>
+                <span>Dark theme</span>
               </button>
 
               <button
