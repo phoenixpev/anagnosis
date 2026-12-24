@@ -86,7 +86,7 @@ test.describe('Accessibility (axe-core WCAG 2.2 AA)', () => {
         await page.goto('/vault')
         await page.waitForLoadState('networkidle')
 
-        await page.getByRole('button', { name: 'Import JSON pack' }).click()
+        await page.getByRole('button', { name: 'Import JSON pack', exact: true }).click()
         await expect(page.getByLabel(/Import portable Template Pack/i)).toBeVisible()
 
         await assertNoCriticalOrSeriousViolations(page, 'Vault import JSON pack panel (light)')
