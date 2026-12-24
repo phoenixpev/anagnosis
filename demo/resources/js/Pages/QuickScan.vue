@@ -221,6 +221,8 @@ const exportFormatSelectId = useId()
 const handoffUrlInputId = useId()
 const samplePasswordInputRef = useTemplateRef<HTMLInputElement>('samplePasswordInputEl')
 const preprocessSectionRef = useTemplateRef<HTMLElement>('preprocessSectionEl')
+const dropzoneContainerRef = useTemplateRef<HTMLElement>('dropzoneContainerEl')
+const handoffUrlInputRef = useTemplateRef<HTMLInputElement>('handoffUrlInputEl')
 const sampleButtonRefs = new Map<string, HTMLButtonElement>()
 
 const selectedExportFormat = shallowRef<ExportFormat>('xlsx')
@@ -229,15 +231,18 @@ const handoffError = shallowRef<string | null>(null)
 const handoffNotice = shallowRef<string | null>(null)
 const handoffLink = shallowRef<HandoffLinkSummary | null>(null)
 const handoffCopyAnnouncement = shallowRef<string>('')
+const handoffCopyFailed = shallowRef(false)
 
 let sampleAbortController: AbortController | null = null
 let reocrAbortController: AbortController | null = null
 let handoffAbortController: AbortController | null = null
+let exportAbortController: AbortController | null = null
 let revokeDownloadTimer: ReturnType<typeof setTimeout> | null = null
 let handoffCopyTimer: ReturnType<typeof setTimeout> | null = null
 let pendingDownloadUrl: string | null = null
 let lastFailedSample: DemoSampleItem | null = null
 let passwordTriggerSampleId: string | null = null
+let lastHandoffTrigger: HTMLElement | null = null
 
 const driverLocality = computed(() => getDriverLocality(demoState.value.ocrDriver))
 const driverLabel = computed(() => getDriverLabel(demoState.value.ocrDriver))
@@ -789,13 +794,20 @@ async function handleExport(format: ExportFormat): Promise<void> {
     return
   }
 
+  exportAbortController?.abort()
+  const controller = new AbortController()
+  exportAbortController = controller
+
   try {
     const url = joinOcrUrl(
       DEFAULT_OCR_PREFIX,
       `/scans/${encodeURIComponent(scan.scan_id)}/export/${encodeURIComponent(format)}`,
     )
-    const response = await ocrFetch(url, { method: 'GET' })
+    const response = await ocrFetch(url, { method: 'GET', signal: controller.signal })
     const blob = await response.blob()
+    if (controller.signal.aborted) {
+      return
+    }
     revokeDownloadUrl()
     const downloadUrl = URL.createObjectURL(blob)
     pendingDownloadUrl = downloadUrl
@@ -817,10 +829,16 @@ async function handleExport(format: ExportFormat): Promise<void> {
 
     statusMessage.value = `Exported ${format.toUpperCase()} artifact.`
   } catch (cause) {
+    if (isAbortError(cause)) {
+      return
+    }
     localError.value =
       cause instanceof Error ? cause.message : `Export to ${format.toUpperCase()} failed.`
   } finally {
-    exportingFormat.value = null
+    if (exportAbortController === controller) {
+      exportAbortController = null
+      exportingFormat.value = null
+    }
   }
 }
 
@@ -890,6 +908,10 @@ async function handleCreateHandoff(): Promise<void> {
     return
   }
 
+  if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
+    lastHandoffTrigger = document.activeElement
+  }
+
   handoffAbortController?.abort()
   const controller = new AbortController()
   handoffAbortController = controller
@@ -898,6 +920,7 @@ async function handleCreateHandoff(): Promise<void> {
   handoffError.value = null
   handoffNotice.value = 'Creating mobile handoff link...'
   handoffCopyAnnouncement.value = ''
+  handoffCopyFailed.value = false
 
   try {
     const { data } = await ocrFetchJson<unknown>(
@@ -987,18 +1010,40 @@ async function handleCopyHandoffUrl(): Promise<void> {
   try {
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
       await navigator.clipboard.writeText(url)
+      handoffCopyFailed.value = false
       handoffCopyAnnouncement.value = 'Mobile handoff URL copied to clipboard.'
     } else {
       throw new Error('Clipboard API unavailable.')
     }
   } catch {
+    handoffCopyFailed.value = true
     handoffCopyAnnouncement.value = 'Clipboard unavailable. Copy the signed URL from the input field.'
+    handoffUrlInputRef.value?.focus()
+    handoffUrlInputRef.value?.select()
   }
 
   handoffCopyTimer = setTimeout(() => {
     handoffCopyAnnouncement.value = ''
+    handoffCopyFailed.value = false
     handoffCopyTimer = null
   }, 4000)
+}
+
+async function handleCloseHandoff(): Promise<void> {
+  handoffLink.value = null
+  handoffCopyAnnouncement.value = ''
+  handoffCopyFailed.value = false
+  if (handoffCopyTimer !== null) {
+    clearTimeout(handoffCopyTimer)
+    handoffCopyTimer = null
+  }
+  await nextTick()
+  if (lastHandoffTrigger !== null && lastHandoffTrigger.isConnected) {
+    lastHandoffTrigger.focus()
+  } else {
+    dropzoneContainerRef.value?.querySelector<HTMLButtonElement>('button')?.focus()
+  }
+  lastHandoffTrigger = null
 }
 
 function handleSelectedExportSubmit(): void {
@@ -1017,6 +1062,9 @@ onBeforeUnmount(() => {
   sampleAbortController = null
   handoffAbortController?.abort()
   handoffAbortController = null
+  exportAbortController?.abort()
+  exportAbortController = null
+  lastHandoffTrigger = null
   if (handoffCopyTimer !== null) {
     clearTimeout(handoffCopyTimer)
     handoffCopyTimer = null
@@ -1232,7 +1280,7 @@ onBeforeUnmount(() => {
 
     <!-- Upload Dropzone + Quick Fill Contact Demo -->
     <div class="grid grid-cols-1 gap-5 lg:grid-cols-12">
-      <div class="flex flex-col gap-3 lg:col-span-8">
+      <div ref="dropzoneContainerEl" class="flex flex-col gap-3 lg:col-span-8">
         <OcrDropzone
           v-model="selectedFiles"
           :driver="demoState.ocrDriver"
@@ -1298,7 +1346,7 @@ onBeforeUnmount(() => {
                 <button
                   type="button"
                   class="ocr-focus-ring min-h-7 rounded px-2 py-0.5 text-xs font-medium text-slate-700 underline underline-offset-2 dark:text-slate-200"
-                  @click="handoffLink = null"
+                  @click="handleCloseHandoff"
                 >
                   Close
                 </button>
@@ -1307,6 +1355,7 @@ onBeforeUnmount(() => {
                 <label :for="handoffUrlInputId" class="sr-only">Signed mobile handoff URL</label>
                 <input
                   :id="handoffUrlInputId"
+                  ref="handoffUrlInputEl"
                   type="text"
                   readonly
                   :value="handoffLink.url"
@@ -1319,6 +1368,14 @@ onBeforeUnmount(() => {
                 >
                   Copy handoff URL
                 </button>
+                <span
+                  v-if="handoffCopyAnnouncement"
+                  role="status"
+                  class="text-xs font-medium"
+                  :class="handoffCopyFailed ? 'text-amber-900 dark:text-amber-200' : 'text-emerald-800 dark:text-emerald-300'"
+                >
+                  {{ handoffCopyAnnouncement }}
+                </span>
               </div>
               <p class="text-[11px] text-slate-600 dark:text-slate-300">
                 Expires: <strong class="font-medium">{{ formatHandoffExpiry(handoffLink.expiresAt) }}</strong>
@@ -1334,7 +1391,6 @@ onBeforeUnmount(() => {
           >
             {{ handoffNotice }}
           </p>
-          <p class="sr-only" role="status">{{ handoffCopyAnnouncement }}</p>
         </div>
       </div>
 
@@ -1601,15 +1657,12 @@ onBeforeUnmount(() => {
               class="ocr-focus-ring inline-flex min-h-7 items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-60"
               :class="
                 opt.tier === 'v2.0'
-                  ? 'border-teal-700/60 bg-teal-50 text-teal-950 hover:bg-teal-100 dark:border-teal-400/60 dark:bg-teal-950/50 dark:text-teal-100 dark:hover:bg-teal-900/60'
+                  ? 'border-teal-700 bg-teal-50 text-teal-950 hover:bg-teal-100 dark:border-teal-400 dark:bg-teal-950/50 dark:text-teal-100 dark:hover:bg-teal-900/60'
                   : 'border-(--demo-control-border) bg-(--demo-surface-inset) text-slate-800 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800'
               "
               @click="handleExport(opt.format)"
             >
-              <span class="sr-only">Export </span>
-              <span class="font-mono font-semibold">{{ opt.format }}</span>
-              <span class="opacity-85">{{ opt.tier }}</span>
-              <span class="sr-only"> ({{ opt.label }}, .{{ opt.extension }})</span>
+              <span class="font-mono font-semibold">{{ opt.format }}</span><span aria-hidden="true" class="opacity-85">{{ opt.tier }}</span><span class="sr-only"> — {{ opt.label }}</span>
             </button>
           </li>
         </ul>

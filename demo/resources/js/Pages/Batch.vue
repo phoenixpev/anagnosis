@@ -51,10 +51,16 @@ const QUEUE_LANES: readonly QueueLane[] = [
   },
 ]
 
+interface DemoExtractionItem extends OcrExtractionItem {
+  committed_by_name?: string | null
+  approved_by_name?: string | null
+}
+
 const {
   batches = [],
   activeBatchId = null,
   extractions = [],
+  targetKey = null,
   currentUser = null,
   fourEyesDemoUsers = [],
   canSwitchReviewer = false,
@@ -65,7 +71,8 @@ const {
 } = defineProps<{
   batches?: OcrBatchSummary[]
   activeBatchId?: string | null
-  extractions?: OcrExtractionItem[]
+  extractions?: DemoExtractionItem[]
+  targetKey?: string | null
   currentUser?: CurrentDemoUser | null
   fourEyesDemoUsers?: readonly DemoReviewerOption[]
   canSwitchReviewer?: boolean
@@ -89,14 +96,14 @@ function resolveSelectedBatchId(
 }
 
 const localBatches = ref<OcrBatchSummary[]>([...batches])
-const localExtractions = ref<OcrExtractionItem[]>([...extractions])
+const localExtractions = ref<DemoExtractionItem[]>([...extractions])
 const selectedBatchId = shallowRef<string | null>(
   resolveSelectedBatchId(batches, activeBatchId),
 )
 const isSeeding = shallowRef(false)
 const seedError = shallowRef<string | null>(null)
 const statusMessage = shallowRef<string | null>(null)
-const activeExtraction = shallowRef<OcrExtractionItem | null>(
+const activeExtraction = shallowRef<DemoExtractionItem | null>(
   extractions[0] ?? null,
 )
 const inboxSyncKey = shallowRef(0)
@@ -143,8 +150,16 @@ const dismissedFourEyesError = shallowRef<string | null>(null)
 const isSwitchingReviewer = shallowRef(false)
 const selectedReviewerId = shallowRef<string>(resolveInitialReviewerId())
 
+const activeBatch = computed<OcrBatchSummary | null>(() => {
+  const id = selectedBatchId.value
+  if (id === null) {
+    return null
+  }
+  return localBatches.value.find((batch) => batch.id === id) ?? null
+})
+
 const fourEyesInbox = useOcrBatchInbox(selectedBatchId, {
-  targetKey: 'invoice',
+  targetKey: computed(() => activeBatch.value?.target_key ?? targetKey),
   autoStartHeartbeat: false,
   initialBatch: batches.find((batch) => batch.id === resolveSelectedBatchId(batches, activeBatchId)) ?? null,
   initialExtractions: extractions,
@@ -192,6 +207,13 @@ watch(
   () => extractions,
   (next) => {
     localExtractions.value = [...next]
+    const currentId = activeExtraction.value?.id
+    if (currentId !== undefined) {
+      const fresh = next.find((item) => item.id === currentId)
+      if (fresh !== undefined) {
+        activeExtraction.value = fresh
+      }
+    }
   },
 )
 
@@ -213,15 +235,7 @@ const laneCounts = computed<Record<QueueLane['id'], number>>(() => {
   return counts
 })
 
-const activeBatch = computed<OcrBatchSummary | null>(() => {
-  const id = selectedBatchId.value
-  if (id === null) {
-    return null
-  }
-  return localBatches.value.find((batch) => batch.id === id) ?? null
-})
-
-const activeBatchExtractions = computed<OcrExtractionItem[] | undefined>(() => {
+const activeBatchExtractions = computed<DemoExtractionItem[] | undefined>(() => {
   const id = selectedBatchId.value
   if (id === null) {
     return undefined
@@ -293,16 +307,37 @@ function handleExtractionSelected(extraction: OcrExtractionItem): void {
   statusMessage.value = `Reviewing ${label}.`
 }
 
-function mergeExtractions(incoming: readonly OcrExtractionItem[]): void {
+function mergeExtractions(incoming: readonly DemoExtractionItem[]): void {
   if (incoming.length === 0) {
     return
   }
-  const byId = new Map<string, OcrExtractionItem>()
+  const byId = new Map<string, DemoExtractionItem>()
   for (const item of localExtractions.value) {
     byId.set(item.id, item)
   }
   for (const item of incoming) {
-    byId.set(item.id, item)
+    const existing = byId.get(item.id)
+    byId.set(
+      item.id,
+      existing !== undefined
+        ? {
+            ...existing,
+            ...item,
+            committed_by_name:
+              item.committed_by_name !== undefined
+                ? item.committed_by_name
+                : existing.committed_by_user_id === item.committed_by_user_id
+                  ? existing.committed_by_name
+                  : null,
+            approved_by_name:
+              item.approved_by_name !== undefined
+                ? item.approved_by_name
+                : existing.approved_by_user_id === item.approved_by_user_id
+                  ? existing.approved_by_name
+                  : null,
+          }
+        : item,
+    )
   }
   localExtractions.value = Array.from(byId.values())
 }
@@ -315,7 +350,7 @@ const currentReviewer = computed<DemoReviewerOption | null>(() => {
   return list.find((item) => String(item.id) === selectedReviewerId.value) ?? null
 })
 
-const fourEyesTarget = computed<OcrExtractionItem | null>(() => {
+const fourEyesTarget = computed<DemoExtractionItem | null>(() => {
   const current = activeExtraction.value
   if (current === null) {
     return activeBatchExtractions.value?.[0] ?? null
@@ -335,6 +370,16 @@ const canRunFourEyesAction = computed<boolean>(() => (
   fourEyesInbox.lockConflict.value === null
 ))
 
+const canRequestApproval = computed<boolean>(() => (
+  canRunFourEyesAction.value &&
+  fourEyesTarget.value?.status !== 'pending_approval'
+))
+
+const canDecideFourEyes = computed<boolean>(() => (
+  canRunFourEyesAction.value &&
+  fourEyesTarget.value?.status === 'pending_approval'
+))
+
 const visibleFourEyesError = computed<string | null>(() => {
   const err = fourEyesInbox.error.value
   if (err === null || err === dismissedFourEyesError.value) {
@@ -343,13 +388,46 @@ const visibleFourEyesError = computed<string | null>(() => {
   return err
 })
 
+function readInboxErrorCode(inbox: object): string | null {
+  if (!('errorCode' in inbox)) {
+    return null
+  }
+  const field = inbox.errorCode
+  if (typeof field === 'object' && field !== null && 'value' in field && typeof field.value === 'string') {
+    return field.value
+  }
+  return typeof field === 'string' ? field : null
+}
+
 const isSelfApprovalError = computed<boolean>(() => {
-  const err = visibleFourEyesError.value
-  if (err === null) {
+  if (visibleFourEyesError.value === null) {
     return false
   }
-  return /self[- ]?approval|four[- ]?eyes|403|forbidden/i.test(err)
+  const errorCode = readInboxErrorCode(fourEyesInbox)
+  if (errorCode !== null) {
+    return errorCode === 'four_eyes_self_approval_forbidden'
+  }
+  return /self[- ]?approval/i.test(visibleFourEyesError.value)
 })
+
+function formatReviewerName(
+  name: string | null | undefined,
+  userId: string | number | null,
+): string {
+  if (typeof name === 'string' && name.trim().length > 0) {
+    return name.trim()
+  }
+  if (userId !== null && userId !== undefined && userId !== '') {
+    const match = effectiveReviewers.value.find(
+      (reviewer) => String(reviewer.id) === String(userId),
+    )
+    if (match !== undefined && match.name.trim().length > 0) {
+      return match.name.trim()
+    }
+    return 'Unknown reviewer'
+  }
+  return '—'
+}
 
 function approvalStatusMeta(status: OcrExtractionItem['status']): {
   label: string
@@ -385,23 +463,27 @@ function formatIsoTimestamp(value: string | null): string | null {
   return parsed.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
 }
 
-async function ensureExtractionTrackedForFourEyes(targetId: string): Promise<boolean> {
-  if (fourEyesInbox.extractions.value.some((item) => item.id === targetId)) {
+async function ensureExtractionTrackedForFourEyes(target: DemoExtractionItem): Promise<boolean> {
+  const tracked = fourEyesInbox.extractions.value.find((item) => item.id === target.id)
+  if (
+    tracked !== undefined &&
+    tracked.version_lock === target.version_lock &&
+    tracked.status === target.status
+  ) {
     return true
   }
-  const loaded = await fourEyesInbox.reloadLatest(targetId)
+  const loaded = await fourEyesInbox.reloadLatest(target.id)
   if (loaded === null) {
     return false
   }
   mergeExtractions([loaded])
-  activeExtraction.value = loaded
+  activeExtraction.value = localExtractions.value.find((item) => item.id === loaded.id) ?? loaded
   return true
 }
 
-function applyFourEyesResult(updated: OcrExtractionItem, verb: string): void {
+function applyFourEyesResult(updated: DemoExtractionItem, verb: string): void {
   mergeExtractions([updated])
-  activeExtraction.value = updated
-  inboxSyncKey.value += 1
+  activeExtraction.value = localExtractions.value.find((item) => item.id === updated.id) ?? updated
   approvalNoteInput.value = ''
   const label = updated.original_filename ?? updated.id
   const message = `${verb} ${label} (status: ${approvalStatusMeta(updated.status).label}, v${updated.version_lock}).`
@@ -420,7 +502,7 @@ async function handleFourEyesAction(
   fourEyesNotice.value = null
   dismissedFourEyesError.value = null
 
-  const ready = await ensureExtractionTrackedForFourEyes(target.id)
+  const ready = await ensureExtractionTrackedForFourEyes(target)
   if (!ready) {
     return
   }
@@ -454,8 +536,7 @@ async function handleFourEyesReloadLatest(): Promise<void> {
   const reloaded = await fourEyesInbox.reloadLatest(targetId)
   if (reloaded !== null) {
     mergeExtractions([reloaded])
-    activeExtraction.value = reloaded
-    inboxSyncKey.value += 1
+    activeExtraction.value = localExtractions.value.find((item) => item.id === reloaded.id) ?? reloaded
     fourEyesNotice.value = `Reloaded latest version (v${reloaded.version_lock}).`
     statusMessage.value = fourEyesNotice.value
   }
@@ -498,8 +579,23 @@ function handleSwitchReviewer(): void {
           seedError.value = first ?? 'Unable to switch reviewer.'
         },
         onSuccess: () => {
+          dismissedFourEyesError.value = fourEyesInbox.error.value
+          fourEyesInbox.dismissLockConflict()
           fourEyesNotice.value = `Switched active reviewer to ${chosen.name}.`
           statusMessage.value = fourEyesNotice.value
+          const targetId = fourEyesTarget.value?.id
+          if (targetId) {
+            void fourEyesInbox.reloadLatest(targetId).then((reloaded) => {
+              if (reloaded !== null) {
+                dismissedFourEyesError.value = null
+                mergeExtractions([reloaded])
+                if (activeExtraction.value?.id === targetId) {
+                  activeExtraction.value =
+                    localExtractions.value.find((item) => item.id === targetId) ?? reloaded
+                }
+              }
+            })
+          }
         },
         onFinish: () => {
           isSwitchingReviewer.value = false
@@ -926,6 +1022,9 @@ onBeforeUnmount(() => {
                   </span>
                 </p>
                 <p>{{ visibleFourEyesError }}</p>
+                <p v-if="isSelfApprovalError" class="opacity-95">
+                  Switch to a second reviewer above.
+                </p>
               </div>
               <button
                 type="button"
@@ -946,19 +1045,25 @@ onBeforeUnmount(() => {
           </div>
 
           <dl
-            v-if="fourEyesTarget.committed_by_user_id || fourEyesTarget.approved_by_user_id || fourEyesTarget.approved_at"
+            v-if="
+              fourEyesTarget.committed_by_user_id ||
+              fourEyesTarget.committed_by_name ||
+              fourEyesTarget.approved_by_user_id ||
+              fourEyesTarget.approved_by_name ||
+              fourEyesTarget.approved_at
+            "
             class="grid grid-cols-1 gap-2 rounded-lg border border-(--demo-border) bg-(--demo-surface-inset) px-3.5 py-2.5 text-xs sm:grid-cols-3"
           >
             <div>
               <dt class="text-slate-600 dark:text-slate-400">Submitted / committed by</dt>
-              <dd class="font-mono font-semibold text-slate-900 dark:text-slate-100">
-                {{ fourEyesTarget.committed_by_user_id ?? '—' }}
+              <dd class="font-semibold text-slate-900 dark:text-slate-100">
+                {{ formatReviewerName(fourEyesTarget.committed_by_name, fourEyesTarget.committed_by_user_id) }}
               </dd>
             </div>
             <div>
               <dt class="text-slate-600 dark:text-slate-400">Approved by</dt>
-              <dd class="font-mono font-semibold text-slate-900 dark:text-slate-100">
-                {{ fourEyesTarget.approved_by_user_id ?? '—' }}
+              <dd class="font-semibold text-slate-900 dark:text-slate-100">
+                {{ formatReviewerName(fourEyesTarget.approved_by_name, fourEyesTarget.approved_by_user_id) }}
               </dd>
             </div>
             <div>
@@ -989,7 +1094,7 @@ onBeforeUnmount(() => {
           <div class="flex flex-wrap items-center gap-2.5">
             <button
               type="button"
-              :disabled="!canRunFourEyesAction"
+              :disabled="!canRequestApproval"
               :aria-busy="fourEyesInbox.isSaving.value"
               class="ocr-focus-ring inline-flex min-h-8 items-center rounded-lg border border-(--demo-control-border) bg-(--demo-surface) px-3.5 py-1.5 text-xs font-semibold text-slate-900 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-60 dark:text-slate-100 dark:hover:bg-slate-800"
               @click="handleFourEyesAction('request_approval')"
@@ -999,7 +1104,7 @@ onBeforeUnmount(() => {
 
             <button
               type="button"
-              :disabled="!canRunFourEyesAction"
+              :disabled="!canDecideFourEyes"
               :aria-busy="fourEyesInbox.isSaving.value"
               class="ocr-focus-ring inline-flex min-h-8 items-center rounded-lg bg-teal-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-60 dark:bg-teal-500 dark:text-slate-950 dark:hover:bg-teal-400"
               @click="handleFourEyesAction('approve')"
@@ -1009,7 +1114,7 @@ onBeforeUnmount(() => {
 
             <button
               type="button"
-              :disabled="!canRunFourEyesAction"
+              :disabled="!canDecideFourEyes"
               :aria-busy="fourEyesInbox.isSaving.value"
               class="ocr-focus-ring inline-flex min-h-8 items-center rounded-lg border border-red-700 bg-red-50 px-3.5 py-1.5 text-xs font-semibold text-red-900 hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-60 dark:border-red-400 dark:bg-red-950/60 dark:text-red-100 dark:hover:bg-red-900/60"
               @click="handleFourEyesAction('reject')"
