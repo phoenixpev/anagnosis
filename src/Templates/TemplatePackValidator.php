@@ -852,9 +852,8 @@ final class TemplatePackValidator
         $i = 0;
 
         /** @var list<array{hasVariableQuantifier: bool, hasAlternation: bool, start: int}> $stack */
-        $stack = [
-            ['hasVariableQuantifier' => false, 'hasAlternation' => false, 'start' => 0],
-        ];
+        $stack = [];
+        $current = ['hasVariableQuantifier' => false, 'hasAlternation' => false, 'start' => 0];
 
         while ($i < $length) {
             $char = $body[$i];
@@ -905,26 +904,27 @@ final class TemplatePackValidator
                     }
                 }
 
-                $stack[] = ['hasVariableQuantifier' => false, 'hasAlternation' => false, 'start' => $groupStart];
+                $stack[] = $current;
+                $current = ['hasVariableQuantifier' => false, 'hasAlternation' => false, 'start' => $groupStart];
                 $i = $groupStart;
 
                 continue;
             }
 
             if ($char === '|') {
-                $topIndex = count($stack) - 1;
-                $stack[$topIndex]['hasAlternation'] = true;
+                $current['hasAlternation'] = true;
                 $i++;
 
                 continue;
             }
 
             if ($char === ')') {
-                if (count($stack) <= 1) {
+                if ($stack === []) {
                     return true;
                 }
 
-                $closed = array_pop($stack);
+                $closed = $current;
+                $current = array_pop($stack);
                 $innerBody = substr($body, $closed['start'], max(0, $i - $closed['start']));
                 [$isRepeatingQuantifier, $isVariableQuantifier, $advance] = self::readQuantifier($body, $i + 1);
 
@@ -939,8 +939,7 @@ final class TemplatePackValidator
                 }
 
                 if ($isVariableQuantifier || $closed['hasVariableQuantifier']) {
-                    $topIndex = count($stack) - 1;
-                    $stack[$topIndex]['hasVariableQuantifier'] = true;
+                    $current['hasVariableQuantifier'] = true;
                 }
 
                 $i += 1 + $advance;
@@ -953,8 +952,7 @@ final class TemplatePackValidator
 
                 if ($advance > 0) {
                     if ($isVariableQuantifier) {
-                        $topIndex = count($stack) - 1;
-                        $stack[$topIndex]['hasVariableQuantifier'] = true;
+                        $current['hasVariableQuantifier'] = true;
                     }
 
                     $i += $advance;
@@ -971,7 +969,7 @@ final class TemplatePackValidator
             $i++;
         }
 
-        return count($stack) !== 1;
+        return $stack !== [];
     }
 
     /**

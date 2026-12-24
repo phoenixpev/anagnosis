@@ -320,9 +320,7 @@ class OcrManager
             return null;
         }
 
-        $resolved = $this->container->make(CacheFactory::class);
-
-        return $resolved instanceof CacheFactory ? $resolved : null;
+        return $this->container->make(CacheFactory::class);
     }
 
     /**

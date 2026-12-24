@@ -331,10 +331,6 @@ final class QualityAdvisor
             }
         }
 
-        if ($count === 0) {
-            return 0.0;
-        }
-
         $mean = $sum / $count;
         $variance = max(0.0, ($sumSq / $count) - ($mean * $mean));
 

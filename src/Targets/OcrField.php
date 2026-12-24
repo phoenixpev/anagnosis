@@ -86,7 +86,7 @@ final class OcrField
      */
     public function rules(array $rules): self
     {
-        $this->rules = array_values($rules);
+        $this->rules = $rules;
 
         return $this;
     }

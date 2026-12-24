@@ -53,9 +53,7 @@ final class GrayscaleStage implements PreProcessStage
             return false;
         } finally {
             if (is_object($imagick)) {
-                if (method_exists($imagick, 'clear')) {
-                    $imagick->clear();
-                }
+                $imagick->clear();
                 unset($imagick);
             }
         }

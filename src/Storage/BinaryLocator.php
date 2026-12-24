@@ -41,7 +41,7 @@ final class BinaryLocator
 
         foreach ($directories as $directory) {
             foreach ($extensions as $extension) {
-                $candidate = rtrim($directory, "\\/").DIRECTORY_SEPARATOR.$name.$extension;
+                $candidate = rtrim($directory, '\\/').DIRECTORY_SEPARATOR.$name.$extension;
 
                 if ($this->isExecutableFile($candidate)) {
                     $this->cache[$cacheKey] = $candidate;

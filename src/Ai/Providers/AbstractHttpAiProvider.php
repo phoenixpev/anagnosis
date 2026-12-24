@@ -374,10 +374,6 @@ abstract class AbstractHttpAiProvider implements AiProvider
             while (! $body->eof()) {
                 $chunk = $body->read(4096);
                 if ($chunk === '') {
-                    if ($body->eof()) {
-                        break;
-                    }
-
                     continue;
                 }
 
@@ -455,10 +451,6 @@ abstract class AbstractHttpAiProvider implements AiProvider
             while (! $body->eof()) {
                 $chunk = $body->read(4096);
                 if ($chunk === '') {
-                    if ($body->eof()) {
-                        break;
-                    }
-
                     continue;
                 }
 
@@ -665,7 +657,7 @@ abstract class AbstractHttpAiProvider implements AiProvider
         return '';
     }
 
-    private function wrapSanitizedThrowable(\Throwable $e): ?\Throwable
+    private function wrapSanitizedThrowable(\Throwable $e): \Throwable
     {
         $sanitized = $this->sanitizeErrorMessage($e->getMessage());
 

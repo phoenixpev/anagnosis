@@ -99,7 +99,7 @@ final class JsonFileTemplateStore implements TemplateStore
             : max(1, $template->version);
         $resolvedId = $template->id !== null && $template->id !== ''
             ? $template->id
-            : ($existing?->id ?? self::generateUuid());
+            : ($existing->id ?? self::generateUuid());
 
         $persisted = new OcrTemplateData(
             id: $resolvedId,

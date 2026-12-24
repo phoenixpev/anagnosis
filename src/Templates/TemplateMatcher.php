@@ -311,7 +311,7 @@ final class TemplateMatcher
         if ($isAscii && strlen($a) <= 255 && strlen($b) <= 255) {
             $maxLength = max(strlen($a), strlen($b));
             $distance = levenshtein($a, $b);
-            if ($distance >= 0 && $maxLength > 0) {
+            if ($distance >= 0) {
                 $levScore = 1.0 - ($distance / $maxLength);
 
                 return max(0.0, min(1.0, (0.5 * $levScore) + (0.5 * $similarScore)));

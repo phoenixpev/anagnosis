@@ -25,7 +25,7 @@ final class OcrTargetRegistry
     public function __construct(array $targets = [])
     {
         foreach ($targets as $key => $target) {
-            if (is_string($key) && $key !== '') {
+            if ($key !== '') {
                 $this->register($key, $target);
             }
         }

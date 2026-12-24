@@ -93,10 +93,7 @@ final class SensitivePayloadStripper
         );
 
         foreach ($flatSensitive as $entry) {
-            $replaced = false;
-
-            [$prompt, $promptChanged] = $this->replaceSensitiveValue($prompt, $entry['value'], $sentinel);
-            $replaced = $replaced || $promptChanged;
+            [$prompt, $replaced] = $this->replaceSensitiveValue($prompt, $entry['value'], $sentinel);
 
             if ($documentText !== null) {
                 [$documentText, $docChanged] = $this->replaceSensitiveValue($documentText, $entry['value'], $sentinel);
@@ -119,10 +116,7 @@ final class SensitivePayloadStripper
         );
 
         foreach ($redactionEntries as $entry) {
-            $replaced = false;
-
-            [$prompt, $promptChanged] = $this->replaceRedactedWord($prompt, $entry['word'], $sentinel);
-            $replaced = $replaced || $promptChanged;
+            [$prompt, $replaced] = $this->replaceRedactedWord($prompt, $entry['word'], $sentinel);
 
             if ($documentText !== null) {
                 [$documentText, $docChanged] = $this->replaceRedactedWord($documentText, $entry['word'], $sentinel);
@@ -272,6 +266,7 @@ final class SensitivePayloadStripper
     }
 
     /**
+     * @param  non-empty-string  $sentinel
      * @return array{string, bool}
      */
     private function replaceSensitiveValue(string $text, string $value, string $sentinel): array
@@ -301,7 +296,7 @@ final class SensitivePayloadStripper
                 $compact = (string) preg_replace('/[\s\-]+/', '', $value);
                 if (strlen($compact) >= 4 && preg_match('/\d/', $compact) === 1) {
                     $chars = preg_split('//u', $compact, -1, PREG_SPLIT_NO_EMPTY);
-                    if (is_array($chars) && $chars !== []) {
+                    if (is_array($chars)) {
                         $pattern = '/'.implode('[\s\-]*', array_map(
                             static fn (string $ch): string => preg_quote($ch, '/'),
                             $chars,
@@ -344,6 +339,7 @@ final class SensitivePayloadStripper
     }
 
     /**
+     * @param  non-empty-string  $sentinel
      * @return array{string, bool}
      */
     private function replaceRedactedWord(string $text, string $word, string $sentinel): array
@@ -376,6 +372,7 @@ final class SensitivePayloadStripper
      * @param  array<string, mixed>  $metadata
      * @param  list<array{key: string, value: string}>  $flatSensitive
      * @param  list<string>  $strippedKeys
+     * @param  non-empty-string  $sentinel
      * @return array<string, mixed>
      */
     private function sanitizeMetadata(array $metadata, array $flatSensitive, array &$strippedKeys, string $sentinel): array
@@ -419,6 +416,7 @@ final class SensitivePayloadStripper
      * @param  array<array-key, mixed>  $values
      * @param  list<array{key: string, value: string}>  $flatSensitive
      * @param  list<string>  $strippedKeys
+     * @param  non-empty-string  $sentinel
      * @return array<array-key, mixed>
      */
     private function sanitizeNestedMetadata(array $values, array $flatSensitive, array &$strippedKeys, string $sentinel): array
