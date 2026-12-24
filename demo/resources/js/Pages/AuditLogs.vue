@@ -14,8 +14,8 @@ import {
 
 defineOptions({ layout: DemoLayout })
 
-const { logs = [], tableAvailable = true } = defineProps<{
-  logs?: DemoAuditLogRow[]
+const { auditLogs = [], tableAvailable = true } = defineProps<{
+  auditLogs?: DemoAuditLogRow[]
   tableAvailable?: boolean
 }>()
 
@@ -58,14 +58,14 @@ const activeAiPrivacyProfile = computed<PrivacyProfile | null>(() => {
 
 const uniqueActions = computed<string[]>(() => {
   const set = new Set<string>()
-  for (const row of logs) {
+  for (const row of auditLogs) {
     set.add(row.action)
   }
   return Array.from(set).sort()
 })
 
 const filteredLogs = computed<DemoAuditLogRow[]>(() =>
-  logs.filter((row) => {
+  auditLogs.filter((row) => {
     if (actionFilter.value !== 'all' && row.action !== actionFilter.value) {
       return false
     }
@@ -77,7 +77,7 @@ const filteredLogs = computed<DemoAuditLogRow[]>(() =>
 )
 
 const externalAiCallCount = computed(
-  () => logs.filter((row) => row.data_locality === 'external' && row.ai_provider !== null).length,
+  () => auditLogs.filter((row) => row.data_locality === 'external' && row.ai_provider !== null).length,
 )
 
 function formatTimestamp(value: string | null | undefined): string {
@@ -146,7 +146,7 @@ function handleLocalityFilterChange(event: Event): void {
 function handleRefresh(): void {
   isRefreshing.value = true
   router.reload({
-    only: ['logs', 'tableAvailable'],
+    only: ['auditLogs', 'tableAvailable'],
     onFinish: () => {
       isRefreshing.value = false
     },
@@ -251,7 +251,7 @@ onBeforeUnmount(() => {
       <div class="px-5 py-4">
         <p class="text-xs font-medium text-slate-600 dark:text-slate-400">Recorded entries</p>
         <p class="mt-1.5 text-sm font-semibold tabular-nums text-slate-900 dark:text-slate-50">
-          {{ logs.length }} total · {{ externalAiCallCount }} external AI
+          {{ auditLogs.length }} total · {{ externalAiCallCount }} external AI
         </p>
       </div>
     </section>
@@ -273,7 +273,7 @@ onBeforeUnmount(() => {
 
     <!-- Filter Controls -->
     <div
-      v-if="logs.length > 0"
+      v-if="auditLogs.length > 0"
       class="flex flex-wrap items-center gap-3"
     >
       <div class="flex items-center gap-1.5">
@@ -312,7 +312,7 @@ onBeforeUnmount(() => {
       </div>
 
       <span class="ml-auto text-xs tabular-nums text-slate-600 dark:text-slate-400">
-        Showing {{ filteredLogs.length }} of {{ logs.length }}
+        Showing {{ filteredLogs.length }} of {{ auditLogs.length }}
       </span>
     </div>
 
@@ -337,7 +337,7 @@ onBeforeUnmount(() => {
               <td colspan="8" class="px-5 py-12 text-center">
                 <p class="text-sm font-semibold text-slate-900 dark:text-slate-100">
                   {{
-                    logs.length === 0
+                    auditLogs.length === 0
                       ? tableAvailable
                         ? 'No audit log entries recorded yet'
                         : 'Audit table not migrated'
@@ -345,11 +345,11 @@ onBeforeUnmount(() => {
                   }}
                 </p>
                 <p class="mx-auto mt-1.5 max-w-lg text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-                  <template v-if="logs.length === 0 && tableAvailable">
+                  <template v-if="auditLogs.length === 0 && tableAvailable">
                     No external AI calls or audited scan events have occurred yet. Run a scan in Quick scan,
                     or switch AI provider to Mock External AI (Sandbox) in the header to test the consent modal and audit recording.
                   </template>
-                  <template v-else-if="logs.length === 0">
+                  <template v-else-if="auditLogs.length === 0">
                     The optional Tier 4 <code class="font-mono">ocr_audit_logs</code> table is not present in this database.
                     Local-first scanning continues cleanly with zero audit database dependency.
                   </template>
@@ -359,7 +359,7 @@ onBeforeUnmount(() => {
                 </p>
                 <div class="mt-4 flex flex-wrap items-center justify-center gap-2">
                   <Link
-                    v-if="logs.length === 0"
+                    v-if="auditLogs.length === 0"
                     href="/quick-scan"
                     class="ocr-focus-ring inline-flex items-center rounded-lg bg-teal-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 dark:bg-teal-500 dark:text-slate-950 dark:hover:bg-teal-400"
                   >

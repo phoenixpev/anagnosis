@@ -123,8 +123,13 @@ final class TargetPersister
         $normalizedFields = $this->extractNormalizedFields($target, $validation);
         $mode = $existingModel !== null ? 'update' : 'create';
 
+        $duplicateCheckData = [
+            ...$normalizedFields,
+            ...$this->extractBelongsToForeignKeys($target, $validation->resolvedRelations, $existingModel),
+        ];
+
         // Duplicate detection (returns 409-ready conflict descriptor unless explicitly resolved).
-        $duplicate = $target->checkDuplicate($normalizedFields, $existingModel);
+        $duplicate = $target->checkDuplicate($duplicateCheckData, $existingModel);
 
         if ($duplicate !== null) {
             if ($duplicateResolution === 'skip') {
@@ -415,6 +420,66 @@ final class TargetPersister
     }
 
     /**
+     * Extract resolved belongsTo foreign key values without persisting new records,
+     * for read-only checks such as duplicate detection.
+     *
+     * @param  array<string, mixed>  $resolvedRelations
+     * @return array<string, int|string|null>
+     */
+    private function extractBelongsToForeignKeys(
+        OcrTarget $target,
+        array $resolvedRelations,
+        ?Model $existingModel,
+    ): array {
+        $foreignKeys = [];
+        $modelForIntrospection = $existingModel;
+        $modelClass = $target->getModelClass();
+
+        foreach ($target->getRelations() as $relationKey => $relation) {
+            if ($relation->kind() !== OcrRelation::KIND_BELONGS_TO) {
+                continue;
+            }
+
+            $resolved = $resolvedRelations[$relationKey] ?? null;
+            if (! is_array($resolved)) {
+                continue;
+            }
+
+            $mode = is_string($resolved['mode'] ?? null) ? $resolved['mode'] : 'match';
+            if ($mode === 'create') {
+                continue;
+            }
+
+            if ($modelForIntrospection === null && $modelClass !== null && is_subclass_of($modelClass, Model::class)) {
+                $modelForIntrospection = new $modelClass;
+            }
+
+            $fkName = $this->resolveBelongsToForeignKeyName($relationKey, $modelForIntrospection);
+
+            if ($mode === 'clear') {
+                $foreignKeys[$fkName] = null;
+            } else {
+                $selectedId = $resolved['selected_id'] ?? null;
+                $foreignKeys[$fkName] = is_int($selectedId) || is_string($selectedId) ? $selectedId : null;
+            }
+        }
+
+        return $foreignKeys;
+    }
+
+    private function resolveBelongsToForeignKeyName(string $relationKey, ?Model $model): string
+    {
+        if ($model !== null && method_exists($model, $relationKey)) {
+            $eloquentRelation = $model->{$relationKey}();
+            if ($eloquentRelation instanceof BelongsTo) {
+                return $eloquentRelation->getForeignKeyName();
+            }
+        }
+
+        return $relationKey.'_id';
+    }
+
+    /**
      * Resolve belongsTo foreign keys, creating new related records when allowCreate is enabled.
      *
      * @param  array<string, mixed>  $resolvedRelations
@@ -437,13 +502,7 @@ final class TargetPersister
                 continue;
             }
 
-            $fkName = $relationKey.'_id';
-            if (method_exists($model, $relationKey)) {
-                $eloquentRelation = $model->{$relationKey}();
-                if ($eloquentRelation instanceof BelongsTo) {
-                    $fkName = $eloquentRelation->getForeignKeyName();
-                }
-            }
+            $fkName = $this->resolveBelongsToForeignKeyName($relationKey, $model);
 
             $mode = is_string($resolved['mode'] ?? null) ? $resolved['mode'] : 'match';
 

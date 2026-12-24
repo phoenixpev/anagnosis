@@ -31,7 +31,8 @@
             "types": "./dist/workers/tesseract.d.ts",
             "import": "./dist/workers/tesseract.js"
         },
-        "./css": "./resources/css/ocr.css"
+        "./css": "./dist/ocr.css",
+        "./css/source": "./resources/css/ocr.css"
     },
     "scripts": {
         "dev": "vite build --watch",

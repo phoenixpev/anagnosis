@@ -16,8 +16,8 @@ import type { DemoInvoiceRecord } from '@/types/demo'
 
 defineOptions({ layout: DemoLayout })
 
-const { invoices = [] } = defineProps<{
-  invoices?: DemoInvoiceRecord[]
+const { records = [] } = defineProps<{
+  records?: DemoInvoiceRecord[]
 }>()
 
 const selectedInvoice = shallowRef<DemoInvoiceRecord | null>(null)
@@ -208,7 +208,9 @@ async function openInvoiceDrawer(invoice: DemoInvoiceRecord, event: Event): Prom
   drawerOpen.value = true
 
   try {
-    const { data } = await ocrFetchJson<DemoInvoiceRecord | { invoice: DemoInvoiceRecord }>(
+    const { data: payload } = await ocrFetchJson<
+      DemoInvoiceRecord | { data: DemoInvoiceRecord } | { invoice: DemoInvoiceRecord }
+    >(
       `/records/${encodeURIComponent(String(invoice.id))}`,
       { method: 'GET', signal: controller.signal },
     )
@@ -217,7 +219,8 @@ async function openInvoiceDrawer(invoice: DemoInvoiceRecord, event: Event): Prom
       return
     }
 
-    const hydrated = 'invoice' in data ? data.invoice : data
+    const hydrated =
+      'data' in payload ? payload.data : 'invoice' in payload ? payload.invoice : payload
     selectedInvoice.value = hydrated
     const nextFields = Object.keys(hydrated.ocr_provenance ?? {})
     if (activeProvenanceField.value === null || !nextFields.includes(activeProvenanceField.value)) {
@@ -370,7 +373,7 @@ onBeforeUnmount(() => {
             </tr>
           </thead>
           <tbody class="divide-y divide-(--demo-border)">
-            <tr v-if="invoices.length === 0">
+            <tr v-if="records.length === 0">
               <td colspan="7" class="px-5 py-12 text-center">
                 <p class="text-sm font-semibold text-slate-900 dark:text-slate-100">
                   No committed invoices yet
@@ -388,7 +391,7 @@ onBeforeUnmount(() => {
             </tr>
 
             <tr
-              v-for="invoice in invoices"
+              v-for="invoice in records"
               :key="invoice.id"
               class="hover:bg-(--demo-surface-inset)/70"
             >

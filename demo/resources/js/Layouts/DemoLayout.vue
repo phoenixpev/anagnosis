@@ -15,6 +15,7 @@ import GuidedTour from '@/Components/GuidedTour.vue'
 import {
   getDriverLabel,
   getDriverLocality,
+  LOCALITY_META,
   type DataLocality,
   type DemoAiProviderOption,
   type DemoPageProps,
