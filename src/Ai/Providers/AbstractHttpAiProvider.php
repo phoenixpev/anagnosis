@@ -510,6 +510,12 @@ abstract class AbstractHttpAiProvider implements AiProvider
         }
 
         $sanitized = (string) preg_replace(
+            '/:\/\/[^\/@\s]+@/',
+            '://'.LogRedactor::REDACTED.'@',
+            $sanitized,
+        );
+
+        $sanitized = (string) preg_replace(
             '/([?&](?:key|api_key|token|access_token)=)[^&\s]+/i',
             '$1'.LogRedactor::REDACTED,
             $sanitized,

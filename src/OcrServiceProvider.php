@@ -33,6 +33,8 @@ use Phoenixpev\Anagnosis\Contracts\WorkspaceStore;
 use Phoenixpev\Anagnosis\Exporters\ExporterRegistry;
 use Phoenixpev\Anagnosis\Http\Middleware\EnsureAiProviderActive;
 use Phoenixpev\Anagnosis\Http\Middleware\VerifyScanOwnership;
+use Phoenixpev\Anagnosis\Jobs\ProcessOcrBatch;
+use Phoenixpev\Anagnosis\Jobs\ProcessOcrDocument;
 use Phoenixpev\Anagnosis\Pdf\PurePhpPdfInspector;
 use Phoenixpev\Anagnosis\Pdf\PurePhpSearchablePdfBuilder;
 use Phoenixpev\Anagnosis\Pipeline\PostProcessPipeline;
@@ -336,13 +338,23 @@ class OcrServiceProvider extends PackageServiceProvider
 
     private function registerRateLimiters(): void
     {
-        RateLimiter::for('ocr', static function (Request $request): Limit {
+        RateLimiter::for('ocr', static function (mixed $subject = null): Limit {
             $max = config('ocr.limits.rate_limit_per_minute', 30);
             $limit = is_int($max) || is_numeric($max) ? max(1, (int) $max) : 30;
-            $identifier = $request->user()?->getAuthIdentifier();
-            $key = is_int($identifier) || is_string($identifier)
-                ? 'user:'.$identifier
-                : 'ip:'.($request->ip() ?? 'unknown');
+
+            if ($subject instanceof Request) {
+                $identifier = $subject->user()?->getAuthIdentifier();
+                $key = is_int($identifier) || (is_string($identifier) && $identifier !== '')
+                    ? 'user:'.$identifier
+                    : 'ip:'.($subject->ip() ?? 'unknown');
+            } elseif ($subject instanceof ProcessOcrDocument || $subject instanceof ProcessOcrBatch) {
+                $userId = $subject->userId !== null ? trim($subject->userId) : '';
+                $key = $userId !== ''
+                    ? 'user:'.$userId
+                    : 'job:driver:'.$subject->driver;
+            } else {
+                $key = 'global';
+            }
 
             return Limit::perMinute($limit)->by($key);
         });
@@ -385,8 +397,8 @@ class OcrServiceProvider extends PackageServiceProvider
             if ($container->resolved(BinaryLocator::class)) {
                 $container->make(BinaryLocator::class)->flush();
             }
-            if ($container->resolved(OcrTargetRegistry::class)) {
-                $container->make(OcrTargetRegistry::class)->flush();
+            if ($container->resolved(DatabaseWorkspaceStore::class)) {
+                $container->make(DatabaseWorkspaceStore::class)->flush();
             }
         };
 

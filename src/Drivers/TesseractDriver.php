@@ -398,19 +398,39 @@ final class TesseractDriver implements OcrDriver
 
                     try {
                         $process->mustRun();
-                    } catch (ProcessTimedOutException $exception) {
+                    } catch (ProcessTimedOutException) {
                         throw new OcrException(
                             "Rasterizing PDF page {$pageNumber} timed out.",
                             'pdf_rasterize_timeout',
                             504,
                             ['page' => $pageNumber],
-                            $exception,
                         );
                     } catch (ProcessFailedException $exception) {
-                        $stderr = mb_substr(trim($exception->getProcess()->getErrorOutput()), 0, 1000, 'UTF-8');
+                        $rawStderr = trim($exception->getProcess()->getErrorOutput());
+                        $exitCode = $exception->getProcess()->getExitCode();
+                        $scrubbedStderr = $input->pdfPassword !== null && $input->pdfPassword !== ''
+                            ? str_replace($input->pdfPassword, LogRedactor::REDACTED, $rawStderr)
+                            : $rawStderr;
+                        $stderrForCheck = str_replace($input->path, '[INPUT_PATH]', $scrubbedStderr);
+
+                        if (str_contains(strtolower($stderrForCheck), 'password')) {
+                            $passwordContext = ['page' => $pageNumber];
+                            if ($exitCode !== null) {
+                                $passwordContext['exit_code'] = $exitCode;
+                            }
+
+                            throw new PdfPasswordRequiredException(
+                                message: $input->pdfPassword !== null && $input->pdfPassword !== ''
+                                    ? 'The provided PDF password was incorrect.'
+                                    : 'This PDF is password protected.',
+                                context: $passwordContext,
+                            );
+                        }
+
+                        $stderr = mb_substr($scrubbedStderr, 0, 1000, 'UTF-8');
                         $context = [
                             'page' => $pageNumber,
-                            'exit_code' => $exception->getProcess()->getExitCode(),
+                            'exit_code' => $exitCode,
                         ];
                         if ($stderr !== '') {
                             $context['stderr'] = (new LogRedactor)->redactString($stderr);
@@ -421,7 +441,6 @@ final class TesseractDriver implements OcrDriver
                             'pdf_rasterize_failed',
                             500,
                             $context,
-                            $exception,
                         );
                     }
 
@@ -635,8 +654,8 @@ final class TesseractDriver implements OcrDriver
 
         try {
             $process->mustRun();
-        } catch (ProcessTimedOutException $exception) {
-            throw new OcrException('Tesseract OCR execution timed out.', 'tesseract_timeout', 504, previous: $exception);
+        } catch (ProcessTimedOutException) {
+            throw new OcrException('Tesseract OCR execution timed out.', 'tesseract_timeout', 504);
         } catch (ProcessFailedException $exception) {
             $stderr = mb_substr(trim($exception->getProcess()->getErrorOutput()), 0, 1000, 'UTF-8');
             $context = ['exit_code' => $exception->getProcess()->getExitCode()];
@@ -649,7 +668,6 @@ final class TesseractDriver implements OcrDriver
                 'tesseract_failed',
                 500,
                 $context,
-                $exception,
             );
         }
 

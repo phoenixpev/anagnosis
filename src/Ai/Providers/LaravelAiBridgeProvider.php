@@ -40,7 +40,7 @@ final class LaravelAiBridgeProvider implements AiProvider
     /**
      * @param  array<string, mixed>  $config
      */
-    public function __construct(array $config = [], string $providerKey = 'laravel_ai_bridge')
+    public function __construct(#[\SensitiveParameter] array $config = [], string $providerKey = 'laravel_ai_bridge')
     {
         $this->providerKey = $providerKey;
         $this->resolver = is_callable($config['resolver'] ?? null) ? $config['resolver'] : null;
