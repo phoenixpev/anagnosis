@@ -6,12 +6,14 @@ use App\Http\Controllers\DemoBatchController;
 use App\Http\Controllers\DemoPlaygroundController;
 use App\Http\Controllers\DemoRecordsController;
 use App\Http\Controllers\DemoSettingsController;
+use App\Http\Controllers\DemoSimpleController;
 use App\Http\Controllers\DemoWorkspaceController;
 use Illuminate\Support\Facades\Route;
 
 Route::redirect('/', '/quick-scan');
 
 Route::get('/quick-scan', [DemoWorkspaceController::class, 'quickScan'])->name('demo.quick-scan');
+Route::get('/simple', [DemoSimpleController::class, 'index'])->name('demo.simple');
 Route::get('/vault', [DemoWorkspaceController::class, 'vault'])->name('demo.vault');
 Route::get('/importer', [DemoWorkspaceController::class, 'importer'])->name('demo.importer');
 Route::get('/records', [DemoWorkspaceController::class, 'records'])->name('demo.records');
