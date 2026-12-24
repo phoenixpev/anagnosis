@@ -117,6 +117,6 @@ final class VerifyScanOwnership
 
         return (is_string($userIdentifier) || is_int($userIdentifier))
             && hash_equals($expectedId, (string) $userIdentifier)
-            && ($expectedType === null || ! ($user instanceof Model) || hash_equals($expectedType, $user->getMorphClass()));
+            && ($expectedType === null || ($user instanceof Model && hash_equals($expectedType, $user->getMorphClass())));
     }
 }

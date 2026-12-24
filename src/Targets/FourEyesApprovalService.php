@@ -32,6 +32,14 @@ final class FourEyesApprovalService
         ?string $reason = null,
     ): OcrExtraction {
         $submitterId = $this->normalizeUserId($submitter);
+        if ($submitterId === null) {
+            throw new OcrException(
+                message: 'An authenticated submitter is required to request dual-control approval.',
+                errorCode: 'four_eyes_submitter_required',
+                httpStatus: 403,
+                context: ['extraction_id' => $extraction->id],
+            );
+        }
 
         return DB::connection(OcrSchema::connection())->transaction(function () use (
             $extraction,
@@ -52,7 +60,6 @@ final class FourEyesApprovalService
             }
 
             $notes = $this->appendNote($locked, $submitterId, 'approval_requested', $reason);
-            $effectiveCommitter = $submitterId ?? $this->normalizeUserId($locked->committed_by_user_id);
             $now = CarbonImmutable::now();
 
             $affected = OcrExtraction::query()
@@ -60,7 +67,7 @@ final class FourEyesApprovalService
                 ->where('version_lock', $versionToCheck)
                 ->update([
                     'status' => ExtractionStatus::PendingApproval->value,
-                    'committed_by_user_id' => $effectiveCommitter,
+                    'committed_by_user_id' => $submitterId,
                     'approved_by_user_id' => null,
                     'approved_at' => null,
                     'locked_by_user_id' => null,
@@ -111,7 +118,16 @@ final class FourEyesApprovalService
             }
 
             $committerId = $this->normalizeUserId($locked->committed_by_user_id);
-            if ($committerId !== null && hash_equals($committerId, $approverId)) {
+            if ($committerId === null) {
+                throw new OcrException(
+                    message: 'Cannot approve an extraction without a recorded submitter under four-eyes dual control.',
+                    errorCode: 'four_eyes_submitter_required',
+                    httpStatus: 403,
+                    context: ['extraction_id' => $locked->id],
+                );
+            }
+
+            if (hash_equals($committerId, $approverId)) {
                 throw new OcrException(
                     message: 'Self-approval is forbidden under four-eyes dual control.',
                     errorCode: 'four_eyes_self_approval_forbidden',
@@ -151,6 +167,14 @@ final class FourEyesApprovalService
         ?int $expectedVersion = null,
     ): OcrExtraction {
         $reviewerId = $this->normalizeUserId($reviewer);
+        if ($reviewerId === null) {
+            throw new OcrException(
+                message: 'An authenticated reviewer is required for dual-control rejection.',
+                errorCode: 'four_eyes_reviewer_required',
+                httpStatus: 403,
+                context: ['extraction_id' => $extraction->id],
+            );
+        }
 
         return DB::connection(OcrSchema::connection())->transaction(function () use (
             $extraction,
@@ -167,6 +191,16 @@ final class FourEyesApprovalService
                     errorCode: 'invalid_extraction_state',
                     httpStatus: 409,
                     context: ['extraction_id' => $locked->id, 'status' => $locked->status->value],
+                );
+            }
+
+            $committerId = $this->normalizeUserId($locked->committed_by_user_id);
+            if ($committerId === null || hash_equals($committerId, $reviewerId)) {
+                throw new OcrException(
+                    message: 'Self-review is forbidden under four-eyes dual control.',
+                    errorCode: 'four_eyes_self_review_forbidden',
+                    httpStatus: 403,
+                    context: ['extraction_id' => $locked->id],
                 );
             }
 
@@ -206,8 +240,11 @@ final class FourEyesApprovalService
         }
 
         $committerId = $this->normalizeUserId($extraction->committed_by_user_id);
+        if ($committerId === null) {
+            return false;
+        }
 
-        return $committerId === null || ! hash_equals($committerId, $approverId);
+        return ! hash_equals($committerId, $approverId);
     }
 
     private function lockExtraction(string $extractionId): OcrExtraction
@@ -268,6 +305,7 @@ final class FourEyesApprovalService
             $notes[] = [
                 'id' => (string) Str::uuid(),
                 'user_id' => $userId,
+                'field' => $type,
                 'type' => $type,
                 'note' => $trimmed,
                 'created_at' => CarbonImmutable::now()->toIso8601String(),
