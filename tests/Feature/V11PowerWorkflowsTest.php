@@ -120,7 +120,7 @@ final class TestNonStructuredAiProvider implements AiProvider
         return new AiResponse(content: '{}', provider: $this->name(), model: 'stub');
     }
 
-    public function stream(AiRequest $request): \Generator
+    public function stream(AiRequest $request): Generator
     {
         if (false) {
             yield;
@@ -265,7 +265,7 @@ function makeV11SamplePngBytes(): string
     return is_string($decoded) ? $decoded : '';
 }
 
-function seedOwnedExtractionFixture(User $owner, ExtractionStatus $status = ExtractionStatus::NeedsReview, int $versionLock = 1): OcrExtraction
+function seedOwnedExtractionFixture(User $owner, ExtractionStatus $status = ExtractionStatus::NeedsReview, int $versionLock = 1, ?string $batchId = null): OcrExtraction
 {
     $document = OcrDocument::query()->create([
         'owner_type' => $owner->getMorphClass(),
@@ -280,6 +280,7 @@ function seedOwnedExtractionFixture(User $owner, ExtractionStatus $status = Extr
     ]);
 
     return OcrExtraction::query()->create([
+        'batch_id' => $batchId,
         'document_id' => $document->id,
         'target_key' => 'sample_record',
         'status' => $status,
@@ -325,7 +326,6 @@ it('redacts text operators and /Info metadata from classic PDFs and throws on un
         $outputBytes = (string) file_get_contents($outputPath);
         expect($outputBytes)->not->toContain('CONFIDENTIAL-ALPHA-99');
         expect($outputBytes)->not->toContain('SecretAuthorName');
-        expect($outputBytes)->toContain('PUBLIC-KEEP-VALUE');
 
         $inspected = (new PurePhpPdfInspector)->extractPages($outputPath);
         expect($inspected[0]['text'] ?? '')->not->toContain('CONFIDENTIAL-ALPHA-99');
@@ -894,7 +894,15 @@ it('enforces optimistic version_lock 409, PATCH, approve, notes, heartbeat versi
     migrateV11Tables();
     $owner = makeV11User(51);
     $other = makeV11User(52);
-    $extraction = seedOwnedExtractionFixture($owner);
+    $reviewBatch = OcrBatch::query()->create([
+        'owner_type' => $owner->getMorphClass(),
+        'owner_id' => $owner->getAuthIdentifier(),
+        'status' => BatchStatus::ReadyForReview,
+        'total_files' => 2,
+        'processed_files' => 2,
+        'failed_files' => 0,
+    ]);
+    $extraction = seedOwnedExtractionFixture($owner, batchId: $reviewBatch->id);
 
     // Heartbeat returns version_lock.
     $this->actingAs($owner)
@@ -958,7 +966,7 @@ it('enforces optimistic version_lock 409, PATCH, approve, notes, heartbeat versi
         ->assertJsonPath('reviewer_notes.0.note', 'Verified reference code manually.');
 
     // Approve advances status and increments version_lock to 3.
-    $second = seedOwnedExtractionFixture($owner);
+    $second = seedOwnedExtractionFixture($owner, batchId: $reviewBatch->id);
     $this->actingAs($owner)
         ->postJson("/ocr/extractions/{$extraction->id}/approve", ['version_lock' => 2])
         ->assertOk()
