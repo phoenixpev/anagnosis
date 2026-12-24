@@ -148,7 +148,7 @@ final class GdprManager
                 : [];
 
             $ownedDocumentIds = [];
-            if (isset($available[self::TABLE_DOCUMENTS]) && ($columnUserId !== null || $ownedDossierIds !== [])) {
+            if (isset($available[self::TABLE_DOCUMENTS]) && $columnUserId !== null) {
                 $docQuery = $this->documentsQuery($subject['owner_type'], $columnUserId, $ownedDossierIds);
                 $ownedDocumentIds = $this->collectIds(clone $docQuery);
 
@@ -174,7 +174,7 @@ final class GdprManager
             }
 
             // Delete child records before parents so returned counts are exact even with FK cascades.
-            if (isset($available[self::TABLE_DATE_TRIGGERS]) && ($columnUserId !== null || $ownedDocumentIds !== [] || $ownedExtractionIds !== [])) {
+            if (isset($available[self::TABLE_DATE_TRIGGERS]) && $columnUserId !== null) {
                 $triggerQuery = $this->dateTriggersQuery($subject['owner_type'], $columnUserId, $ownedDocumentIds, $ownedExtractionIds);
                 $deleted['date_triggers'] = $triggerQuery->delete();
             }
@@ -191,7 +191,7 @@ final class GdprManager
                 }
             }
 
-            if (isset($available[self::TABLE_DROP_LINKS]) && ($columnUserId !== null || $ownedBatchIds !== [])) {
+            if (isset($available[self::TABLE_DROP_LINKS]) && $columnUserId !== null) {
                 $dropLinkQuery = $this->dropLinksQuery($subject['owner_type'], $columnUserId, $ownedBatchIds);
                 $deleted['drop_links'] = $dropLinkQuery->delete();
             }
@@ -308,7 +308,7 @@ final class GdprManager
 
         $documents = [];
         $ownedDocumentIds = [];
-        if (isset($available[self::TABLE_DOCUMENTS]) && ($columnUserId !== null || $ownedDossierIds !== [])) {
+        if (isset($available[self::TABLE_DOCUMENTS]) && $columnUserId !== null) {
             $models = $this->documentsQuery($subject['owner_type'], $columnUserId, $ownedDossierIds)->get();
             foreach ($models as $model) {
                 $ownedDocumentIds[] = $model->id;
@@ -318,7 +318,7 @@ final class GdprManager
 
         $extractions = [];
         $relatedExtractionIds = [];
-        if (isset($available[self::TABLE_EXTRACTIONS]) && ($columnUserId !== null || $ownedDocumentIds !== [] || $ownedBatchIds !== [])) {
+        if (isset($available[self::TABLE_EXTRACTIONS]) && $columnUserId !== null) {
             $models = $this->allRelatedExtractionsQuery($columnUserId, $ownedDocumentIds, $ownedBatchIds)->get();
             foreach ($models as $model) {
                 $relatedExtractionIds[] = $model->id;
@@ -341,14 +341,14 @@ final class GdprManager
         }
 
         $dropLinks = [];
-        if (isset($available[self::TABLE_DROP_LINKS]) && ($columnUserId !== null || $ownedBatchIds !== [])) {
+        if (isset($available[self::TABLE_DROP_LINKS]) && $columnUserId !== null) {
             foreach ($this->dropLinksQuery($subject['owner_type'], $columnUserId, $ownedBatchIds)->get() as $model) {
                 $dropLinks[] = $model->toArray();
             }
         }
 
         $dateTriggers = [];
-        if (isset($available[self::TABLE_DATE_TRIGGERS]) && ($columnUserId !== null || $ownedDocumentIds !== [] || $relatedExtractionIds !== [])) {
+        if (isset($available[self::TABLE_DATE_TRIGGERS]) && $columnUserId !== null) {
             foreach ($this->dateTriggersQuery($subject['owner_type'], $columnUserId, $ownedDocumentIds, $relatedExtractionIds)->get() as $model) {
                 $dateTriggers[] = $model->toArray();
             }

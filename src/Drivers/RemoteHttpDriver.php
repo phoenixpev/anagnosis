@@ -676,10 +676,7 @@ final class RemoteHttpDriver implements OcrDriver
         if ($factory === null) {
             $container = Container::getInstance();
             if ($container->bound(CacheFactory::class)) {
-                $candidate = $container->make(CacheFactory::class);
-                if ($candidate instanceof CacheFactory) {
-                    $factory = $candidate;
-                }
+                $factory = $container->make(CacheFactory::class);
             }
         }
 

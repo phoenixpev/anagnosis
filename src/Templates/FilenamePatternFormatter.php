@@ -195,6 +195,6 @@ final class FilenamePatternFormatter
             return $value;
         }
 
-        return rtrim(mb_substr($value, 0, $maxLength, 'UTF-8'), " .-_");
+        return rtrim(mb_substr($value, 0, $maxLength, 'UTF-8'), ' .-_');
     }
 }

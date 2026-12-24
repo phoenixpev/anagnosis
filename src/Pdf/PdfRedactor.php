@@ -198,13 +198,17 @@ final class PdfRedactor
 
             // If a page had no content stream, attach a new stream containing the opaque rectangles.
             if ($contentIds === []) {
-                $newContentId = max(array_keys($objects)) + 1;
+                $objectIds = array_keys($objects);
+                $newContentId = ($objectIds !== [] ? max($objectIds) : 0) + 1;
                 $objects[$newContentId] = $this->encodeStreamObject('<< >>', $rectCommands."\n");
-                $objects[$pageObjId]['dictionary'] = (string) preg_replace(
-                    '/>>\s*$/',
-                    " /Contents {$newContentId} 0 R >>",
-                    $objects[$pageObjId]['dictionary'],
-                );
+                $objects[$pageObjId] = [
+                    'dictionary' => (string) preg_replace(
+                        '/>>\s*$/',
+                        " /Contents {$newContentId} 0 R >>",
+                        $objects[$pageObjId]['dictionary'],
+                    ),
+                    'stream' => $objects[$pageObjId]['stream'],
+                ];
             }
 
             // 2. Also redact any /Subtype /Form XObjects referenced by this page.
@@ -230,12 +234,15 @@ final class PdfRedactor
             }
 
             // 3. Remove annotations whose /Rect intersects any redaction rectangle.
-            $objects[$pageObjId]['dictionary'] = $this->stripOverlappingAnnotations(
-                $objects[$pageObjId]['dictionary'],
-                $objects,
-                $userRects,
-                $removedAnnotationCount,
-            );
+            $objects[$pageObjId] = [
+                'dictionary' => $this->stripOverlappingAnnotations(
+                    $objects[$pageObjId]['dictionary'],
+                    $objects,
+                    $userRects,
+                    $removedAnnotationCount,
+                ),
+                'stream' => $objects[$pageObjId]['stream'],
+            ];
         }
 
         // 4. Rebuild PDF and scrub /Info + XMP /Metadata so redacted content cannot leak via metadata.
@@ -1544,7 +1551,7 @@ final class PdfRedactor
             if ($bbox->w <= 0.0 || $bbox->h <= 0.0) {
                 continue;
             }
-            $fillColor = isset($entry['fill_color']) && is_string($entry['fill_color']) ? $entry['fill_color'] : '#000000';
+            $fillColor = $entry['fill_color'] ?? '#000000';
             $page = $entry['page'] ?? null;
 
             if ($page === null) {

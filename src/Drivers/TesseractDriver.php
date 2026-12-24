@@ -1005,7 +1005,7 @@ final class TesseractDriver implements OcrDriver
 
         $intersection = count(array_intersect($tokensA, $tokensB));
         $union = count(array_unique([...$tokensA, ...$tokensB]));
-        $jaccard = $union > 0 ? $intersection / $union : 0.0;
+        $jaccard = $intersection / $union;
 
         if (mb_strlen($a, 'UTF-8') <= 2000 && mb_strlen($b, 'UTF-8') <= 2000) {
             $percent = 0.0;

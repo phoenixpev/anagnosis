@@ -6,6 +6,7 @@ namespace Phoenixpev\Anagnosis\Targets\ValidationRules;
 
 use Closure;
 use Illuminate\Contracts\Validation\ValidationRule;
+use Illuminate\Translation\PotentiallyTranslatedString;
 use InvalidArgumentException;
 use Phoenixpev\Anagnosis\Support\PiiDetector;
 
@@ -45,7 +46,7 @@ final class OcrValidChecksum implements ValidationRule
     }
 
     /**
-     * @param  Closure(string, ?string=): \Illuminate\Translation\PotentiallyTranslatedString  $fail
+     * @param  Closure(string, ?string=): PotentiallyTranslatedString  $fail
      */
     public function validate(string $attribute, mixed $value, Closure $fail): void
     {
@@ -68,7 +69,6 @@ final class OcrValidChecksum implements ValidationRule
             'isbn10' => self::isValidIsbn10($candidate),
             'isbn13' => self::isValidIsbn13($candidate),
             'isbn' => self::isValidIsbn($candidate),
-            default => false,
         };
 
         if (! $valid) {

@@ -90,7 +90,7 @@ final class OcrTemplateDriftDetectedNotification extends Notification
             'template_slug' => $this->templateSlug,
             'manual_override_rate' => round($this->manualOverrideRate, 4),
             'threshold' => round($this->threshold, 4),
-            'drifted_fields' => array_values($this->driftedFields),
+            'drifted_fields' => $this->driftedFields,
         ];
     }
 

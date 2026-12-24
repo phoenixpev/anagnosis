@@ -98,7 +98,10 @@ final class PdfUtility
                 $dict = (string) preg_replace('/>>\s*$/', " /Rotate {$newAngle} >>", $dict);
             }
 
-            $parsed['objects'][$pageObjId]['dictionary'] = $dict;
+            $parsed['objects'][$pageObjId] = [
+                'dictionary' => $dict,
+                'stream' => $parsed['objects'][$pageObjId]['stream'],
+            ];
         }
 
         $this->writeAtomic($outputPath, $this->assemblePdf($parsed['objects'], $parsed['root_id'], $parsed['info_id'], $parsed['version']));
@@ -300,7 +303,10 @@ final class PdfUtility
                 $dict = (string) preg_replace('/>>\s*$/', " {$cropEntry} >>", $dict);
             }
 
-            $parsed['objects'][$pageObjId]['dictionary'] = $dict;
+            $parsed['objects'][$pageObjId] = [
+                'dictionary' => $dict,
+                'stream' => $parsed['objects'][$pageObjId]['stream'],
+            ];
         }
 
         $this->writeAtomic($outputPath, $this->assemblePdf($parsed['objects'], $parsed['root_id'], $parsed['info_id'], $parsed['version']));

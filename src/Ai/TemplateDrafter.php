@@ -330,10 +330,10 @@ final class TemplateDrafter
         $slug = $this->sanitizeSlug($rawSlug);
 
         $rawProfile = is_string($cleaned['ocr_profile'] ?? null) ? $cleaned['ocr_profile'] : '';
-        $profile = OcrProfile::tryFrom($rawProfile)?->value ?? OcrProfile::Balanced->value;
+        $profile = OcrProfile::tryFrom($rawProfile)->value ?? OcrProfile::Balanced->value;
 
         $rawMode = is_string($cleaned['mode'] ?? null) ? $cleaned['mode'] : '';
-        $mode = TemplateMode::tryFrom($rawMode)?->value ?? TemplateMode::Standard->value;
+        $mode = TemplateMode::tryFrom($rawMode)->value ?? TemplateMode::Standard->value;
 
         $targetKey = null;
         if (is_string($targetSchema['key'] ?? null) && preg_match('/^[a-z0-9][a-z0-9_.-]{0,119}$/', $targetSchema['key']) === 1) {

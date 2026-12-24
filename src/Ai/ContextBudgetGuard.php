@@ -208,7 +208,7 @@ final class ContextBudgetGuard
             }
 
             $dimensions = @getimagesize($path);
-            if (is_array($dimensions) && isset($dimensions[0], $dimensions[1]) && $dimensions[0] > 0 && $dimensions[1] > 0) {
+            if (is_array($dimensions) && $dimensions[0] > 0 && $dimensions[1] > 0) {
                 $total += $this->estimateImageTokensFromDimensions($dimensions[0], $dimensions[1]);
             } else {
                 $total += self::TOKENS_PER_IMAGE_DEFAULT;
