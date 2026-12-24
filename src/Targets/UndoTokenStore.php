@@ -4,11 +4,15 @@ declare(strict_types=1);
 
 namespace Phoenixpev\Anagnosis\Targets;
 
+use Closure;
 use DateTimeImmutable;
 use DateTimeInterface;
+use Illuminate\Contracts\Cache\LockProvider;
+use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Contracts\Cache\Repository as CacheRepository;
 use Illuminate\Support\Facades\Cache;
 use Phoenixpev\Anagnosis\Exceptions\OcrException;
+use SensitiveParameter;
 
 /**
  * Cache-backed opaque undo token store keyed by `{prefix}:undo:{sha256(token)}`.
@@ -73,7 +77,7 @@ final class UndoTokenStore
      *     expiresAt: string
      * }|null
      */
-    public function peek(string $token): ?array
+    public function peek(#[SensitiveParameter] string $token): ?array
     {
         if ($token === '') {
             return null;
@@ -128,7 +132,97 @@ final class UndoTokenStore
      *     expiresAt: string
      * }
      */
-    public function consume(string $token, ?string $actorId): array
+    public function consume(#[SensitiveParameter] string $token, ?string $actorId): array
+    {
+        /** @var array{
+         *     targetKey: string,
+         *     modelClass: string,
+         *     modelKey: string,
+         *     mode: string,
+         *     previousAttributes: array<string, mixed>,
+         *     actorId: ?string,
+         *     expiresAt: string
+         * } $entry
+         */
+        $entry = $this->runLocked($token, function () use ($token, $actorId): array {
+            $verified = $this->verifyAndPeek($token, $actorId);
+            $this->cache()->forget($this->cacheKey($token));
+
+            return $verified;
+        });
+
+        return $entry;
+    }
+
+    /**
+     * Atomically verify actor ownership, invoke `$callback($entry)`, and delete the token only when it returns true.
+     *
+     * @param  Closure(array{
+     *     targetKey: string,
+     *     modelClass: string,
+     *     modelKey: string,
+     *     mode: string,
+     *     previousAttributes: array<string, mixed>,
+     *     actorId: ?string,
+     *     expiresAt: string
+     * }): bool  $callback
+     * @return array{
+     *     entry: array{
+     *         targetKey: string,
+     *         modelClass: string,
+     *         modelKey: string,
+     *         mode: string,
+     *         previousAttributes: array<string, mixed>,
+     *         actorId: ?string,
+     *         expiresAt: string
+     *     },
+     *     committed: bool
+     * }
+     */
+    public function consumeIf(#[SensitiveParameter] string $token, ?string $actorId, Closure $callback): array
+    {
+        /** @var array{
+         *     entry: array{
+         *         targetKey: string,
+         *         modelClass: string,
+         *         modelKey: string,
+         *         mode: string,
+         *         previousAttributes: array<string, mixed>,
+         *         actorId: ?string,
+         *         expiresAt: string
+         *     },
+         *     committed: bool
+         * } $outcome
+         */
+        $outcome = $this->runLocked($token, function () use ($token, $actorId, $callback): array {
+            $verified = $this->verifyAndPeek($token, $actorId);
+            $committed = $callback($verified);
+
+            if ($committed) {
+                $this->cache()->forget($this->cacheKey($token));
+            }
+
+            return [
+                'entry' => $verified,
+                'committed' => $committed,
+            ];
+        });
+
+        return $outcome;
+    }
+
+    /**
+     * @return array{
+     *     targetKey: string,
+     *     modelClass: string,
+     *     modelKey: string,
+     *     mode: string,
+     *     previousAttributes: array<string, mixed>,
+     *     actorId: ?string,
+     *     expiresAt: string
+     * }
+     */
+    private function verifyAndPeek(#[SensitiveParameter] string $token, ?string $actorId): array
     {
         $entry = $this->peek($token);
 
@@ -150,12 +244,44 @@ final class UndoTokenStore
             }
         }
 
-        $this->cache()->forget($this->cacheKey($token));
-
         return $entry;
     }
 
-    private function cacheKey(string $token): string
+    /**
+     * @param  Closure(): mixed  $callback
+     */
+    private function runLocked(#[SensitiveParameter] string $token, Closure $callback): mixed
+    {
+        $cache = $this->cache();
+        $lockKey = $this->cacheKey($token).':lock';
+        $lockProvider = null;
+
+        if ($cache instanceof LockProvider) {
+            $lockProvider = $cache;
+        } elseif (method_exists($cache, 'getStore')) {
+            $store = $cache->getStore();
+            if ($store instanceof LockProvider) {
+                $lockProvider = $store;
+            }
+        }
+
+        if ($lockProvider === null) {
+            return $callback();
+        }
+
+        try {
+            return $lockProvider->lock($lockKey, 10)->block(5, $callback);
+        } catch (LockTimeoutException $e) {
+            throw new OcrException(
+                message: 'Undo operation is already in progress.',
+                errorCode: 'undo_conflict',
+                httpStatus: 409,
+                previous: $e,
+            );
+        }
+    }
+
+    private function cacheKey(#[SensitiveParameter] string $token): string
     {
         return $this->resolvePrefix().':undo:'.hash('sha256', $token);
     }

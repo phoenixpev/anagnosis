@@ -22,17 +22,14 @@ use RuntimeException;
  */
 final class JsonFileTemplateStore implements TemplateStore
 {
-    private readonly string $basePath;
+    private readonly ?string $basePathOverride;
 
     public function __construct(
         ?string $basePath = null,
         private readonly TemplatePackValidator $validator = new TemplatePackValidator,
         private readonly TemplateUpcasterPipeline $upcaster = new TemplateUpcasterPipeline,
     ) {
-        $resolved = $basePath ?? self::resolveDefaultBasePath();
-        $normalized = $this->normalizePath($resolved);
-        $real = @realpath($normalized);
-        $this->basePath = rtrim($real !== false ? $this->normalizePath($real) : $normalized, '/');
+        $this->basePathOverride = $basePath !== null ? $this->normalizeBasePath($basePath) : null;
     }
 
     /**
@@ -62,6 +59,14 @@ final class JsonFileTemplateStore implements TemplateStore
     public function find(string $idOrSlug, ?Model $owner = null): ?OcrTemplateData
     {
         $ownerScopeKey = $this->resolveOwnerScopeKey($owner);
+
+        if (TemplatePackValidator::isValidSlug($idOrSlug)) {
+            $direct = $this->findBySlugDirect($idOrSlug, $ownerScopeKey);
+            if ($direct !== null) {
+                return $direct;
+            }
+        }
+
         $candidates = $this->loadAllVisible($ownerScopeKey);
 
         // Prefer owner-scoped records over global fallback when both match.
@@ -94,8 +99,38 @@ final class JsonFileTemplateStore implements TemplateStore
         $targetPath = $this->safeTargetPath($directory, $template->slug);
 
         $existing = $this->readTemplateAtPath($targetPath, $ownerScopeKey);
-        $nextVersion = $existing instanceof OcrTemplateData
-            ? max($existing->version + 1, $template->version)
+        $maxExistingVersion = $existing?->version ?? 0;
+        $oldPathsToDelete = [];
+
+        if ($template->id !== null && $template->id !== '') {
+            $searchDirs = [$directory];
+            if ($ownerScopeKey === OcrSchema::GLOBAL_OWNER_SCOPE_KEY) {
+                $searchDirs[] = $this->basePath();
+            }
+
+            foreach ($searchDirs as $searchDir) {
+                foreach ($this->listJsonFiles($searchDir) as $filePath) {
+                    if ($filePath === $targetPath) {
+                        continue;
+                    }
+
+                    $fileTemplates = $this->readPackTemplatesAtPath($filePath, $ownerScopeKey);
+                    if (count($fileTemplates) !== 1) {
+                        continue;
+                    }
+
+                    $candidate = $fileTemplates[0];
+                    if ($candidate->id === $template->id && $candidate->slug !== $template->slug) {
+                        $existing ??= $candidate;
+                        $maxExistingVersion = max($maxExistingVersion, $candidate->version);
+                        $oldPathsToDelete[] = $filePath;
+                    }
+                }
+            }
+        }
+
+        $nextVersion = $maxExistingVersion > 0
+            ? max($maxExistingVersion + 1, $template->version)
             : max(1, $template->version);
         $resolvedId = $template->id !== null && $template->id !== ''
             ? $template->id
@@ -149,6 +184,10 @@ final class JsonFileTemplateStore implements TemplateStore
         $json = json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
         $this->writeAtomic($targetPath, $json."\n");
 
+        foreach ($oldPathsToDelete as $oldPath) {
+            $this->unlinkIfSafe($oldPath);
+        }
+
         return $persisted;
     }
 
@@ -163,7 +202,7 @@ final class JsonFileTemplateStore implements TemplateStore
 
             // Clean up legacy flat global file only when deleting from global scope.
             if ($ownerScopeKey === OcrSchema::GLOBAL_OWNER_SCOPE_KEY) {
-                $this->unlinkIfSafe($this->safeTargetPath($this->basePath, $idOrSlug));
+                $this->unlinkIfSafe($this->safeTargetPath($this->basePath(), $idOrSlug));
             }
 
             return;
@@ -172,7 +211,7 @@ final class JsonFileTemplateStore implements TemplateStore
         // Fall back to ID lookup within the caller's own scope only.
         $directories = [$directory];
         if ($ownerScopeKey === OcrSchema::GLOBAL_OWNER_SCOPE_KEY) {
-            $directories[] = $this->basePath;
+            $directories[] = $this->basePath();
         }
 
         foreach ($directories as $dir) {
@@ -185,13 +224,31 @@ final class JsonFileTemplateStore implements TemplateStore
         }
     }
 
-    /**
-     * @return list<OcrTemplateData>
-     */
-    private function loadAllVisible(string $ownerScopeKey): array
+    private function findBySlugDirect(string $slug, string $ownerScopeKey): ?OcrTemplateData
     {
-        /** @var list<OcrTemplateData> $results */
-        $results = [];
+        $sources = $this->visibleSources($ownerScopeKey);
+
+        foreach ($sources as $source) {
+            $candidatePath = $this->safeTargetPath($source['dir'], $slug);
+            if (! $this->isPathWithinBase($candidatePath) || is_link($candidatePath) || ! is_file($candidatePath)) {
+                continue;
+            }
+
+            foreach ($this->readPackTemplatesAtPath($candidatePath, $source['scope']) as $template) {
+                if ($template->slug === $slug) {
+                    return $template;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * @return list<array{dir: string, scope: string}>
+     */
+    private function visibleSources(string $ownerScopeKey): array
+    {
         $sources = [];
 
         if ($ownerScopeKey !== OcrSchema::GLOBAL_OWNER_SCOPE_KEY) {
@@ -200,7 +257,19 @@ final class JsonFileTemplateStore implements TemplateStore
 
         $sources[] = ['dir' => $this->scopeDirectory(OcrSchema::GLOBAL_OWNER_SCOPE_KEY), 'scope' => OcrSchema::GLOBAL_OWNER_SCOPE_KEY];
         // Support flat legacy/seeded pack files placed directly under `json_path/*.json`.
-        $sources[] = ['dir' => $this->basePath, 'scope' => OcrSchema::GLOBAL_OWNER_SCOPE_KEY];
+        $sources[] = ['dir' => $this->basePath(), 'scope' => OcrSchema::GLOBAL_OWNER_SCOPE_KEY];
+
+        return $sources;
+    }
+
+    /**
+     * @return list<OcrTemplateData>
+     */
+    private function loadAllVisible(string $ownerScopeKey): array
+    {
+        /** @var list<OcrTemplateData> $results */
+        $results = [];
+        $sources = $this->visibleSources($ownerScopeKey);
 
         $seen = [];
         foreach ($sources as $source) {
@@ -365,13 +434,15 @@ final class JsonFileTemplateStore implements TemplateStore
 
     private function scopeDirectory(string $ownerScopeKey): string
     {
+        $basePath = $this->basePath();
+
         if ($ownerScopeKey === OcrSchema::GLOBAL_OWNER_SCOPE_KEY) {
-            return $this->basePath.'/global';
+            return $basePath.'/global';
         }
 
         $scopeHash = hash('sha256', $ownerScopeKey);
 
-        return $this->basePath.'/owners/'.$scopeHash;
+        return $basePath.'/owners/'.$scopeHash;
     }
 
     private function safeTargetPath(string $directory, string $slug): string
@@ -390,7 +461,7 @@ final class JsonFileTemplateStore implements TemplateStore
 
     private function isPathWithinBase(string $candidatePath): bool
     {
-        $normalizedBase = $this->normalizePath($this->basePath);
+        $normalizedBase = $this->normalizePath($this->basePath());
         $normalizedCandidate = $this->normalizePath($candidatePath);
 
         if ($normalizedBase === '' || str_contains($normalizedCandidate, "\0")) {
@@ -405,6 +476,23 @@ final class JsonFileTemplateStore implements TemplateStore
         $relative = substr($normalizedCandidate, strlen($prefix));
 
         return $relative !== '' && ! str_contains($relative, '..');
+    }
+
+    private function basePath(): string
+    {
+        if ($this->basePathOverride !== null) {
+            return $this->basePathOverride;
+        }
+
+        return $this->normalizeBasePath(self::resolveDefaultBasePath());
+    }
+
+    private function normalizeBasePath(string $path): string
+    {
+        $normalized = $this->normalizePath($path);
+        $real = @realpath($normalized);
+
+        return rtrim($real !== false ? $this->normalizePath($real) : $normalized, '/');
     }
 
     private function normalizePath(string $path): string

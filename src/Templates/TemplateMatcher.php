@@ -47,9 +47,9 @@ final class TemplateMatcher
 
     private const float WEIGHT_STRUCTURE = 0.15;
 
-    private readonly float $autoApplyThreshold;
+    private readonly ?float $autoApplyThresholdOverride;
 
-    private readonly float $suggestThreshold;
+    private readonly ?float $suggestThresholdOverride;
 
     public function __construct(
         private readonly ShiftAligner $aligner = new ShiftAligner,
@@ -57,12 +57,8 @@ final class TemplateMatcher
         ?float $autoApplyThreshold = null,
         ?float $suggestThreshold = null,
     ) {
-        $this->autoApplyThreshold = $this->clampRatio(
-            $autoApplyThreshold ?? self::resolveConfigFloat('ocr.templates.auto_apply_threshold', self::DEFAULT_AUTO_APPLY_THRESHOLD),
-        );
-        $this->suggestThreshold = $this->clampRatio(
-            $suggestThreshold ?? self::resolveConfigFloat('ocr.templates.suggest_threshold', self::DEFAULT_SUGGEST_THRESHOLD),
-        );
+        $this->autoApplyThresholdOverride = $autoApplyThreshold !== null ? $this->clampRatio($autoApplyThreshold) : null;
+        $this->suggestThresholdOverride = $suggestThreshold !== null ? $this->clampRatio($suggestThreshold) : null;
     }
 
     /**
@@ -86,6 +82,10 @@ final class TemplateMatcher
             $resolvedDocHashes = $this->visualHasher->hashFile($documentImagePath);
         }
 
+        $autoApplyThreshold = $this->autoApplyThreshold();
+        $suggestThreshold = $this->suggestThreshold();
+        $pageCache = $this->buildPageCache($result);
+
         /** @var list<array{candidate: TemplateCandidateScore, template: OcrTemplateData, shift: ShiftVector, requiredFailed: bool}> $scored */
         $scored = [];
 
@@ -94,7 +94,7 @@ final class TemplateMatcher
                 continue;
             }
 
-            $evaluation = $this->evaluateTemplate($result, $template, $resolvedDocHashes);
+            $evaluation = $this->evaluateTemplate($result, $template, $resolvedDocHashes, $pageCache, $autoApplyThreshold);
             $scored[] = $evaluation;
         }
 
@@ -130,7 +130,7 @@ final class TemplateMatcher
         if (
             ! $bestCandidate->negativeAnchorTriggered
             && ! $best['requiredFailed']
-            && $bestCandidate->score >= $this->autoApplyThreshold
+            && $bestCandidate->score >= $autoApplyThreshold
         ) {
             $matchResult = new TemplateMatchResult(
                 decision: 'auto_applied',
@@ -140,7 +140,7 @@ final class TemplateMatcher
                 shift: $best['shift'],
                 candidates: $candidates,
             );
-        } elseif (! $bestCandidate->negativeAnchorTriggered && $bestCandidate->score >= $this->suggestThreshold) {
+        } elseif (! $bestCandidate->negativeAnchorTriggered && $bestCandidate->score >= $suggestThreshold) {
             $matchResult = new TemplateMatchResult(
                 decision: 'suggested',
                 appliedTemplateId: null,
@@ -183,7 +183,13 @@ final class TemplateMatcher
      */
     public function shiftForTemplate(OcrResult $result, OcrTemplateData $template): ShiftVector
     {
-        return $this->evaluateTemplate($result, $template, null)['shift'];
+        return $this->evaluateTemplate(
+            $result,
+            $template,
+            null,
+            $this->buildPageCache($result),
+            $this->autoApplyThreshold(),
+        )['shift'];
     }
 
     /**
@@ -198,47 +204,113 @@ final class TemplateMatcher
         OcrPageResult $page,
         ?BoundingBox $expectedBbox = null,
     ): ?array {
+        return $this->findBestTextSpanIndexed(
+            $needle,
+            $this->buildPageIndex($page),
+            $expectedBbox,
+            0.0,
+        );
+    }
+
+    /**
+     * @param  array{
+     *     lines: list<array{
+     *         entries: list<array{word: OcrWord, lower: string, len: int}>,
+     *         prefixLen: list<int>,
+     *         prefixNonEmpty: list<int>
+     *     }>,
+     *     fallbackLines: list<array{text: string, normalized: string, len: int, bbox: BoundingBox, words: list<OcrWord>}>
+     * }  $pageIndex
+     * @return array{text: string, bbox: BoundingBox, similarity: float, words: list<OcrWord>}|null
+     */
+    private function findBestTextSpanIndexed(
+        string $needle,
+        array $pageIndex,
+        ?BoundingBox $expectedBbox,
+        float $minSimilarity,
+    ): ?array {
         $normalizedNeedle = $this->normalizeForComparison($needle);
         if ($normalizedNeedle === '') {
             return null;
         }
 
-        $needleTokens = explode(' ', $normalizedNeedle);
-        $needleCount = count($needleTokens);
-        $lines = $this->extractLinesAsWordLists($page);
+        $needleLen = strlen($normalizedNeedle);
+        $needleCount = count(explode(' ', $normalizedNeedle));
+        $maxBonus = $expectedBbox !== null ? 0.02 : 0.0;
 
         $best = null;
         $bestRank = -1.0;
 
-        foreach ($lines as $lineWords) {
-            $lineLength = count($lineWords);
+        foreach ($pageIndex['lines'] as $line) {
+            $entries = $line['entries'];
+            $lineLength = count($entries);
             if ($lineLength === 0) {
                 continue;
             }
 
+            $prefixLen = $line['prefixLen'];
+            $prefixNonEmpty = $line['prefixNonEmpty'];
             $minWindow = max(1, $needleCount - 1);
             $maxWindow = min($lineLength, $needleCount + 2);
 
             for ($window = $minWindow; $window <= $maxWindow; $window++) {
-                if ($window > $lineLength) {
-                    continue;
-                }
+                $maxStart = $lineLength - $window;
 
-                for ($start = 0; $start <= $lineLength - $window; $start++) {
-                    $slice = array_slice($lineWords, $start, $window);
-                    $candidateText = implode(' ', array_map(static fn (OcrWord $w): string => $w->text, $slice));
-                    $normalizedCandidate = $this->normalizeForComparison($candidateText);
+                for ($start = 0; $start <= $maxStart; $start++) {
+                    $end = $start + $window;
+                    $nonEmptyCount = $prefixNonEmpty[$end] - $prefixNonEmpty[$start];
+                    if ($nonEmptyCount === 0) {
+                        continue;
+                    }
 
+                    $requiredSimilarity = $minSimilarity;
+                    if ($bestRank >= 0.0) {
+                        $requiredSimilarity = max($requiredSimilarity, $bestRank - $maxBonus);
+                    }
+
+                    // Lower-length bound: outer punctuation trimming can only shrink $candLen further.
+                    $rawSpanLen = ($prefixLen[$end] - $prefixLen[$start]) + ($nonEmptyCount - 1);
+                    if ($requiredSimilarity > 0.0 && $rawSpanLen < $needleLen) {
+                        $rawUpperBound = (2.0 * $rawSpanLen) / ($needleLen + $rawSpanLen);
+                        if ($rawUpperBound + 1e-6 < $requiredSimilarity) {
+                            continue;
+                        }
+                    }
+
+                    $joined = '';
+                    for ($idx = $start; $idx < $end; $idx++) {
+                        $token = $entries[$idx]['lower'];
+                        if ($token === '') {
+                            continue;
+                        }
+
+                        $joined = $joined === '' ? $token : $joined.' '.$token;
+                    }
+
+                    $normalizedCandidate = trim($joined, ":;., \t\n\r");
                     if ($normalizedCandidate === '') {
                         continue;
                     }
 
+                    $candLen = strlen($normalizedCandidate);
+                    if ($requiredSimilarity > 0.0 && $normalizedCandidate !== $normalizedNeedle) {
+                        $upperBound = (2.0 * min($needleLen, $candLen)) / ($needleLen + $candLen);
+                        if ($upperBound + 1e-6 < $requiredSimilarity) {
+                            continue;
+                        }
+                    }
+
                     $similarity = $this->stringSimilarity($normalizedNeedle, $normalizedCandidate);
-                    if ($similarity <= 0.0) {
+                    if ($similarity <= 0.0 || $similarity < $minSimilarity) {
                         continue;
                     }
 
-                    $bbox = $this->unionWordBoxes($slice);
+                    $words = [];
+                    for ($idx = $start; $idx < $end; $idx++) {
+                        $words[] = $entries[$idx]['word'];
+                    }
+
+                    $bbox = $this->unionWordBoxes($words);
                     $rank = $similarity;
 
                     if ($expectedBbox !== null) {
@@ -253,10 +325,10 @@ final class TemplateMatcher
                     if ($rank > $bestRank) {
                         $bestRank = $rank;
                         $best = [
-                            'text' => $candidateText,
+                            'text' => implode(' ', array_map(static fn (OcrWord $w): string => $w->text, $words)),
                             'bbox' => $bbox,
                             'similarity' => $similarity,
-                            'words' => $slice,
+                            'words' => $words,
                         ];
                     }
                 }
@@ -264,23 +336,32 @@ final class TemplateMatcher
         }
 
         // Fallback check against line text when a page carries line strings without word entries.
-        if ($best === null && $page->lines !== []) {
-            foreach ($page->lines as $line) {
-                $normalizedLine = $this->normalizeForComparison($line->text);
-                if ($normalizedLine === '') {
+        if ($best === null && $pageIndex['fallbackLines'] !== []) {
+            foreach ($pageIndex['fallbackLines'] as $line) {
+                if (str_contains($line['normalized'], $normalizedNeedle)) {
+                    $similarity = 1.0;
+                } else {
+                    $requiredSimilarity = $best !== null ? max($minSimilarity, $best['similarity']) : $minSimilarity;
+                    if ($requiredSimilarity > 0.0) {
+                        $upperBound = (2.0 * min($needleLen, $line['len'])) / ($needleLen + $line['len']);
+                        if ($upperBound + 1e-6 < $requiredSimilarity) {
+                            continue;
+                        }
+                    }
+
+                    $similarity = $this->stringSimilarity($normalizedNeedle, $line['normalized']);
+                }
+
+                if ($similarity < $minSimilarity) {
                     continue;
                 }
 
-                $similarity = str_contains($normalizedLine, $normalizedNeedle)
-                    ? 1.0
-                    : $this->stringSimilarity($normalizedNeedle, $normalizedLine);
-
                 if ($best === null || $similarity > $best['similarity']) {
                     $best = [
-                        'text' => $line->text,
-                        'bbox' => $line->bbox,
+                        'text' => $line['text'],
+                        'bbox' => $line['bbox'],
                         'similarity' => $similarity,
-                        'words' => $line->words,
+                        'words' => $line['words'],
                     ];
                 }
             }
@@ -323,12 +404,22 @@ final class TemplateMatcher
 
     /**
      * @param  array<string, mixed>|null  $documentVisualHashes
+     * @param  array<int, array{
+     *     lines: list<array{
+     *         entries: list<array{word: OcrWord, lower: string, len: int}>,
+     *         prefixLen: list<int>,
+     *         prefixNonEmpty: list<int>
+     *     }>,
+     *     fallbackLines: list<array{text: string, normalized: string, len: int, bbox: BoundingBox, words: list<OcrWord>}>
+     * }>  $pageCache
      * @return array{candidate: TemplateCandidateScore, template: OcrTemplateData, shift: ShiftVector, requiredFailed: bool}
      */
     private function evaluateTemplate(
         OcrResult $result,
         OcrTemplateData $template,
         ?array $documentVisualHashes,
+        array $pageCache,
+        float $autoApplyThreshold,
     ): array {
         $templateId = $template->id !== null && $template->id !== '' ? $template->id : $template->slug;
         $zones = $this->extractZones($template);
@@ -364,7 +455,8 @@ final class TemplateMatcher
                 : null;
 
             foreach ($targetPages as $page) {
-                $span = $this->findBestTextSpan($anchorText, $page, $expectedBbox);
+                $pageIndex = $pageCache[spl_object_id($page)] ?? $this->buildPageIndex($page);
+                $span = $this->findBestTextSpanIndexed($anchorText, $pageIndex, $expectedBbox, $tolerance);
                 if ($span !== null && $span['similarity'] >= $tolerance) {
                     $label = is_string($negativeZone['label'] ?? null) && $negativeZone['label'] !== ''
                         ? $negativeZone['label']
@@ -422,7 +514,8 @@ final class TemplateMatcher
 
             $bestSpan = null;
             foreach ($targetPages as $page) {
-                $span = $this->findBestTextSpan($anchorText, $page, $expectedBbox);
+                $pageIndex = $pageCache[spl_object_id($page)] ?? $this->buildPageIndex($page);
+                $span = $this->findBestTextSpanIndexed($anchorText, $pageIndex, $expectedBbox, $tolerance);
                 if ($span !== null && ($bestSpan === null || $span['similarity'] > $bestSpan['similarity'])) {
                     $bestSpan = $span;
                 }
@@ -486,7 +579,7 @@ final class TemplateMatcher
         $finalScore = $activeWeight > 0.0 ? ($weightedScore / $activeWeight) : 0.0;
 
         if ($requiredFailed) {
-            $finalScore = min($finalScore, max(0.0, $this->autoApplyThreshold - 0.01));
+            $finalScore = min($finalScore, max(0.0, $autoApplyThreshold - 0.01));
         }
 
         $finalScore = round($this->clampRatio($finalScore), 4);
@@ -712,6 +805,99 @@ final class TemplateMatcher
         return is_int($raw) || is_float($raw) || is_numeric($raw)
             ? $this->clampRatio((float) $raw)
             : $default;
+    }
+
+    /**
+     * @return array<int, array{
+     *     lines: list<array{
+     *         entries: list<array{word: OcrWord, lower: string, len: int}>,
+     *         prefixLen: list<int>,
+     *         prefixNonEmpty: list<int>
+     *     }>,
+     *     fallbackLines: list<array{text: string, normalized: string, len: int, bbox: BoundingBox, words: list<OcrWord>}>
+     * }>
+     */
+    private function buildPageCache(OcrResult $result): array
+    {
+        $cache = [];
+
+        foreach ($result->pages as $page) {
+            $cache[spl_object_id($page)] = $this->buildPageIndex($page);
+        }
+
+        return $cache;
+    }
+
+    /**
+     * @return array{
+     *     lines: list<array{
+     *         entries: list<array{word: OcrWord, lower: string, len: int}>,
+     *         prefixLen: list<int>,
+     *         prefixNonEmpty: list<int>
+     *     }>,
+     *     fallbackLines: list<array{text: string, normalized: string, len: int, bbox: BoundingBox, words: list<OcrWord>}>
+     * }
+     */
+    private function buildPageIndex(OcrPageResult $page): array
+    {
+        $lines = [];
+
+        foreach ($this->extractLinesAsWordLists($page) as $lineWords) {
+            $entries = [];
+            $prefixLen = [0];
+            $prefixNonEmpty = [0];
+            $accLen = 0;
+            $accNonEmpty = 0;
+
+            foreach ($lineWords as $word) {
+                $lower = mb_strtolower(trim((string) preg_replace('/\s+/u', ' ', $word->text)), 'UTF-8');
+                $len = strlen($lower);
+                $entries[] = ['word' => $word, 'lower' => $lower, 'len' => $len];
+                $accLen += $len;
+                $accNonEmpty += $len > 0 ? 1 : 0;
+                $prefixLen[] = $accLen;
+                $prefixNonEmpty[] = $accNonEmpty;
+            }
+
+            $lines[] = [
+                'entries' => $entries,
+                'prefixLen' => $prefixLen,
+                'prefixNonEmpty' => $prefixNonEmpty,
+            ];
+        }
+
+        $fallbackLines = [];
+        foreach ($page->lines as $line) {
+            $normalizedLine = $this->normalizeForComparison($line->text);
+            if ($normalizedLine === '') {
+                continue;
+            }
+
+            $fallbackLines[] = [
+                'text' => $line->text,
+                'normalized' => $normalizedLine,
+                'len' => strlen($normalizedLine),
+                'bbox' => $line->bbox,
+                'words' => $line->words,
+            ];
+        }
+
+        return [
+            'lines' => $lines,
+            'fallbackLines' => $fallbackLines,
+        ];
+    }
+
+    private function autoApplyThreshold(): float
+    {
+        return $this->autoApplyThresholdOverride
+            ?? $this->clampRatio(self::resolveConfigFloat('ocr.templates.auto_apply_threshold', self::DEFAULT_AUTO_APPLY_THRESHOLD));
+    }
+
+    private function suggestThreshold(): float
+    {
+        return $this->suggestThresholdOverride
+            ?? $this->clampRatio(self::resolveConfigFloat('ocr.templates.suggest_threshold', self::DEFAULT_SUGGEST_THRESHOLD));
     }
 
     private function clampRatio(float $value): float
