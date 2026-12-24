@@ -20,9 +20,12 @@ Route::delete('/records/{invoice}', [DemoRecordsController::class, 'destroy'])->
 Route::get('/batch', [DemoBatchController::class, 'index'])->name('demo.batch');
 Route::post('/demo/batches/seed-sample', [DemoBatchController::class, 'seedSample'])->name('demo.batches.seed-sample');
 Route::get('/playground', [DemoPlaygroundController::class, 'index'])->name('demo.playground');
-Route::post('/demo/playground/debug-match', [DemoPlaygroundController::class, 'debugMatch'])->name('demo.playground.debug-match');
+Route::post('/demo/playground/debug-match', [DemoPlaygroundController::class, 'debugMatch'])
+    ->middleware(['auth', 'throttle:ocr'])
+    ->name('demo.playground.debug-match');
 Route::get('/audit-logs', [DemoWorkspaceController::class, 'auditLogs'])->name('demo.audit-logs');
 
+// Demo-specific safe preview wrappers (strip raw tokens; dry-run pattern learning).
 Route::prefix('playground')
     ->name('demo.playground.')
     ->middleware('auth')

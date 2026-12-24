@@ -9,6 +9,8 @@ return [
 
     'auto_auth_email' => env('DEMO_AUTO_AUTH_EMAIL', 'demo@anagnosis.test'),
 
+    'debug_inspector' => env('DEMO_DEBUG_INSPECTOR') !== null ? (bool) env('DEMO_DEBUG_INSPECTOR') : null,
+
     'samples' => [
         [
             'id' => '01-clean-receipt',

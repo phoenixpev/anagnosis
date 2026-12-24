@@ -576,8 +576,16 @@ class DemoPlaygroundController extends Controller
             }
         }
 
+        $fields = [];
+        foreach ($schema['fields'] as $field) {
+            $fieldKey = is_string($field['key'] ?? null) ? $field['key'] : '';
+            $field['rules'] = $fieldRules[$fieldKey] ?? [];
+            $fields[] = $field;
+        }
+
         return [
             ...$schema,
+            'fields' => $fields,
             'model_name' => $modelClass !== null ? class_basename($modelClass) : null,
             'can_create' => $target->isAuthorized($request->user(), null, 'create'),
             'rules' => $targetRules,
@@ -1021,6 +1029,10 @@ class DemoPlaygroundController extends Controller
 
     private function isDebugInspectorEnabled(): bool
     {
+        if (app()->isProduction() && ! app()->hasDebugModeEnabled()) {
+            return false;
+        }
+
         $configured = config('demo.debug_inspector');
         if (is_bool($configured)) {
             return $configured;

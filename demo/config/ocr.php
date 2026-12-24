@@ -50,6 +50,8 @@ return [
         'tesseract' => [
             'binary' => env('TESSERACT_BINARY'),
             'tessdata_dir' => env('TESSDATA_DIR'),
+            'user_words_path' => env('TESSERACT_USER_WORDS_PATH') ?: null,
+            'user_patterns_path' => env('TESSERACT_USER_PATTERNS_PATH') ?: null,
             'languages' => ['eng'],
             'oem' => 3,
             'psm' => 3,
@@ -68,6 +70,7 @@ return [
         'browser_wasm' => [
             'enabled' => true,
             'allow_zero_server_image_mode' => true,
+            'zero_server_image_default' => false,
         ],
         'remote_http' => [
             'endpoint' => env('OCR_REMOTE_ENDPOINT'),
@@ -84,6 +87,9 @@ return [
         ],
         'apple_vision' => [
             'binary' => env('OCR_APPLE_VISION_BINARY'),
+        ],
+        'barcode' => [
+            'zbarimg_binary' => env('ZBARIMG_BINARY') ?: null,
         ],
         'fixture' => [
             'fixtures_path' => env('OCR_FIXTURES_PATH', resource_path('ocr-fixtures')),
@@ -121,6 +127,11 @@ return [
     'ai' => [
         'default' => env('OCR_AI_PROVIDER') ?: null,
         'fallback' => env('OCR_AI_FALLBACK_PROVIDER') ?: null,
+        'allowed_providers' => null,
+        'circuit_breaker' => [
+            'failure_threshold' => 5,
+            'cooldown_seconds' => 60,
+        ],
         'allow_freeform_prompts' => true,
         'allow_image_context' => false,
         'privacy_policy_url' => env('OCR_PRIVACY_POLICY_URL') ?: null,
