@@ -62,7 +62,7 @@ const emit = defineEmits<{
   'dewarp-apply': [
     payload: {
       page: number;
-      mode: 'auto_book' | 'perspective';
+      mode: 'auto_flatten' | 'auto_book' | 'perspective';
       quad: QuadPoints | null;
       profile: OcrProfile;
     },
@@ -955,11 +955,11 @@ function resetDewarpQuad(): void {
   liveAnnouncement.value = 'Perspective corners reset.';
 }
 
-function emitAutoBookDewarp(): void {
+function emitAutoFlattenDewarp(): void {
   const page = currentPage.value?.page_number ?? currentPageNumber.value;
   emit('dewarp-apply', {
     page,
-    mode: 'auto_book',
+    mode: 'auto_flatten',
     quad: null,
     profile: 'book_page',
   });
@@ -1456,9 +1456,9 @@ function zoomFit(): void {
                   type="button"
                   class="ocr-btn ocr-btn-sm ocr-focus-ring"
                   :disabled="isDewarping"
-                  @click="emitAutoBookDewarp"
+                  @click="emitAutoFlattenDewarp"
                 >
-                  {{ t.viewer.dewarp_auto_book }}
+                  {{ t.viewer.dewarp_auto_flatten }}
                 </button>
                 <button
                   type="button"
