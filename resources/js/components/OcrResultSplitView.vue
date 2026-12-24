@@ -3,12 +3,15 @@ import { computed, nextTick, onBeforeUnmount, shallowRef, useId, useTemplateRef,
 import type {
   BoundingBox,
   ExportFormat,
+  OcrFontFamily,
+  OcrLine,
   OcrPageResult,
   OcrWarning,
   OcrWord,
+  Point2D,
   ScanResponse,
 } from '../types';
-import { clampBbox } from '../utils/geometry';
+import { clamp, clampBbox } from '../utils/geometry';
 import { resolveTranslations } from '../utils/i18n';
 import type { PartialOcrTranslations } from '../utils/i18n';
 
@@ -20,6 +23,9 @@ const {
   activePage = 1,
   activeFieldBbox = null,
   errorBboxes = [],
+  lineStripMode = false,
+  fontFamily = 'default',
+  showMinimap = false,
   translations = null,
 } = defineProps<{
   scan: ScanResponse | null;
@@ -29,13 +35,20 @@ const {
   activePage?: number;
   activeFieldBbox?: BoundingBox | null;
   errorBboxes?: readonly BoundingBox[];
+  lineStripMode?: boolean;
+  fontFamily?: OcrFontFamily;
+  showMinimap?: boolean;
   translations?: PartialOcrTranslations | null;
 }>();
 
 const emit = defineEmits<{
   'update:text': [text: string];
   'update:activePage': [page: number];
+  'update:lineStripMode': [enabled: boolean];
+  'update:fontFamily': [font: OcrFontFamily];
+  'update:showMinimap': [enabled: boolean];
   'word-click': [word: OcrWord, event: MouseEvent | KeyboardEvent];
+  'reocr-region': [payload: { page: number; bbox: BoundingBox }];
   'save-as-template': [];
   export: [format: ExportFormat];
 }>();
@@ -47,10 +60,12 @@ const editorTabId = useId();
 const syncTabId = useId();
 const editorPanelId = useId();
 const syncPanelId = useId();
+const fontSelectId = useId();
 const exportContainerRef = useTemplateRef<HTMLElement>('exportContainerEl');
 const exportTriggerRef = useTemplateRef<HTMLButtonElement>('exportTriggerEl');
 const editorTabRef = useTemplateRef<HTMLButtonElement>('editorTabEl');
 const syncTabRef = useTemplateRef<HTMLButtonElement>('syncTabEl');
+const pageCanvasRef = useTemplateRef<HTMLElement>('pageCanvasEl');
 const wordButtonRefs = new Map<number, HTMLButtonElement>();
 const syncChipRefs = new Map<number, HTMLButtonElement>();
 const exportItemRefs = new Map<number, HTMLButtonElement>();
@@ -65,6 +80,13 @@ const zoomPercent = shallowRef<number>(100);
 const selectedWordIndex = shallowRef<number | null>(null);
 const rightPaneMode = shallowRef<'editor' | 'sync'>('editor');
 const exportMenuOpen = shallowRef<boolean>(false);
+const localLineStripMode = shallowRef<boolean>(lineStripMode);
+const localFontFamily = shallowRef<OcrFontFamily>(fontFamily);
+const localShowMinimap = shallowRef<boolean>(showMinimap);
+const reocrMode = shallowRef<boolean>(false);
+const reocrDraftRect = shallowRef<BoundingBox | null>(null);
+const liveAnnouncement = shallowRef<string>('');
+let reocrStart: Point2D | null = null;
 
 const EXPORT_FORMATS: ReadonlyArray<{ format: ExportFormat; label: string }> = [
   { format: 'txt', label: 'Plain Text (.txt)' },
@@ -104,6 +126,27 @@ watch(
   },
 );
 
+watch(
+  () => lineStripMode,
+  (next) => {
+    localLineStripMode.value = next;
+  },
+);
+
+watch(
+  () => fontFamily,
+  (next) => {
+    localFontFamily.value = next;
+  },
+);
+
+watch(
+  () => showMinimap,
+  (next) => {
+    localShowMinimap.value = next;
+  },
+);
+
 const pages = computed<readonly OcrPageResult[]>(() => scan?.result?.pages ?? []);
 
 const currentPage = computed<OcrPageResult | null>(() => {
@@ -119,6 +162,19 @@ const currentPage = computed<OcrPageResult | null>(() => {
 });
 
 const currentWords = computed<readonly OcrWord[]>(() => currentPage.value?.words ?? []);
+const currentLines = computed<readonly OcrLine[]>(() => currentPage.value?.lines ?? []);
+const selectedWord = computed<OcrWord | null>(() => {
+  const idx = selectedWordIndex.value;
+  if (idx === null) {
+    return null;
+  }
+  return currentWords.value[idx] ?? null;
+});
+const fontFamilyClass = computed<string>(() => {
+  if (localFontFamily.value === 'mono') return 'ocr-font-mono';
+  if (localFontFamily.value === 'dyslexic') return 'ocr-font-dyslexic';
+  return 'ocr-font-default';
+});
 const rovingWordIndex = computed<number>(() => {
   const total = currentWords.value.length;
   if (total === 0) {
@@ -452,8 +508,135 @@ watch(exportMenuOpen, (isOpen) => {
   }
 });
 
+function stopReocrPointerTracking(): void {
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('pointermove', onReocrPointerMove);
+    window.removeEventListener('pointerup', onReocrPointerUp);
+    window.removeEventListener('pointercancel', onReocrPointerUp);
+  }
+}
+
+function pointerToCanvasNormalized(event: PointerEvent): Point2D {
+  const canvas = pageCanvasRef.value;
+  if (canvas === null) {
+    return { x: 0, y: 0 };
+  }
+  const rect = canvas.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) {
+    return { x: 0, y: 0 };
+  }
+  return {
+    x: clamp((event.clientX - rect.left) / rect.width, 0, 1),
+    y: clamp((event.clientY - rect.top) / rect.height, 0, 1),
+  };
+}
+
+function onCanvasPointerDown(event: PointerEvent): void {
+  if (!reocrMode.value || event.button !== 0) {
+    return;
+  }
+  event.preventDefault();
+  reocrStart = pointerToCanvasNormalized(event);
+  reocrDraftRect.value = { x: reocrStart.x, y: reocrStart.y, w: 0, h: 0 };
+  if (typeof window !== 'undefined') {
+    window.addEventListener('pointermove', onReocrPointerMove);
+    window.addEventListener('pointerup', onReocrPointerUp);
+    window.addEventListener('pointercancel', onReocrPointerUp);
+  }
+}
+
+function onReocrPointerMove(event: PointerEvent): void {
+  if (reocrStart === null) {
+    return;
+  }
+  const pt = pointerToCanvasNormalized(event);
+  const x1 = Math.min(reocrStart.x, pt.x);
+  const y1 = Math.min(reocrStart.y, pt.y);
+  const x2 = Math.max(reocrStart.x, pt.x);
+  const y2 = Math.max(reocrStart.y, pt.y);
+  reocrDraftRect.value = clampBbox({ x: x1, y: y1, w: x2 - x1, h: y2 - y1 });
+}
+
+function onReocrPointerUp(): void {
+  const rect = reocrDraftRect.value;
+  reocrStart = null;
+  reocrDraftRect.value = null;
+  stopReocrPointerTracking();
+  if (rect !== null && rect.w >= 0.015 && rect.h >= 0.012) {
+    emit('reocr-region', {
+      page: currentPage.value?.page_number ?? currentPageNumber.value,
+      bbox: clampBbox(rect),
+    });
+    liveAnnouncement.value = `Requested region re-OCR on page ${currentPage.value?.page_number ?? currentPageNumber.value}.`;
+  }
+}
+
+function toggleLineStripMode(): void {
+  const next = !localLineStripMode.value;
+  localLineStripMode.value = next;
+  emit('update:lineStripMode', next);
+  liveAnnouncement.value = next ? 'Line strip mode enabled.' : 'Line strip mode disabled.';
+}
+
+function toggleMinimap(): void {
+  const next = !localShowMinimap.value;
+  localShowMinimap.value = next;
+  emit('update:showMinimap', next);
+  liveAnnouncement.value = next ? 'Page overview minimap shown.' : 'Page overview minimap hidden.';
+}
+
+function onFontFamilyChange(event: Event): void {
+  const target = event.target;
+  if (!(target instanceof HTMLSelectElement)) {
+    return;
+  }
+  const next = target.value as OcrFontFamily;
+  localFontFamily.value = next;
+  emit('update:fontFamily', next);
+  liveAnnouncement.value = `Reading font changed to ${next}.`;
+}
+
+function toggleReocrMode(): void {
+  reocrMode.value = !reocrMode.value;
+  if (!reocrMode.value) {
+    reocrStart = null;
+    reocrDraftRect.value = null;
+    stopReocrPointerTracking();
+  }
+  liveAnnouncement.value = reocrMode.value
+    ? t.value.viewer.reocr_hint
+    : 'Region re-OCR selection mode disabled.';
+}
+
+function triggerSelectedWordReocr(): void {
+  const word = selectedWord.value;
+  if (word === null) {
+    return;
+  }
+  emit('reocr-region', {
+    page: currentPage.value?.page_number ?? currentPageNumber.value,
+    bbox: clampBbox(word.bbox),
+  });
+  liveAnnouncement.value = `Requested re-OCR for "${word.text}".`;
+}
+
+function triggerLineReocr(line: OcrLine): void {
+  emit('reocr-region', {
+    page: currentPage.value?.page_number ?? currentPageNumber.value,
+    bbox: clampBbox(line.bbox),
+  });
+  liveAnnouncement.value = `Requested re-OCR for line on page ${currentPage.value?.page_number ?? currentPageNumber.value}.`;
+}
+
+function selectPaneTab(mode: 'editor' | 'sync'): void {
+  localLineStripMode.value = false;
+  emit('update:lineStripMode', false);
+  rightPaneMode.value = mode;
+}
+
 onBeforeUnmount(() => {
   detachMenuListeners();
+  stopReocrPointerTracking();
 });
 
 function handleExport(format: ExportFormat): void {
@@ -557,6 +740,61 @@ function zoomFit(): void {
             Heatmap
           </button>
 
+          <button
+            type="button"
+            class="ocr-btn ocr-btn-sm ocr-focus-ring"
+            :class="{ 'ocr-btn-active': localLineStripMode }"
+            :aria-pressed="localLineStripMode"
+            @click="toggleLineStripMode"
+          >
+            {{ t.viewer.line_strips }}
+          </button>
+
+          <button
+            type="button"
+            class="ocr-btn ocr-btn-sm ocr-focus-ring"
+            :class="{ 'ocr-btn-active': localShowMinimap }"
+            :aria-pressed="localShowMinimap"
+            @click="toggleMinimap"
+          >
+            {{ t.viewer.minimap }}
+          </button>
+
+          <button
+            type="button"
+            class="ocr-btn ocr-btn-sm ocr-focus-ring"
+            :class="{ 'ocr-btn-active': reocrMode }"
+            :aria-pressed="reocrMode"
+            @click="toggleReocrMode"
+          >
+            {{ t.viewer.reocr_region }}
+          </button>
+
+          <button
+            v-if="selectedWord"
+            type="button"
+            class="ocr-btn ocr-btn-sm ocr-focus-ring"
+            @click="triggerSelectedWordReocr"
+          >
+            {{ t.viewer.reocr_active_word }}
+          </button>
+
+          <div class="ocr-sv-font-control">
+            <label :for="fontSelectId" class="ocr-label ocr-sv-conf-label">
+              {{ t.viewer.font_label }}
+            </label>
+            <select
+              :id="fontSelectId"
+              class="ocr-select ocr-sv-font-select ocr-focus-ring"
+              :value="localFontFamily"
+              @change="onFontFamilyChange"
+            >
+              <option value="default">{{ t.viewer.font_default }}</option>
+              <option value="mono">{{ t.viewer.font_mono }}</option>
+              <option value="dyslexic">{{ t.viewer.font_dyslexic }}</option>
+            </select>
+          </div>
+
           <div class="ocr-sv-conf-control">
             <label :for="confidenceSliderId" class="ocr-label ocr-sv-conf-label ocr-tabular">
               Min {{ Math.round(minConfidence * 100) }}%
@@ -626,6 +864,10 @@ function zoomFit(): void {
         </div>
       </div>
 
+      <p class="ocr-sr-only" aria-live="polite">
+        {{ liveAnnouncement }}
+      </p>
+
       <!-- Heatmap legend -->
       <div v-if="heatmapEnabled" class="ocr-sv-legend">
         <span class="ocr-pill ocr-confidence-high">High ≥ 85% (solid)</span>
@@ -633,11 +875,44 @@ function zoomFit(): void {
         <span class="ocr-pill ocr-confidence-low">Low &lt; 60% (dotted)</span>
       </div>
 
+      <!-- Page overview minimap -->
+      <div
+        v-if="localShowMinimap && pages.length > 0"
+        class="ocr-minimap-rail ocr-sv-minimap"
+        role="region"
+        aria-label="Page overview minimap"
+      >
+        <button
+          v-for="pg in pages"
+          :key="`mini-${pg.page_number}`"
+          type="button"
+          class="ocr-minimap-tile ocr-sv-minimap-tile ocr-focus-ring"
+          :class="{ 'ocr-minimap-tile-active': pg.page_number === currentPageNumber }"
+          :aria-current="pg.page_number === currentPageNumber ? 'page' : undefined"
+          :aria-label="`Jump to page ${pg.page_number} (${Math.round(pg.average_confidence * 100)}% confidence)`"
+          @click="handlePageSelect(pg.page_number)"
+        >
+          <span class="ocr-tabular ocr-sv-minimap-num">{{ pg.page_number }}</span>
+          <span
+            v-if="pg.average_confidence < 0.6"
+            class="ocr-sv-minimap-warn"
+            aria-hidden="true"
+          >!</span>
+          <span class="ocr-tabular ocr-sv-minimap-pct">{{ Math.round(pg.average_confidence * 100) }}%</span>
+        </button>
+      </div>
+
       <!-- Side-by-side split layout -->
       <div class="ocr-sv-grid">
         <!-- Left: image canvas with normalized bbox overlays -->
         <div class="ocr-canvas-stage ocr-sv-canvas-pane">
-          <div class="ocr-sv-page-canvas" :style="pageAspectStyle">
+          <div
+            ref="pageCanvasEl"
+            class="ocr-sv-page-canvas"
+            :class="{ 'ocr-sv-reocr-cursor': reocrMode }"
+            :style="pageAspectStyle"
+            @pointerdown="onCanvasPointerDown"
+          >
             <img
               v-if="currentPreviewUrl"
               :src="currentPreviewUrl"
@@ -682,10 +957,18 @@ function zoomFit(): void {
               :style="bboxStyle(errBox)"
               aria-hidden="true"
             />
+
+            <!-- Region re-OCR draft selection rectangle -->
+            <div
+              v-if="reocrDraftRect"
+              class="ocr-sv-reocr-draft"
+              :style="bboxStyle(reocrDraftRect)"
+              aria-hidden="true"
+            />
           </div>
         </div>
 
-        <!-- Right: editable text & synchronized word panel -->
+        <!-- Right: editable text, synchronized words, or line strips -->
         <div class="ocr-sv-text-pane">
           <div class="ocr-sv-pane-header">
             <div class="ocr-sv-pane-tabs" role="tablist" aria-label="Text view mode">
@@ -695,11 +978,11 @@ function zoomFit(): void {
                 type="button"
                 role="tab"
                 class="ocr-btn ocr-btn-sm ocr-focus-ring"
-                :class="{ 'ocr-btn-active': rightPaneMode === 'editor' }"
-                :aria-selected="rightPaneMode === 'editor'"
+                :class="{ 'ocr-btn-active': !localLineStripMode && rightPaneMode === 'editor' }"
+                :aria-selected="!localLineStripMode && rightPaneMode === 'editor'"
                 :aria-controls="editorPanelId"
-                :tabindex="rightPaneMode === 'editor' ? 0 : -1"
-                @click="rightPaneMode = 'editor'"
+                :tabindex="!localLineStripMode && rightPaneMode === 'editor' ? 0 : -1"
+                @click="selectPaneTab('editor')"
                 @keydown="onTabKeydown('editor', $event)"
               >
                 {{ editable ? 'Editable text' : 'Extracted text' }}
@@ -710,11 +993,11 @@ function zoomFit(): void {
                 type="button"
                 role="tab"
                 class="ocr-btn ocr-btn-sm ocr-focus-ring"
-                :class="{ 'ocr-btn-active': rightPaneMode === 'sync' }"
-                :aria-selected="rightPaneMode === 'sync'"
+                :class="{ 'ocr-btn-active': !localLineStripMode && rightPaneMode === 'sync' }"
+                :aria-selected="!localLineStripMode && rightPaneMode === 'sync'"
                 :aria-controls="syncPanelId"
-                :tabindex="rightPaneMode === 'sync' ? 0 : -1"
-                @click="rightPaneMode = 'sync'"
+                :tabindex="!localLineStripMode && rightPaneMode === 'sync' ? 0 : -1"
+                @click="selectPaneTab('sync')"
                 @keydown="onTabKeydown('sync', $event)"
               >
                 Word sync ({{ currentWords.length }})
@@ -723,7 +1006,60 @@ function zoomFit(): void {
           </div>
 
           <div
-            v-if="rightPaneMode === 'editor'"
+            v-if="localLineStripMode"
+            class="ocr-sv-panel-scroll ocr-focus-ring"
+            role="region"
+            aria-label="Line strip inspection"
+            tabindex="0"
+          >
+            <p v-if="currentLines.length === 0" class="ocr-sv-empty-sub ocr-muted ocr-sv-strip-empty">
+              No recognized lines on this page.
+            </p>
+            <ol v-else class="ocr-sv-linestrips">
+              <li
+                v-for="(line, lIdx) in currentLines"
+                :key="`line-${currentPageNumber}-${lIdx}`"
+                class="ocr-linestrip-row ocr-sv-linestrip-item"
+              >
+                <div class="ocr-sv-linestrip-meta">
+                  <span class="ocr-pill ocr-surface-subtle ocr-tabular">L{{ lIdx + 1 }}</span>
+                  <span
+                    class="ocr-pill ocr-tabular"
+                    :class="
+                      line.confidence >= 0.85
+                        ? 'ocr-confidence-high'
+                        : line.confidence >= 0.6
+                          ? 'ocr-confidence-medium'
+                          : 'ocr-confidence-low'
+                    "
+                  >
+                    {{ Math.round(line.confidence * 100) }}%
+                  </span>
+                  <span v-if="line.reading_direction === 'rtl'" class="ocr-pill ocr-surface-subtle">
+                    RTL
+                  </span>
+                  <button
+                    type="button"
+                    class="ocr-btn ocr-btn-sm ocr-focus-ring"
+                    :aria-label="`${t.viewer.reocr_region} line ${lIdx + 1}`"
+                    @click="triggerLineReocr(line)"
+                  >
+                    {{ t.viewer.reocr_region }}
+                  </button>
+                </div>
+                <p
+                  class="ocr-sv-linestrip-text"
+                  :class="fontFamilyClass"
+                  :dir="line.reading_direction === 'rtl' ? 'rtl' : 'ltr'"
+                >
+                  {{ line.text }}
+                </p>
+              </li>
+            </ol>
+          </div>
+
+          <div
+            v-else-if="rightPaneMode === 'editor'"
             :id="editorPanelId"
             role="tabpanel"
             :aria-labelledby="editorTabId"
@@ -735,10 +1071,11 @@ function zoomFit(): void {
               v-if="editable"
               :id="textAreaId"
               class="ocr-textarea ocr-sv-textarea ocr-focus-ring"
+              :class="fontFamilyClass"
               :value="localText"
               @input="onTextInput"
             />
-            <pre v-else class="ocr-sv-readonly-pre">{{ localText }}</pre>
+            <pre v-else class="ocr-sv-readonly-pre" :class="fontFamilyClass">{{ localText }}</pre>
           </div>
 
           <div
@@ -1067,5 +1404,104 @@ function zoomFit(): void {
 .ocr-sv-chip-pct {
   font-size: 0.6875rem;
   opacity: 0.85;
+}
+
+.ocr-sv-font-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+}
+
+.ocr-sv-font-select {
+  width: auto;
+  min-height: 1.75rem;
+  padding: 0.1875rem 0.5rem;
+  font-size: 0.75rem;
+}
+
+.ocr-sv-minimap {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 0.375rem;
+  padding: 0.5rem 0.75rem;
+  overflow-x: auto;
+}
+
+.ocr-sv-minimap-tile {
+  position: relative;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-width: 3.25rem;
+  min-height: 3.5rem;
+  padding: 0.25rem 0.375rem;
+  border-radius: var(--ocr-radius-sm);
+  cursor: pointer;
+}
+
+.ocr-sv-minimap-num {
+  font-size: 0.875rem;
+  font-weight: 700;
+}
+
+.ocr-sv-minimap-pct {
+  font-size: 0.6875rem;
+  color: var(--ocr-text-muted);
+}
+
+.ocr-sv-minimap-warn {
+  position: absolute;
+  top: 0.125rem;
+  right: 0.25rem;
+  font-size: 0.75rem;
+  font-weight: 700;
+  color: var(--ocr-error-fg);
+}
+
+.ocr-sv-reocr-cursor {
+  cursor: crosshair;
+  touch-action: none;
+}
+
+.ocr-sv-reocr-draft {
+  position: absolute;
+  border: 2px dashed var(--ocr-accent);
+  background-color: rgba(29, 78, 216, 0.18);
+  pointer-events: none;
+}
+
+.ocr-sv-strip-empty {
+  padding: 1rem;
+  text-align: center;
+}
+
+.ocr-sv-linestrips {
+  list-style: none;
+  margin: 0;
+  padding: 0.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.ocr-sv-linestrip-item {
+  padding: 0.5rem 0.625rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+}
+
+.ocr-sv-linestrip-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.375rem;
+}
+
+.ocr-sv-linestrip-text {
+  margin: 0;
+  font-size: 0.875rem;
+  word-break: break-word;
 }
 </style>

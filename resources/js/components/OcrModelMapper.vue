@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, useId, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, useId, useTemplateRef, watch } from 'vue';
 import { useOcrMapper } from '../composables/useOcrMapper';
 import type { BindMode } from '../composables/useOcrMapper';
 import type {
@@ -20,6 +20,8 @@ const {
   targetKey,
   existingModel = null,
   updateMode = false,
+  autosave = false,
+  mobileSheetOpen = undefined,
   prefix = DEFAULT_OCR_PREFIX,
   translations = null,
 } = defineProps<{
@@ -27,6 +29,8 @@ const {
   targetKey: string;
   existingModel?: Record<string, unknown> | null;
   updateMode?: boolean;
+  autosave?: boolean;
+  mobileSheetOpen?: boolean;
   prefix?: string;
   translations?: PartialOcrTranslations | null;
 }>();
@@ -34,6 +38,7 @@ const {
 const emit = defineEmits<{
   committed: [result: TargetCommitResponse];
   undone: [];
+  'update:mobileSheetOpen': [open: boolean];
   'save-as-template': [
     mapping: {
       targetKey: string;
@@ -46,6 +51,10 @@ const emit = defineEmits<{
 
 const idPrefix = useId();
 const warningAckId = useId();
+const sheetDialogId = useId();
+const sheetTitleId = useId();
+const sheetTriggerRef = useTemplateRef<HTMLButtonElement>('sheetTriggerEl');
+const sheetDialogRef = useTemplateRef<HTMLElement>('sheetDialogEl');
 const fieldInputRefs = new Map<string, HTMLElement>();
 const searchTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
@@ -68,7 +77,19 @@ const mapper = useOcrMapper(computed(() => targetKey), {
   prefix,
   scanId: computed(() => scan?.scan_id ?? null),
   existingModelId,
+  autosave,
 });
+
+const isMobileViewport = shallowRef<boolean>(false);
+const internalSheetOpen = shallowRef<boolean>(mobileSheetOpen ?? false);
+const sheetAnnouncement = shallowRef<string>('');
+const isSheetOpen = computed<boolean>(() =>
+  mobileSheetOpen !== undefined ? mobileSheetOpen : internalSheetOpen.value,
+);
+let mobileMediaQuery: MediaQueryList | null = null;
+let previousSheetFocus: HTMLElement | null = null;
+let previousSheetOverflow: string | null = null;
+let sheetTrapAttached = false;
 
 const warningsAcknowledged = shallowRef<boolean>(false);
 const errorJumpIndex = shallowRef<number>(0);
@@ -435,6 +456,142 @@ function handleJumpToNextError(): void {
   });
 }
 
+function setSheetOpen(next: boolean): void {
+  internalSheetOpen.value = next;
+  emit('update:mobileSheetOpen', next);
+  sheetAnnouncement.value = next ? 'Mapper drawer opened.' : 'Mapper drawer closed.';
+}
+
+function getSheetFocusables(): HTMLElement[] {
+  const container = sheetDialogRef.value;
+  if (container === null) {
+    return [];
+  }
+  const selector = [
+    'a[href]',
+    'button:not([disabled])',
+    'input:not([disabled])',
+    'select:not([disabled])',
+    'textarea:not([disabled])',
+    '[tabindex]:not([tabindex="-1"])',
+  ].join(', ');
+  return Array.from(container.querySelectorAll<HTMLElement>(selector)).filter(
+    (el) => !el.hasAttribute('hidden') && el.getAttribute('aria-hidden') !== 'true',
+  );
+}
+
+function onSheetKeydown(event: KeyboardEvent): void {
+  if (!isMobileViewport.value || !isSheetOpen.value) {
+    return;
+  }
+
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    event.stopPropagation();
+    setSheetOpen(false);
+    return;
+  }
+
+  if (event.key === 'Tab') {
+    const focusables = getSheetFocusables();
+    if (focusables.length === 0) {
+      event.preventDefault();
+      sheetDialogRef.value?.focus();
+      return;
+    }
+
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = document.activeElement as HTMLElement | null;
+
+    if (event.shiftKey) {
+      if (
+        active === first ||
+        active === sheetDialogRef.value ||
+        active === null ||
+        !sheetDialogRef.value?.contains(active)
+      ) {
+        event.preventDefault();
+        last?.focus();
+      }
+      return;
+    }
+
+    if (active === last || active === null || !sheetDialogRef.value?.contains(active)) {
+      event.preventDefault();
+      first?.focus();
+    }
+  }
+}
+
+function attachSheetTrap(): void {
+  if (typeof document === 'undefined') {
+    return;
+  }
+  if (!sheetTrapAttached) {
+    document.addEventListener('keydown', onSheetKeydown, true);
+    sheetTrapAttached = true;
+  }
+  if (previousSheetOverflow === null) {
+    previousSheetOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+  }
+}
+
+function detachSheetTrap(restoreFocus: boolean): void {
+  if (typeof document === 'undefined') {
+    return;
+  }
+  if (sheetTrapAttached) {
+    document.removeEventListener('keydown', onSheetKeydown, true);
+    sheetTrapAttached = false;
+  }
+  if (previousSheetOverflow !== null) {
+    document.body.style.overflow = previousSheetOverflow;
+    previousSheetOverflow = null;
+  }
+  if (restoreFocus) {
+    const target = previousSheetFocus ?? sheetTriggerRef.value;
+    previousSheetFocus = null;
+    if (target !== null && target.isConnected) {
+      target.focus();
+    }
+  }
+}
+
+function onViewportChange(event: MediaQueryListEvent): void {
+  isMobileViewport.value = event.matches;
+}
+
+watch(
+  () => mobileSheetOpen,
+  (next) => {
+    if (next !== undefined) {
+      internalSheetOpen.value = next;
+    }
+  },
+);
+
+watch(
+  [isMobileViewport, isSheetOpen],
+  ([mobile, open], prev) => {
+    const wasActive = prev !== undefined && prev[0] && prev[1];
+    const nowActive = mobile && open;
+    if (nowActive && !wasActive) {
+      previousSheetFocus =
+        typeof document !== 'undefined'
+          ? (document.activeElement as HTMLElement | null)
+          : null;
+      attachSheetTrap();
+      void nextTick(() => {
+        sheetDialogRef.value?.focus();
+      });
+    } else if (!nowActive && wasActive) {
+      detachSheetTrap(true);
+    }
+  },
+);
+
 function onGlobalKeydown(event: KeyboardEvent): void {
   if (event.altKey && event.key.toLowerCase() === 'n' && errorEntries.value.length > 0) {
     event.preventDefault();
@@ -446,12 +603,24 @@ onMounted(() => {
   if (typeof document !== 'undefined') {
     document.addEventListener('keydown', onGlobalKeydown);
   }
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    mobileMediaQuery = window.matchMedia('(max-width: 767px)');
+    isMobileViewport.value = mobileMediaQuery.matches;
+    if (typeof mobileMediaQuery.addEventListener === 'function') {
+      mobileMediaQuery.addEventListener('change', onViewportChange);
+    }
+  }
 });
 
 onBeforeUnmount(() => {
   if (typeof document !== 'undefined') {
     document.removeEventListener('keydown', onGlobalKeydown);
   }
+  if (mobileMediaQuery !== null && typeof mobileMediaQuery.removeEventListener === 'function') {
+    mobileMediaQuery.removeEventListener('change', onViewportChange);
+    mobileMediaQuery = null;
+  }
+  detachSheetTrap(false);
   for (const timer of searchTimers.values()) {
     clearTimeout(timer);
   }
@@ -612,35 +781,117 @@ function bindWord(word: OcrWord, mode: BindMode = 'replace', page = 1): void {
   void mapper.validateField(active);
 }
 
+async function handleRestoreDraft(): Promise<void> {
+  const restored = await mapper.restoreDraft();
+  if (restored) {
+    sheetAnnouncement.value = 'Draft restored.';
+    void mapper.validateAll();
+  }
+}
+
+async function handleDiscardDraft(): Promise<void> {
+  await mapper.clearDraft();
+  sheetAnnouncement.value = 'Draft discarded.';
+}
+
 defineExpose({
   bindWord,
   validateAll: () => mapper.validateAll(),
   undoCommit: () => handleUndo(),
+  restoreDraft: () => handleRestoreDraft(),
+  clearDraft: () => handleDiscardDraft(),
   getProvenance: () => provenanceCopy(),
 });
 </script>
 
 <template>
   <section class="ocr-root ocr-panel ocr-mapper" aria-label="Model field mapper">
-    <header class="ocr-mapper-header">
-      <div>
-        <h3 class="ocr-mapper-title">
-          {{ schema?.label ?? targetKey }}
-          <span v-if="updateMode" class="ocr-pill ocr-surface-subtle">Update mode</span>
-        </h3>
-        <p v-if="schema?.description" class="ocr-mapper-desc ocr-muted">
-          {{ schema.description }}
-        </p>
-      </div>
+    <p class="ocr-sr-only" aria-live="polite">
+      {{ sheetAnnouncement }}
+    </p>
 
+    <div v-if="isMobileViewport" class="ocr-mapper-sheet-bar">
       <button
+        ref="sheetTriggerEl"
         type="button"
-        class="ocr-btn ocr-btn-sm ocr-focus-ring"
-        @click="handleSaveAsTemplate"
+        class="ocr-btn ocr-btn-primary ocr-btn-sm ocr-focus-ring"
+        :aria-expanded="isSheetOpen"
+        :aria-controls="sheetDialogId"
+        @click="setSheetOpen(!isSheetOpen)"
       >
-        {{ t.actions.save_as_template }}
+        {{ isSheetOpen ? t.mapper.close_sheet : t.mapper.open_sheet }}
       </button>
-    </header>
+    </div>
+
+    <div
+      :class="isMobileViewport && isSheetOpen ? 'ocr-sheet-backdrop' : ''"
+      @click.self="isMobileViewport && isSheetOpen ? setSheetOpen(false) : undefined"
+    >
+      <div
+        v-show="!isMobileViewport || isSheetOpen"
+        :id="sheetDialogId"
+        ref="sheetDialogEl"
+        :role="isMobileViewport && isSheetOpen ? 'dialog' : undefined"
+        :aria-modal="isMobileViewport && isSheetOpen ? 'true' : undefined"
+        :aria-labelledby="isMobileViewport && isSheetOpen ? sheetTitleId : undefined"
+        :tabindex="isMobileViewport && isSheetOpen ? -1 : undefined"
+        :class="isMobileViewport && isSheetOpen ? 'ocr-sheet-panel ocr-focus-ring' : 'ocr-mapper-inline'"
+      >
+        <header class="ocr-mapper-header">
+          <div>
+            <h3 :id="sheetTitleId" class="ocr-mapper-title">
+              {{ schema?.label ?? targetKey }}
+              <span v-if="updateMode" class="ocr-pill ocr-surface-subtle">Update mode</span>
+            </h3>
+            <p v-if="schema?.description" class="ocr-mapper-desc ocr-muted">
+              {{ schema.description }}
+            </p>
+          </div>
+
+          <div class="ocr-mapper-header-actions">
+            <button
+              v-if="isMobileViewport && isSheetOpen"
+              type="button"
+              class="ocr-btn ocr-btn-sm ocr-focus-ring"
+              @click="setSheetOpen(false)"
+            >
+              {{ t.mapper.close_sheet }}
+            </button>
+            <button
+              type="button"
+              class="ocr-btn ocr-btn-sm ocr-focus-ring"
+              @click="handleSaveAsTemplate"
+            >
+              {{ t.actions.save_as_template }}
+            </button>
+          </div>
+        </header>
+
+        <div
+          v-if="autosave && mapper.hasDraft.value"
+          class="ocr-banner ocr-banner-info ocr-mapper-draft-banner"
+          role="status"
+        >
+          <span>{{ t.mapper.draft_available }}</span>
+          <div class="ocr-mapper-header-actions">
+            <button
+              type="button"
+              class="ocr-btn ocr-btn-sm ocr-focus-ring"
+              @click="handleRestoreDraft"
+            >
+              {{ t.mapper.restore_draft }}
+            </button>
+            <button
+              type="button"
+              class="ocr-btn ocr-btn-ghost ocr-btn-sm ocr-focus-ring"
+              @click="handleDiscardDraft"
+            >
+              {{ t.mapper.discard_draft }}
+            </button>
+          </div>
+        </div>
+
+        <div :class="isMobileViewport && isSheetOpen ? 'ocr-sheet-body overscroll-contain' : ''">
 
     <!-- Loading state -->
     <div v-if="mapper.isLoadingSchema.value" class="ocr-mapper-loading" role="status">
@@ -1112,6 +1363,9 @@ defineExpose({
     <p v-else-if="undoStatusMessage" class="ocr-banner ocr-banner-info ocr-mapper-undo-toast" role="status" aria-live="polite">
       {{ undoStatusMessage }}
     </p>
+        </div>
+      </div>
+    </div>
   </section>
 </template>
 
@@ -1403,6 +1657,34 @@ defineExpose({
 
 .ocr-mapper-undo-toast {
   margin: 0 1rem 0.875rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.ocr-mapper-sheet-bar {
+  display: flex;
+  justify-content: flex-end;
+  padding: 0.5rem 0.75rem;
+  background-color: var(--ocr-surface-muted);
+}
+
+.ocr-mapper-inline {
+  display: flex;
+  flex-direction: column;
+}
+
+.ocr-mapper-header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.375rem;
+}
+
+.ocr-mapper-draft-banner {
+  margin: 0.625rem 0.875rem 0;
   display: flex;
   flex-wrap: wrap;
   align-items: center;

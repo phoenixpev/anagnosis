@@ -13,10 +13,12 @@ import {
   ref,
   shallowRef,
   toValue,
+  watch,
 } from 'vue';
 import type { ComputedRef, DeepReadonly, MaybeRef, Ref } from 'vue';
 import type {
   BoundingBox,
+  MapperDraftPayload,
   OcrTargetSchema,
   OcrWord,
   ParsedFieldValue,
@@ -38,6 +40,8 @@ import {
   OcrApiError,
   ocrFetchJson,
 } from '../utils/http';
+import { getDefaultDraftStore } from '../utils/indexedDbDrafts';
+import type { DraftStore } from '../utils/indexedDbDrafts';
 
 export type BindMode = 'replace' | 'append' | 'sum';
 
@@ -55,6 +59,8 @@ export interface UseOcrMapperOptions {
   scanId?: MaybeRef<string | null>;
   existingModelId?: MaybeRef<string | number | null>;
   autosave?: boolean;
+  autosaveDebounceMs?: number;
+  draftStore?: DraftStore;
   initialValues?: Record<string, unknown>;
 }
 
@@ -76,6 +82,8 @@ export interface UseOcrMapperReturn {
   undoExpiresAt: Readonly<Ref<string | null>>;
   lastCommitResult: DeepReadonly<Ref<TargetCommitResponse | null>>;
   requiresWarningAcknowledgement: Readonly<Ref<boolean>>;
+  hasDraft: Readonly<Ref<boolean>>;
+  draftUpdatedAt: Readonly<Ref<string | null>>;
   error: Readonly<Ref<string | null>>;
   hasErrors: ComputedRef<boolean>;
   hasWarnings: ComputedRef<boolean>;
@@ -101,6 +109,9 @@ export interface UseOcrMapperReturn {
   ) => Promise<TargetCommitResponse | null>;
   undoCommit: () => Promise<UndoCommitResponse | null>;
   searchRelation: (relationKey: string, query: string) => Promise<RelationCandidate[]>;
+  saveDraftNow: () => Promise<void>;
+  restoreDraft: () => Promise<boolean>;
+  clearDraft: () => Promise<void>;
   reset: () => void;
 }
 
@@ -284,7 +295,162 @@ export function useOcrMapper(
   const undoExpiresAt = shallowRef<string | null>(null);
   const lastCommitResult = shallowRef<TargetCommitResponse | null>(null);
   const requiresWarningAcknowledgement = shallowRef<boolean>(false);
+  const hasDraft = shallowRef<boolean>(false);
+  const draftUpdatedAt = shallowRef<string | null>(null);
   const error = shallowRef<string | null>(null);
+
+  const autosaveEnabled = options.autosave === true;
+  const autosaveDebounceMs = Math.max(0, options.autosaveDebounceMs ?? 300);
+  const draftStore: DraftStore | null = autosaveEnabled
+    ? (options.draftStore ?? getDefaultDraftStore())
+    : null;
+  let draftTimer: ReturnType<typeof setTimeout> | null = null;
+  let draftCheckSeq = 0;
+  let activeDraftKey: string | null = null;
+
+  const getDraftKey = (): string | null => {
+    const resolvedKey = toValue(targetKey);
+    if (!resolvedKey) {
+      return null;
+    }
+    const scanPart = toValue(options.scanId) ?? 'new';
+    return `ocr_mapper_draft:${resolvedKey}:${scanPart}`;
+  };
+
+  const cancelDraftTimer = (): void => {
+    if (draftTimer !== null) {
+      clearTimeout(draftTimer);
+      draftTimer = null;
+    }
+  };
+
+  const saveDraftNow = async (): Promise<void> => {
+    if (!autosaveEnabled || draftStore === null) {
+      return;
+    }
+    cancelDraftTimer();
+    const key = getDraftKey();
+    if (key === null) {
+      return;
+    }
+    const updatedAt = new Date().toISOString();
+    const payload: MapperDraftPayload = {
+      key,
+      target_key: toValue(targetKey),
+      scan_id: toValue(options.scanId) ?? null,
+      values: { ...values.value },
+      provenance: { ...provenance.value },
+      field_confidences: { ...fieldConfidences.value },
+      manually_verified_fields: Array.from(manuallyVerifiedFields.value),
+      updated_at: updatedAt,
+    };
+    await draftStore.set(key, payload);
+    activeDraftKey = key;
+    hasDraft.value = true;
+    draftUpdatedAt.value = updatedAt;
+  };
+
+  const scheduleDraftSave = (): void => {
+    if (!autosaveEnabled || draftStore === null) {
+      return;
+    }
+    cancelDraftTimer();
+    draftTimer = setTimeout(() => {
+      draftTimer = null;
+      void saveDraftNow();
+    }, autosaveDebounceMs);
+  };
+
+  const checkExistingDraft = async (): Promise<void> => {
+    if (!autosaveEnabled || draftStore === null) {
+      return;
+    }
+    const key = getDraftKey();
+    if (key === null) {
+      hasDraft.value = false;
+      draftUpdatedAt.value = null;
+      return;
+    }
+    const seq = ++draftCheckSeq;
+    try {
+      const existing = await draftStore.get<MapperDraftPayload>(key);
+      if (seq !== draftCheckSeq) {
+        return;
+      }
+      if (existing !== null && isPlainRecord(existing.values)) {
+        activeDraftKey = key;
+        hasDraft.value = true;
+        draftUpdatedAt.value = typeof existing.updated_at === 'string' ? existing.updated_at : null;
+      } else {
+        activeDraftKey = key;
+        hasDraft.value = false;
+        draftUpdatedAt.value = null;
+      }
+    } catch {
+      if (seq === draftCheckSeq) {
+        hasDraft.value = false;
+        draftUpdatedAt.value = null;
+      }
+    }
+  };
+
+  const restoreDraft = async (): Promise<boolean> => {
+    if (draftStore === null) {
+      return false;
+    }
+    const key = getDraftKey();
+    if (key === null) {
+      return false;
+    }
+    try {
+      const existing = await draftStore.get<MapperDraftPayload>(key);
+      if (existing === null || !isPlainRecord(existing.values)) {
+        hasDraft.value = false;
+        draftUpdatedAt.value = null;
+        return false;
+      }
+      values.value = { ...existing.values };
+      provenance.value = isPlainRecord(existing.provenance) ? { ...existing.provenance } : {};
+      fieldConfidences.value = isPlainRecord(existing.field_confidences)
+        ? { ...existing.field_confidences }
+        : {};
+      manuallyVerifiedFields.value = new Set(
+        Array.isArray(existing.manually_verified_fields)
+          ? existing.manually_verified_fields.filter((f): f is string => typeof f === 'string')
+          : [],
+      );
+      parsedValues.value = {};
+      hasDraft.value = true;
+      draftUpdatedAt.value = typeof existing.updated_at === 'string' ? existing.updated_at : null;
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const clearDraft = async (overrideKey?: string | null): Promise<void> => {
+    cancelDraftTimer();
+    draftCheckSeq += 1;
+    hasDraft.value = false;
+    draftUpdatedAt.value = null;
+    if (draftStore === null) {
+      return;
+    }
+    const key = overrideKey !== undefined ? overrideKey : (activeDraftKey ?? getDraftKey());
+    if (key !== null) {
+      await draftStore.delete(key);
+    }
+  };
+
+  if (autosaveEnabled) {
+    watch(
+      () => [toValue(targetKey), toValue(options.scanId)] as const,
+      () => {
+        void checkExistingDraft();
+      },
+      { immediate: true },
+    );
+  }
 
   const manuallyVerifiedFields = ref<Set<string>>(new Set());
   const fieldConfidences = ref<Record<string, number>>({});
@@ -387,11 +553,13 @@ export function useOcrMapper(
         },
       };
     }
+    scheduleDraftSave();
   };
 
   const setValues = (nextValues: Record<string, unknown>): void => {
     values.value = { ...nextValues };
     parsedValues.value = {};
+    scheduleDraftSave();
   };
 
   const bindBoxToField = (
@@ -450,6 +618,7 @@ export function useOcrMapper(
         template_version: templateVersion,
       },
     };
+    scheduleDraftSave();
   };
 
   const validateField = async (fieldPath: string): Promise<TargetValidationResponse | null> => {
@@ -668,6 +837,9 @@ export function useOcrMapper(
       undoExpiresAt.value = data.undo_expires_at;
       errors.value = {};
       requiresWarningAcknowledgement.value = false;
+      if (autosaveEnabled) {
+        void clearDraft();
+      }
 
       return data;
     } catch (cause) {
@@ -788,6 +960,11 @@ export function useOcrMapper(
 
   const reset = (): void => {
     abortAll();
+    if (autosaveEnabled) {
+      void clearDraft();
+    } else {
+      cancelDraftTimer();
+    }
     isLoadingSchema.value = false;
     isValidating.value = false;
     isCommitting.value = false;
@@ -811,6 +988,7 @@ export function useOcrMapper(
 
   if (getCurrentScope()) {
     onScopeDispose(() => {
+      cancelDraftTimer();
       abortAll();
     });
   }
@@ -833,6 +1011,8 @@ export function useOcrMapper(
     undoExpiresAt: readonly(undoExpiresAt),
     lastCommitResult: readonly(lastCommitResult),
     requiresWarningAcknowledgement: readonly(requiresWarningAcknowledgement),
+    hasDraft: readonly(hasDraft),
+    draftUpdatedAt: readonly(draftUpdatedAt),
     error: readonly(error),
     hasErrors,
     hasWarnings,
@@ -846,6 +1026,9 @@ export function useOcrMapper(
     commit,
     undoCommit,
     searchRelation,
+    saveDraftNow,
+    restoreDraft,
+    clearDraft,
     reset,
   };
 }
