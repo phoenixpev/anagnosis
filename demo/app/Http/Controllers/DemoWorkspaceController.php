@@ -12,9 +12,12 @@ use Illuminate\Support\Str;
 use Inertia\Inertia;
 use Inertia\Response;
 use Phoenixpev\Anagnosis\Actions\ListAuditLogsAction;
+use Phoenixpev\Anagnosis\Ai\OcrAiManager;
 use Phoenixpev\Anagnosis\Contracts\TemplateStore;
 use Phoenixpev\Anagnosis\Data\OcrTemplateData;
+use Phoenixpev\Anagnosis\Enums\ExportFormat;
 use Phoenixpev\Anagnosis\Exceptions\OcrException;
+use Phoenixpev\Anagnosis\Exporters\ExporterRegistry;
 use Phoenixpev\Anagnosis\Http\Resources\AuditLogResource;
 use Phoenixpev\Anagnosis\Models\OcrBatch;
 use Phoenixpev\Anagnosis\Models\OcrTemplateVariant;
@@ -23,12 +26,18 @@ use Symfony\Component\HttpFoundation\BinaryFileResponse;
 
 class DemoWorkspaceController extends Controller
 {
-    public function quickScan(Request $request): Response
-    {
+    public function quickScan(
+        Request $request,
+        ExporterRegistry $exporterRegistry,
+        OcrAiManager $aiManager,
+    ): Response {
         return Inertia::render('QuickScan', [
             'batchCount' => $this->countOwnedBatches($request),
             'aiPromptsEnabled' => $this->isAiPromptsEnabled(),
             'hasRedactionPdfSupport' => true,
+            'availableExportFormats' => self::buildExportFormatCatalog($exporterRegistry),
+            'aiCompareProviders' => self::buildAiCompareProviders($aiManager),
+            'zeroServerImageDefault' => $this->isZeroServerImageDefault(),
         ]);
     }
 
@@ -43,14 +52,21 @@ class DemoWorkspaceController extends Controller
         ]);
     }
 
-    public function importer(Request $request, TemplateStore $templateStore): Response
-    {
+    public function importer(
+        Request $request,
+        TemplateStore $templateStore,
+        ExporterRegistry $exporterRegistry,
+        OcrAiManager $aiManager,
+    ): Response {
         return Inertia::render('Importer', [
             'targetKey' => 'invoice',
             'templates' => $this->loadActiveTemplates($request, $templateStore),
             'batchCount' => $this->countOwnedBatches($request),
             'aiPromptsEnabled' => $this->isAiPromptsEnabled(),
             'hasRedactionPdfSupport' => true,
+            'availableExportFormats' => self::buildExportFormatCatalog($exporterRegistry),
+            'aiCompareProviders' => self::buildAiCompareProviders($aiManager),
+            'zeroServerImageDefault' => $this->isZeroServerImageDefault(),
         ]);
     }
 
@@ -254,6 +270,127 @@ class DemoWorkspaceController extends Controller
         } catch (\Throwable) {
             return 0;
         }
+    }
+
+    /**
+     * Build the full 14-format export catalog backed by ExporterRegistry metadata.
+     *
+     * @return list<array{
+     *     format: string,
+     *     label: string,
+     *     mime_type: string,
+     *     extension: string,
+     *     version: 'v1.0'|'v2.0',
+     *     available: bool
+     * }>
+     */
+    public static function buildExportFormatCatalog(ExporterRegistry $exporterRegistry): array
+    {
+        $catalog = [];
+
+        foreach (ExportFormat::cases() as $format) {
+            [$label, $defaultMime, $defaultExtension] = match ($format) {
+                ExportFormat::Txt => ['Plain Text', 'text/plain; charset=UTF-8', 'txt'],
+                ExportFormat::Md => ['Markdown', 'text/markdown; charset=UTF-8', 'md'],
+                ExportFormat::Json => ['JSON', 'application/json; charset=UTF-8', 'json'],
+                ExportFormat::Csv => ['CSV', 'text/csv; charset=UTF-8', 'csv'],
+                ExportFormat::Tsv => ['TSV', 'text/tab-separated-values; charset=UTF-8', 'tsv'],
+                ExportFormat::Xlsx => ['Excel (XLSX)', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'xlsx'],
+                ExportFormat::Pdf => ['Searchable PDF', 'application/pdf', 'pdf'],
+                ExportFormat::Pdfa => ['PDF/A-2b Archive', 'application/pdf', 'pdf'],
+                ExportFormat::Hocr => ['hOCR (HTML)', 'text/vnd.hocr+html; charset=UTF-8', 'hocr'],
+                ExportFormat::Alto => ['ALTO XML', 'application/xml; charset=UTF-8', 'alto.xml'],
+                ExportFormat::PageXml => ['PAGE XML', 'application/xml; charset=UTF-8', 'page.xml'],
+                ExportFormat::Vcf => ['vCard (VCF)', 'text/vcard; charset=UTF-8', 'vcf'],
+                ExportFormat::Ics => ['iCalendar (ICS)', 'text/calendar; charset=UTF-8', 'ics'],
+                ExportFormat::AuditPdf => ['Audit PDF', 'application/pdf', 'audit.pdf'],
+            };
+
+            $version = match ($format) {
+                ExportFormat::Txt,
+                ExportFormat::Md,
+                ExportFormat::Json,
+                ExportFormat::Csv,
+                ExportFormat::Tsv,
+                ExportFormat::Pdf => 'v1.0',
+                ExportFormat::Xlsx,
+                ExportFormat::Pdfa,
+                ExportFormat::Hocr,
+                ExportFormat::Alto,
+                ExportFormat::PageXml,
+                ExportFormat::Vcf,
+                ExportFormat::Ics,
+                ExportFormat::AuditPdf => 'v2.0',
+            };
+
+            $exporter = $exporterRegistry->get($format);
+
+            $catalog[] = [
+                'format' => $format->value,
+                'label' => $label,
+                'mime_type' => $exporter !== null ? $exporter->mimeType() : $defaultMime,
+                'extension' => $exporter !== null ? $exporter->extension() : $defaultExtension,
+                'version' => $version,
+                'available' => $exporter !== null,
+            ];
+        }
+
+        return $catalog;
+    }
+
+    /**
+     * Return configured AI comparison providers and privacy profiles with zero network egress.
+     *
+     * @return list<array{
+     *     key: string,
+     *     label: string,
+     *     locality: string,
+     *     requires_consent: bool,
+     *     endpoint_region: ?string,
+     *     privacy_policy_url: ?string,
+     *     pricing_hint: ?string,
+     *     consent_policy_hash: ?string
+     * }>
+     */
+    public static function buildAiCompareProviders(OcrAiManager $aiManager): array
+    {
+        if ($aiManager->defaultProviderKey() === null) {
+            return [];
+        }
+
+        $providers = [];
+
+        foreach ($aiManager->availableProviders() as $providerKey) {
+            try {
+                $profile = $aiManager->privacyProfile($providerKey);
+                if ($profile === null) {
+                    continue;
+                }
+
+                $policyHash = $aiManager->consentPolicyHash($providerKey);
+            } catch (\Throwable) {
+                continue;
+            }
+
+            $providers[] = [
+                'key' => $providerKey,
+                'label' => $profile->providerName,
+                'locality' => $profile->locality->value,
+                'requires_consent' => $profile->requiresConsent,
+                'endpoint_region' => $profile->endpointRegion,
+                'privacy_policy_url' => $profile->privacyPolicyUrl,
+                'pricing_hint' => $profile->pricingHint,
+                'consent_policy_hash' => $policyHash,
+            ];
+        }
+
+        return $providers;
+    }
+
+    private function isZeroServerImageDefault(): bool
+    {
+        return (bool) config('ocr.drivers.browser_wasm.allow_zero_server_image_mode', true)
+            && (bool) config('ocr.drivers.browser_wasm.zero_server_image_default', false);
     }
 
     private function isAiPromptsEnabled(): bool

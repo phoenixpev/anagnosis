@@ -11,9 +11,11 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
+use Illuminate\Validation\Rule;
 use Inertia\Inertia;
 use Inertia\Response;
 use Phoenixpev\Anagnosis\Actions\CreateScanAction;
@@ -27,6 +29,7 @@ use Phoenixpev\Anagnosis\Models\OcrDocument;
 use Phoenixpev\Anagnosis\Models\OcrExtraction;
 use Phoenixpev\Anagnosis\Models\OcrTemplate;
 use Phoenixpev\Anagnosis\Support\OcrSchema;
+use Phoenixpev\Anagnosis\Targets\FourEyesApprovalService;
 
 class DemoBatchController extends Controller
 {
@@ -37,16 +40,25 @@ class DemoBatchController extends Controller
     /**
      * @var list<string>
      */
+    private const array FOUR_EYES_DEMO_EMAILS = [
+        'demo@anagnosis.test',
+        'reviewer@anagnosis.test',
+    ];
+
+    /**
+     * @var list<string>
+     */
     private const array SEED_SAMPLE_IDS = [
         '01-clean-receipt',
         '03-acme-invoice-1',
         '10-acme-invoice-2-tilted',
     ];
 
-    public function index(Request $request): Response
+    public function index(Request $request, FourEyesApprovalService $fourEyesService): Response
     {
         $samples = $this->resolveSamples();
-        $owner = $this->resolveOwner($request->user());
+        $user = $request->user();
+        $owner = $this->resolveOwner($user);
         $batches = [];
         $activeBatchId = null;
         $extractions = [];
@@ -55,9 +67,20 @@ class DemoBatchController extends Controller
             [$ownerType, $ownerId] = $this->ownerColumns($owner);
 
             if ($ownerType !== null && $ownerId !== null) {
-                $batchModels = OcrBatch::query()
-                    ->where('owner_type', $ownerType)
-                    ->where('owner_id', $ownerId)
+                $batchQuery = OcrBatch::query();
+                $sharedDemoOwnerIds = $this->resolveSharedDemoOwnerIds($user, $owner);
+
+                if ($sharedDemoOwnerIds !== []) {
+                    $batchQuery
+                        ->where('owner_type', $ownerType)
+                        ->whereIn('owner_id', $sharedDemoOwnerIds);
+                } else {
+                    $batchQuery
+                        ->where('owner_type', $ownerType)
+                        ->where('owner_id', $ownerId);
+                }
+
+                $batchModels = $batchQuery
                     ->latest('created_at')
                     ->latest('id')
                     ->limit(self::MAX_BATCHES)
@@ -90,14 +113,21 @@ class DemoBatchController extends Controller
                         ->orderBy('id')
                         ->get();
 
-                    $lockedUserNames = $this->loadLockedUserNames($extractionModels->values()->all());
+                    $userNames = $this->loadUserNames($extractionModels->values()->all());
 
                     foreach ($extractionModels as $extractionModel) {
-                        $extractions[] = $this->serializeExtraction($extractionModel, $lockedUserNames);
+                        $extractions[] = $this->serializeExtraction(
+                            extraction: $extractionModel,
+                            userNames: $userNames,
+                            currentUser: $user,
+                            fourEyesService: $fourEyesService,
+                        );
                     }
                 }
             }
         }
+
+        $fourEyesDemoUsers = $this->loadFourEyesDemoUsers($user);
 
         return Inertia::render('Batch', [
             'batches' => $batches,
@@ -105,13 +135,94 @@ class DemoBatchController extends Controller
             'extractions' => $extractions,
             'samples' => $samples,
             'targetKey' => self::TARGET_KEY,
+            'currentUser' => $user instanceof User ? [
+                'id' => (int) $user->getKey(),
+                'name' => (string) $user->name,
+                'email' => (string) $user->email,
+            ] : null,
+            'fourEyesDemoUsers' => $fourEyesDemoUsers,
+            'canSwitchReviewer' => app()->environment('local', 'testing') && count($fourEyesDemoUsers) >= 2,
+            'fourEyesEnabled' => true,
         ]);
+    }
+
+    public function switchReviewer(Request $request): JsonResponse|RedirectResponse
+    {
+        if (! app()->environment('local', 'testing')) {
+            return $this->errorResponse(
+                $request,
+                'demo_reviewer_switch_forbidden',
+                'Switching demo reviewers is only enabled in local or testing environments.',
+                403,
+            );
+        }
+
+        /** @var array{email: string, batch_id?: string|null} $validated */
+        $validated = $request->validate([
+            'email' => ['required', 'string', 'email', Rule::in(self::FOUR_EYES_DEMO_EMAILS)],
+            'batch_id' => ['sometimes', 'nullable', 'uuid'],
+        ]);
+
+        try {
+            if (! Schema::hasTable('users')) {
+                return $this->errorResponse(
+                    $request,
+                    'users_table_missing',
+                    'Users table is not migrated yet. Run php artisan migrate.',
+                    503,
+                );
+            }
+        } catch (\Throwable) {
+            return $this->errorResponse(
+                $request,
+                'users_table_missing',
+                'Users table is unavailable.',
+                503,
+            );
+        }
+
+        $targetUser = User::query()->where('email', $validated['email'])->first();
+        if (! $targetUser instanceof User) {
+            return $this->errorResponse(
+                $request,
+                'demo_user_not_found',
+                'Requested demo reviewer account is not seeded. Run php artisan db:seed.',
+                404,
+            );
+        }
+
+        Auth::login($targetUser);
+
+        if ($request->hasSession()) {
+            $request->session()->regenerate();
+        }
+
+        $serializedUser = [
+            'id' => (int) $targetUser->getKey(),
+            'name' => (string) $targetUser->name,
+            'email' => (string) $targetUser->email,
+        ];
+
+        if ($request->wantsJson() && ! $request->header('X-Inertia')) {
+            return response()->json([
+                'switched' => true,
+                'current_user' => $serializedUser,
+            ]);
+        }
+
+        $batchId = $validated['batch_id'] ?? null;
+        $routeParams = is_string($batchId) && Str::isUuid($batchId) ? ['batch' => $batchId] : [];
+
+        return redirect()
+            ->route('demo.batch', $routeParams)
+            ->with('success', "Switched active demo reviewer to {$serializedUser['name']} ({$serializedUser['email']}).");
     }
 
     public function seedSample(
         Request $request,
         CreateScanAction $createScan,
         WorkspaceStore $workspaceStore,
+        FourEyesApprovalService $fourEyesService,
     ): JsonResponse|RedirectResponse {
         $owner = $this->resolveOwner($request->user());
         if ($owner === null) {
@@ -416,9 +527,15 @@ class DemoBatchController extends Controller
             },
         );
 
+        $currentUser = $request->user();
         $serializedBatch = $this->serializeBatch($persisted['batch']);
         $serializedExtractions = array_map(
-            fn (OcrExtraction $extraction): array => $this->serializeExtraction($extraction, []),
+            fn (OcrExtraction $extraction): array => $this->serializeExtraction(
+                extraction: $extraction,
+                userNames: [],
+                currentUser: $currentUser,
+                fourEyesService: $fourEyesService,
+            ),
             $persisted['extractions'],
         );
 
@@ -454,14 +571,19 @@ class DemoBatchController extends Controller
     }
 
     /**
-     * @param  array<string, string>  $lockedUserNames
+     * @param  array<string, string>  $userNames
      * @return array<string, mixed>
      */
-    private function serializeExtraction(OcrExtraction $extraction, array $lockedUserNames): array
-    {
+    private function serializeExtraction(
+        OcrExtraction $extraction,
+        array $userNames,
+        ?Authenticatable $currentUser,
+        FourEyesApprovalService $fourEyesService,
+    ): array {
         $document = $extraction->relationLoaded('document') ? $extraction->document : null;
         $lockedById = $extraction->locked_by_user_id;
-        $lockedByName = $lockedById !== null ? ($lockedUserNames[(string) $lockedById] ?? null) : null;
+        $committedById = $extraction->committed_by_user_id;
+        $approvedById = $extraction->approved_by_user_id;
 
         return [
             'id' => $extraction->id,
@@ -475,12 +597,15 @@ class DemoBatchController extends Controller
             'soft_warnings' => $extraction->soft_warnings,
             'reviewer_notes' => $extraction->reviewer_notes,
             'locked_by_user_id' => $lockedById,
-            'locked_by_name' => $lockedByName,
+            'locked_by_name' => $lockedById !== null ? ($userNames[(string) $lockedById] ?? null) : null,
             'locked_at' => $extraction->locked_at?->toIso8601String(),
             'version_lock' => $extraction->version_lock,
-            'committed_by_user_id' => $extraction->committed_by_user_id,
-            'approved_by_user_id' => $extraction->approved_by_user_id,
+            'committed_by_user_id' => $committedById,
+            'committed_by_name' => $committedById !== null ? ($userNames[(string) $committedById] ?? null) : null,
+            'approved_by_user_id' => $approvedById,
+            'approved_by_name' => $approvedById !== null ? ($userNames[(string) $approvedById] ?? null) : null,
             'approved_at' => $extraction->approved_at?->toIso8601String(),
+            'can_current_user_approve' => $fourEyesService->canApprove($extraction, $currentUser),
             'committed_model_type' => $extraction->committed_model_type,
             'committed_model_id' => $extraction->committed_model_id,
             'original_filename' => $document instanceof OcrDocument ? $document->original_filename : null,
@@ -494,13 +619,18 @@ class DemoBatchController extends Controller
      * @param  list<OcrExtraction>  $extractions
      * @return array<string, string>
      */
-    private function loadLockedUserNames(array $extractions): array
+    private function loadUserNames(array $extractions): array
     {
         $ids = [];
         foreach ($extractions as $extraction) {
-            $lockedBy = $extraction->locked_by_user_id;
-            if (is_int($lockedBy) || (is_string($lockedBy) && $lockedBy !== '')) {
-                $ids[(string) $lockedBy] = $lockedBy;
+            foreach ([
+                $extraction->locked_by_user_id,
+                $extraction->committed_by_user_id,
+                $extraction->approved_by_user_id,
+            ] as $userId) {
+                if (is_int($userId) || (is_string($userId) && $userId !== '')) {
+                    $ids[(string) $userId] = $userId;
+                }
             }
         }
 
@@ -519,6 +649,77 @@ class DemoBatchController extends Controller
             }
 
             return $names;
+        } catch (\Throwable) {
+            return [];
+        }
+    }
+
+    /**
+     * @return list<array{id: int, name: string, email: string, is_current: bool}>
+     */
+    private function loadFourEyesDemoUsers(?Authenticatable $currentUser): array
+    {
+        if (! app()->environment('local', 'testing')) {
+            return [];
+        }
+
+        try {
+            if (! Schema::hasTable('users')) {
+                return [];
+            }
+
+            $currentId = $currentUser instanceof User ? (int) $currentUser->getKey() : null;
+
+            return User::query()
+                ->whereIn('email', self::FOUR_EYES_DEMO_EMAILS)
+                ->orderBy('id')
+                ->get(['id', 'name', 'email'])
+                ->map(static fn (User $demoUser): array => [
+                    'id' => (int) $demoUser->getKey(),
+                    'name' => (string) $demoUser->name,
+                    'email' => (string) $demoUser->email,
+                    'is_current' => $currentId !== null && (int) $demoUser->getKey() === $currentId,
+                ])
+                ->values()
+                ->all();
+        } catch (\Throwable) {
+            return [];
+        }
+    }
+
+    /**
+     * In single-tenant local/testing demo mode, allow the two seeded demo accounts
+     * to view the shared demo batch queue so four-eyes approval can be exercised end-to-end.
+     *
+     * @return list<int|string>
+     */
+    private function resolveSharedDemoOwnerIds(?Authenticatable $user, Model $owner): array
+    {
+        if (
+            (bool) config('ocr.templates.multi_tenant', false)
+            || ! app()->environment('local', 'testing')
+            || ! $user instanceof User
+            || ! $owner instanceof User
+            || ! in_array((string) $user->email, self::FOUR_EYES_DEMO_EMAILS, true)
+        ) {
+            return [];
+        }
+
+        try {
+            if (! Schema::hasTable('users')) {
+                return [];
+            }
+
+            $morphIsString = OcrSchema::morphKeyType() === 'string';
+            $ids = [];
+
+            foreach (User::query()->whereIn('email', self::FOUR_EYES_DEMO_EMAILS)->pluck('id') as $id) {
+                if (is_int($id) || is_string($id)) {
+                    $ids[] = $morphIsString ? (string) $id : (int) $id;
+                }
+            }
+
+            return $ids;
         } catch (\Throwable) {
             return [];
         }
