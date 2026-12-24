@@ -6,6 +6,7 @@ namespace Phoenixpev\Anagnosis\Ai\Providers;
 
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\PendingRequest;
+use Illuminate\Http\Client\RequestException;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Http;
 use Phoenixpev\Anagnosis\Contracts\AiProvider;
@@ -60,7 +61,7 @@ abstract class AbstractHttpAiProvider implements AiProvider
      * @param  array<string, mixed>  $config
      */
     public function __construct(
-        array $config,
+        #[\SensitiveParameter] array $config,
         string $providerKey,
         string $defaultName,
         string $defaultBaseUrl,
@@ -123,6 +124,29 @@ abstract class AbstractHttpAiProvider implements AiProvider
     public function privacyProfile(): PrivacyProfile
     {
         return $this->profile;
+    }
+
+    /**
+     * Ensure API keys and credentialed base URLs never appear in debug dumps or traces.
+     *
+     * @return array<string, mixed>
+     */
+    public function __debugInfo(): array
+    {
+        return [
+            'providerKey' => $this->providerKey,
+            'model' => $this->model,
+            'apiKey' => $this->apiKey !== null ? LogRedactor::REDACTED : null,
+            'baseUrl' => $this->sanitizeErrorMessage($this->baseUrl),
+            'timeoutSeconds' => $this->timeoutSeconds,
+            'connectTimeoutSeconds' => $this->connectTimeoutSeconds,
+            'retryTimes' => $this->retryTimes,
+            'retrySleepMs' => $this->retrySleepMs,
+            'visionSupported' => $this->visionSupported,
+            'structuredOutputSupported' => $this->structuredOutputSupported,
+            'providerLimits' => $this->providerLimits,
+            'profile' => $this->profile,
+        ];
     }
 
     /**
@@ -515,7 +539,7 @@ abstract class AbstractHttpAiProvider implements AiProvider
      * @param  array<string, mixed>  $config
      */
     protected static function buildPrivacyProfile(
-        array $config,
+        #[\SensitiveParameter] array $config,
         string $defaultName,
         DataLocality $defaultLocality,
         ?string $defaultRegion = null,
@@ -556,7 +580,7 @@ abstract class AbstractHttpAiProvider implements AiProvider
     /**
      * @param  array<string, mixed>  $config
      */
-    protected static function configString(array $config, string $key): ?string
+    protected static function configString(#[\SensitiveParameter] array $config, string $key): ?string
     {
         $value = $config[$key] ?? null;
 
@@ -661,6 +685,24 @@ abstract class AbstractHttpAiProvider implements AiProvider
     {
         $sanitized = $this->sanitizeErrorMessage($e->getMessage());
 
+        // Drop HTTP/Guzzle transport exceptions so attached request/response headers never leak.
+        if ($this->isHttpRequestException($e)) {
+            return new \RuntimeException($sanitized, 0);
+        }
+
         return $sanitized === $e->getMessage() ? $e : new \RuntimeException($sanitized, 0);
+    }
+
+    private function isHttpRequestException(\Throwable $e): bool
+    {
+        if ($e instanceof RequestException) {
+            return true;
+        }
+
+        if (class_exists('GuzzleHttp\\Exception\\RequestException') && is_a($e, 'GuzzleHttp\\Exception\\RequestException')) {
+            return true;
+        }
+
+        return class_exists('GuzzleHttp\\Exception\\TransferException') && is_a($e, 'GuzzleHttp\\Exception\\TransferException');
     }
 }

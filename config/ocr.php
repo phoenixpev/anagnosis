@@ -117,6 +117,11 @@ return [
     'ai' => [
         'default' => env('OCR_AI_PROVIDER') ?: null, // null = completely disabled
         'fallback' => env('OCR_AI_FALLBACK_PROVIDER') ?: null, // MUST NEVER downgrade locality
+        'allowed_providers' => null, // null = lock HTTP /ai/assist strictly to ai.default; array of keys = allowlist
+        'circuit_breaker' => [
+            'failure_threshold' => 5,
+            'cooldown_seconds' => 60,
+        ],
         'allow_freeform_prompts' => true,
         'allow_image_context' => false,
         'privacy_policy_url' => env('OCR_PRIVACY_POLICY_URL') ?: null,

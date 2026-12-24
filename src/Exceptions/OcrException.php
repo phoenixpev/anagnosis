@@ -26,9 +26,10 @@ class OcrException extends \RuntimeException
         array $context = [],
         ?\Throwable $previous = null,
     ) {
-        parent::__construct($message, 0, $previous);
+        $redactor = new LogRedactor;
+        parent::__construct($redactor->redactString($message), 0, $previous);
 
-        $this->context = (new LogRedactor)->redact($context);
+        $this->context = $redactor->redact($context);
     }
 
     /**

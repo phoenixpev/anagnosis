@@ -7,6 +7,7 @@ namespace Phoenixpev\Anagnosis\Http\Controllers;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Routing\Controller;
+use Illuminate\Support\Facades\Log;
 use Phoenixpev\Anagnosis\Actions\CommitTargetAction;
 use Phoenixpev\Anagnosis\Actions\GetTargetSchemaAction;
 use Phoenixpev\Anagnosis\Actions\SearchTargetRelationAction;
@@ -18,6 +19,7 @@ use Phoenixpev\Anagnosis\Http\Requests\CommitTargetRequest;
 use Phoenixpev\Anagnosis\Http\Requests\ValidateTargetRequest;
 use Phoenixpev\Anagnosis\Http\Resources\TargetCommitResource;
 use Phoenixpev\Anagnosis\Http\Resources\TargetValidationResource;
+use Phoenixpev\Anagnosis\Support\LogRedactor;
 
 final class TargetController extends Controller
 {
@@ -26,7 +28,7 @@ final class TargetController extends Controller
         try {
             $schema = $action->execute($target, $request->user());
         } catch (OcrException $e) {
-            return response()->json($e->toArray(), $e->httpStatus);
+            return $this->respondWithOcrException($e);
         }
 
         return response()->json($schema);
@@ -44,7 +46,7 @@ final class TargetController extends Controller
         try {
             $payload = $action->execute($target, $relation, $query, $request->user(), $limit);
         } catch (OcrException $e) {
-            return response()->json($e->toArray(), $e->httpStatus);
+            return $this->respondWithOcrException($e);
         }
 
         return response()->json($payload);
@@ -87,7 +89,7 @@ final class TargetController extends Controller
                 existingModelId: $existingModelId,
             );
         } catch (OcrException $e) {
-            return response()->json($e->toArray(), $e->httpStatus);
+            return $this->respondWithOcrException($e);
         }
 
         $status = ($isPrecognition && ! $result->valid) ? 422 : 200;
@@ -127,7 +129,7 @@ final class TargetController extends Controller
         try {
             $payload = $action->execute($undoToken, $request->user(), $request->ip());
         } catch (OcrException $e) {
-            return response()->json($e->toArray(), $e->httpStatus);
+            return $this->respondWithOcrException($e);
         }
 
         return response()->json($payload);
@@ -164,11 +166,12 @@ final class TargetController extends Controller
                 ipAddress: $request->ip(),
             );
         } catch (OcrException $e) {
-            return response()->json($e->toArray(), $e->httpStatus);
+            return $this->respondWithOcrException($e);
         }
 
         $httpStatus = match (true) {
             $result->status === ExtractionStatus::PendingApproval => 202,
+            $result->status === ExtractionStatus::Rejected => 200,
             $existingModelId !== null => 200,
             default => 201,
         };
@@ -176,5 +179,47 @@ final class TargetController extends Controller
         return (new TargetCommitResource($result))
             ->response()
             ->setStatusCode($httpStatus);
+    }
+
+    private function respondWithOcrException(OcrException $e): JsonResponse
+    {
+        if ($e->httpStatus >= 500) {
+            report($e);
+            $this->logOcrException('error', $e);
+        } elseif ($e->httpStatus === 429 || ($e->httpStatus === 403 && in_array($e->errorCode, ['privacy_boundary_escalation', 'ai_provider_not_allowed', 'ai_freeform_disabled'], true))) {
+            $this->logOcrException('warning', $e);
+        }
+
+        return response()->json($e->toArray(), $e->httpStatus);
+    }
+
+    /**
+     * @param  'error'|'warning'  $level
+     */
+    private function logOcrException(string $level, OcrException $e): void
+    {
+        try {
+            $channel = config('ocr.security.log_channel');
+            $redactor = new LogRedactor;
+            $context = [
+                'error_code' => $e->errorCode,
+                'http_status' => $e->httpStatus,
+                'exception' => $e::class,
+                'context' => $redactor->redact($e->context),
+            ];
+            $message = 'anagnosis.http_exception: '.$redactor->redactString($e->getMessage());
+
+            if (is_string($channel) && $channel !== '') {
+                $level === 'error'
+                    ? Log::channel($channel)->error($message, $context)
+                    : Log::channel($channel)->warning($message, $context);
+            } else {
+                $level === 'error'
+                    ? Log::error($message, $context)
+                    : Log::warning($message, $context);
+            }
+        } catch (\Throwable) {
+            // Never let logging failures mask the HTTP response.
+        }
     }
 }
