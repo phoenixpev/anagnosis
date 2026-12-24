@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Phoenixpev\Anagnosis;
 
+use Illuminate\Container\Container as ActiveContainer;
 use Illuminate\Contracts\Cache\Factory as CacheFactory;
 use Illuminate\Contracts\Container\Container;
 use Illuminate\Http\UploadedFile;
@@ -24,6 +25,7 @@ use Phoenixpev\Anagnosis\Pipeline\PreProcessPipeline;
 use Phoenixpev\Anagnosis\Pipeline\Profiles\ProfileRegistry;
 use Phoenixpev\Anagnosis\Pipeline\QualityAdvisor;
 use Phoenixpev\Anagnosis\Storage\BinaryLocator;
+use Phoenixpev\Anagnosis\Storage\DatabaseWorkspaceStore;
 use Phoenixpev\Anagnosis\Storage\FileSecurityValidator;
 use Phoenixpev\Anagnosis\Storage\ScratchFileManager;
 
@@ -68,7 +70,7 @@ class OcrManager
     private readonly PurePhpPdfInspector $pdfInspector;
 
     public function __construct(
-        private readonly Container $container,
+        Container $container,
         ?BinaryLocator $binaryLocator = null,
         ?ScratchFileManager $scratchFiles = null,
         ?FileSecurityValidator $securityValidator = null,
@@ -161,6 +163,14 @@ class OcrManager
         $this->resolvedDrivers = [];
         $this->fakeDriver = null;
         $this->binaryLocator->flush();
+
+        $container = $this->activeContainer();
+        if ($container->resolved(DatabaseWorkspaceStore::class)) {
+            $store = $container->make(DatabaseWorkspaceStore::class);
+            if ($store instanceof DatabaseWorkspaceStore) {
+                $store->flush();
+            }
+        }
     }
 
     public function defaultDriver(): string
@@ -250,7 +260,7 @@ class OcrManager
 
         if (isset($this->customCreators[$driverName])) {
             $driverConfig = $this->driverConfig($driverName);
-            $driver = ($this->customCreators[$driverName])($this->container, $driverConfig);
+            $driver = ($this->customCreators[$driverName])($this->activeContainer(), $driverConfig);
         } else {
             $driver = $this->createBuiltinDriver($driverName);
         }
@@ -314,13 +324,19 @@ class OcrManager
         }
     }
 
+    private function activeContainer(): ActiveContainer
+    {
+        return ActiveContainer::getInstance();
+    }
+
     private function resolveCacheFactory(): ?CacheFactory
     {
-        if (! $this->container->bound(CacheFactory::class)) {
+        $container = $this->activeContainer();
+        if (! $container->bound(CacheFactory::class)) {
             return null;
         }
 
-        return $this->container->make(CacheFactory::class);
+        return $container->make(CacheFactory::class);
     }
 
     /**

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Phoenixpev\Anagnosis\Pipeline;
 
+use Illuminate\Container\Container as ActiveContainer;
 use Illuminate\Contracts\Container\Container;
 use Illuminate\Pipeline\Pipeline;
 use Phoenixpev\Anagnosis\Contracts\PostProcessStage;
@@ -17,7 +18,7 @@ use Phoenixpev\Anagnosis\Data\OcrPageResult;
 final class PostProcessPipeline
 {
     public function __construct(
-        private readonly ?Container $container = null,
+        ?Container $container = null,
     ) {}
 
     /**
@@ -31,7 +32,7 @@ final class PostProcessPipeline
             return $page;
         }
 
-        $pipeline = new Pipeline($this->container);
+        $pipeline = new Pipeline(ActiveContainer::getInstance());
 
         /** @var OcrPageResult $result */
         $result = $pipeline

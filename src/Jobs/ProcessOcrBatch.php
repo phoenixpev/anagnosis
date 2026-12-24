@@ -11,6 +11,7 @@ use Illuminate\Queue\Middleware\WithoutOverlapping;
 use Illuminate\Support\Facades\Schema;
 use Phoenixpev\Anagnosis\Enums\BatchStatus;
 use Phoenixpev\Anagnosis\Models\OcrBatch;
+use Phoenixpev\Anagnosis\Support\LogRedactor;
 use Phoenixpev\Anagnosis\Support\OcrSchema;
 
 /**
@@ -20,7 +21,9 @@ final class ProcessOcrBatch implements ShouldQueue
 {
     use Queueable;
 
-    public int $tries = 3;
+    public int $maxExceptions = 3;
+
+    public int $timeout = 120;
 
     public int $backoff = 30;
 
@@ -42,6 +45,11 @@ final class ProcessOcrBatch implements ShouldQueue
         if (is_string($connection) && $connection !== '') {
             $this->onConnection($connection);
         }
+    }
+
+    public function retryUntil(): \DateTimeInterface
+    {
+        return now()->addMinutes(15);
     }
 
     /**
@@ -90,6 +98,7 @@ final class ProcessOcrBatch implements ShouldQueue
                 profile: $this->profile,
                 targetKey: $this->targetKey,
                 userId: $this->userId,
+                batchId: $this->batchId,
             ));
         }
 
@@ -105,7 +114,7 @@ final class ProcessOcrBatch implements ShouldQueue
         if ($batch !== null) {
             $batch->status = BatchStatus::Failed;
             $metadata = is_array($batch->metadata) ? $batch->metadata : [];
-            $metadata['last_error'] = $e->getMessage();
+            $metadata['last_error'] = (new LogRedactor)->redactString($e->getMessage());
             $batch->metadata = $metadata;
             $batch->save();
         }

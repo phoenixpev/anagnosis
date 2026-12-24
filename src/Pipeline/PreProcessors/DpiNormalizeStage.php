@@ -39,6 +39,7 @@ final class DpiNormalizeStage implements PreProcessStage
         }
 
         $image = @imagecreatefromstring($bytes);
+        unset($bytes);
         if (! $image instanceof \GdImage) {
             return $next($context->withStage('dpi_normalize', ['applied' => false, 'reason' => 'decode_failed']));
         }
@@ -113,19 +114,21 @@ final class DpiNormalizeStage implements PreProcessStage
 
     private function resolveMaxMegapixels(PageImageContext $context): int
     {
-        $override = $context->overrides['max_megapixels'] ?? null;
-        if (is_int($override) || is_numeric($override)) {
-            return max(1, (int) $override);
-        }
+        $configuredMax = 50;
 
         if (function_exists('config')) {
             $configured = config('ocr.limits.max_image_megapixels', 50);
             if (is_int($configured) || is_numeric($configured)) {
-                return max(1, (int) $configured);
+                $configuredMax = max(1, (int) $configured);
             }
         }
 
-        return 50;
+        $override = $context->overrides['max_megapixels'] ?? null;
+        if (is_int($override) || is_numeric($override)) {
+            return max(1, min($configuredMax, (int) $override));
+        }
+
+        return $configuredMax;
     }
 
     private function saveImage(\GdImage $image, string $path, string $mimeType): bool
