@@ -7,6 +7,8 @@ import {
   joinOcrUrl,
   ocrFetch,
   ocrFetchJson,
+  renderPdfToPreviewUrls,
+  revokePreviewUrls,
   useOcr,
 } from '@phoenixpev/anagnosis'
 import type {
@@ -245,6 +247,9 @@ const handoffCopyAnnouncement = shallowRef<string>('')
 const handoffCopyFailed = shallowRef(false)
 
 let sampleAbortController: AbortController | null = null
+let pdfPreviewAbortController: AbortController | null = null
+let pdfPreviewRequestSeq = 0
+let revokeManagedPdfPreviews: (() => void) | null = null
 let reocrAbortController: AbortController | null = null
 let reocrRequestSeq = 0
 let reocrCopyTimer: ReturnType<typeof setTimeout> | null = null
@@ -413,6 +418,152 @@ function updateLocalPreviewFromFile(file: File | undefined): void {
   revokeLocalPreview()
   if (file !== undefined && file.type.startsWith('image/')) {
     localPreviewUrl.value = URL.createObjectURL(file)
+  }
+}
+
+function clearManagedPdfPreviews(): void {
+  pdfPreviewRequestSeq += 1
+  pdfPreviewAbortController?.abort()
+  pdfPreviewAbortController = null
+  if (revokeManagedPdfPreviews !== null) {
+    revokeManagedPdfPreviews()
+    revokeManagedPdfPreviews = null
+  }
+}
+
+function isPdfSource(scan: ScanResponse, source?: Blob | string): boolean {
+  if (source instanceof Blob) {
+    const mime = source.type.toLowerCase()
+    if (mime === 'application/pdf' || mime.startsWith('application/pdf;')) {
+      return true
+    }
+  } else if (typeof source === 'string' && source.toLowerCase().endsWith('.pdf')) {
+    return true
+  }
+  return scan.original_filename.toLowerCase().endsWith('.pdf')
+}
+
+function collectNonEmptyPreviewUrls(
+  previewUrls: Readonly<Record<string, string>>,
+): Record<string, string> {
+  const nonEmpty: Record<string, string> = {}
+  for (const [key, url] of Object.entries(previewUrls)) {
+    if (typeof url === 'string' && url.trim().length > 0) {
+      nonEmpty[key] = url
+    }
+  }
+  return nonEmpty
+}
+
+function hasMissingPagePreview(scan: ScanResponse): boolean {
+  const pages = scan.result?.pages ?? []
+  const pageNumbers = pages.length > 0 ? pages.map((pg) => pg.page_number) : [1]
+  return pageNumbers.some((pageNumber) => {
+    const url = scan.preview_urls[String(pageNumber)]
+    return typeof url !== 'string' || url.trim().length === 0
+  })
+}
+
+async function ensurePdfPreviews(
+  scan: ScanResponse,
+  pdfSource: Blob | ArrayBuffer | string,
+  requestSeq: number,
+  password?: string,
+): Promise<void> {
+  if (!hasMissingPagePreview(scan)) {
+    return
+  }
+
+  pdfPreviewAbortController?.abort()
+  const controller = new AbortController()
+  pdfPreviewAbortController = controller
+  const signal = controller.signal
+
+  try {
+    let sourceBytes: Blob | ArrayBuffer
+    if (typeof pdfSource === 'string') {
+      const response = await fetch(pdfSource, {
+        credentials: 'same-origin',
+        signal,
+      })
+      if (!response.ok) {
+        return
+      }
+      sourceBytes = await response.arrayBuffer()
+    } else {
+      sourceBytes = pdfSource
+    }
+
+    if (
+      signal.aborted ||
+      requestSeq !== pdfPreviewRequestSeq ||
+      activeScan.value?.scan_id !== scan.scan_id
+    ) {
+      return
+    }
+
+    const rendered = await renderPdfToPreviewUrls(sourceBytes, {
+      scale: 1.5,
+      maxPages: 50,
+      signal,
+      ...(password !== undefined ? { password } : {}),
+    })
+
+    if (
+      signal.aborted ||
+      requestSeq !== pdfPreviewRequestSeq ||
+      activeScan.value?.scan_id !== scan.scan_id
+    ) {
+      rendered.revoke()
+      return
+    }
+
+    const currentScan = activeScan.value
+    if (currentScan === null) {
+      rendered.revoke()
+      return
+    }
+
+    const existingNonEmptyServerUrls = collectNonEmptyPreviewUrls(currentScan.preview_urls)
+    const mergedPreviewUrls: Record<string, string> = {
+      ...rendered.previewUrls,
+      ...existingNonEmptyServerUrls,
+    }
+
+    const unusedRenderedUrls: string[] = []
+    for (const [pageKey, renderedUrl] of Object.entries(rendered.previewUrls)) {
+      if (existingNonEmptyServerUrls[pageKey] !== undefined) {
+        unusedRenderedUrls.push(renderedUrl)
+      }
+    }
+
+    if (unusedRenderedUrls.length === Object.keys(rendered.previewUrls).length) {
+      rendered.revoke()
+      return
+    }
+
+    if (unusedRenderedUrls.length > 0) {
+      revokePreviewUrls(unusedRenderedUrls)
+    }
+
+    if (revokeManagedPdfPreviews !== null) {
+      revokeManagedPdfPreviews()
+    }
+    revokeManagedPdfPreviews = rendered.revoke
+
+    activeScan.value = {
+      ...currentScan,
+      preview_urls: mergedPreviewUrls,
+    }
+  } catch (cause) {
+    if (isAbortError(cause) || signal.aborted) {
+      return
+    }
+    // Keep OCR scan text usable even if optional client-side PDF rendering fails.
+  } finally {
+    if (pdfPreviewAbortController === controller) {
+      pdfPreviewAbortController = null
+    }
   }
 }
 
@@ -985,12 +1136,16 @@ async function loadSample(sample: DemoSampleItem): Promise<void> {
     }
 
     if (result !== null) {
+      clearManagedPdfPreviews()
       activeScan.value = result
       activePage.value = 1
       lastFailedSample = null
       passwordTriggerSampleId = null
       samplePasswordError.value = null
       statusMessage.value = `Scanned "${sample.title}" (${result.result?.pages.length ?? 1} page${(result.result?.pages.length ?? 1) === 1 ? '' : 's'}).`
+      if (isPdfSource(result, file)) {
+        void ensurePdfPreviews(result, file, pdfPreviewRequestSeq)
+      }
     } else if (ocr.requiresPassword.value) {
       statusMessage.value = 'This PDF is password protected. Enter the password below to continue.'
     } else if (ocr.error.value !== null) {
@@ -1031,12 +1186,24 @@ async function handleSamplePasswordSubmit(): Promise<void> {
 
   const result = await ocr.submitPassword(secret)
   if (result !== null && result.status === 'completed' && !result.requires_password) {
+    clearManagedPdfPreviews()
     activeScan.value = result
     activePage.value = 1
     lastFailedSample = null
     passwordTriggerSampleId = null
     samplePasswordError.value = null
     statusMessage.value = `Unlocked and scanned "${result.original_filename}".`
+    const sourceFile = selectedFiles.value[0]
+    if (sourceFile !== undefined && isPdfSource(result, sourceFile)) {
+      void ensurePdfPreviews(result, sourceFile, pdfPreviewRequestSeq, secret)
+    } else if (activeSampleId.value !== null && isPdfSource(result)) {
+      void ensurePdfPreviews(
+        result,
+        `/demo/samples/${encodeURIComponent(activeSampleId.value)}`,
+        pdfPreviewRequestSeq,
+        secret,
+      )
+    }
   } else if (ocr.requiresPassword.value) {
     samplePasswordError.value =
       ocr.error.value ?? 'Incorrect or missing PDF password. Try again.'
@@ -1081,6 +1248,7 @@ function handleScanned(scan: ScanResponse): void {
   passwordTriggerSampleId = null
   resetReocrState()
   ocr.cancel()
+  clearManagedPdfPreviews()
   if (Object.keys(scan.preview_urls).length === 0) {
     updateLocalPreviewFromFile(selectedFiles.value[0])
   } else {
@@ -1091,6 +1259,10 @@ function handleScanned(scan: ScanResponse): void {
   localError.value = null
   lastFailedSample = null
   statusMessage.value = `Scanned "${scan.original_filename}".`
+  const uploadedFile = selectedFiles.value[0]
+  if (uploadedFile !== undefined && isPdfSource(scan, uploadedFile)) {
+    void ensurePdfPreviews(scan, uploadedFile, pdfPreviewRequestSeq)
+  }
 }
 
 function handleScanError(message: string): void {
@@ -1163,7 +1335,7 @@ async function handleExport(format: ExportFormat): Promise<void> {
   localError.value = null
   exportingFormat.value = format
 
-  if (scan.result?.trace.driver === 'browser_wasm' && Object.keys(scan.preview_urls).length === 0) {
+  if (scan.result?.trace.driver === 'browser_wasm') {
     localError.value =
       'Server export requires a server-side scan. Switch OCR driver to Fixture or PDF native to export all formats.'
     exportingFormat.value = null
@@ -1446,6 +1618,7 @@ onBeforeUnmount(() => {
     handoffCopyTimer = null
   }
   resetReocrState()
+  clearManagedPdfPreviews()
   revokeDownloadUrl()
   revokeLocalPreview()
   ocr.cancel()
