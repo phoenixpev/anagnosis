@@ -30,10 +30,10 @@ test.describe('Workspace C — Structured model importer', () => {
         await expect(matchBanner).toContainText('Template auto-applied: Acme Standard Invoice')
 
         const mapper = page.getByRole('region', { name: 'Model field mapper' })
-        await expect(mapper.getByLabel(/Invoice Number/i)).toHaveValue('INV-2026-001')
+        await expect(mapper.getByRole('textbox', { name: /Invoice Number/i })).toHaveValue('INV-2026-001')
 
         // Trigger invalid date "O1/12/2026" -> red error + assertive ARIA announcement
-        const issuedAtInput = mapper.getByLabel(/Issued Date/i)
+        const issuedAtInput = mapper.getByRole('textbox', { name: /Issued Date/i })
         const badDateValidatePromise = page.waitForResponse(
             (response) =>
                 response.url().includes('/ocr/targets/invoice/validate') &&
@@ -60,7 +60,7 @@ test.describe('Workspace C — Structured model importer', () => {
         await issuedAtInput.blur()
         await fixDateValidatePromise
 
-        const totalInput = mapper.getByLabel(/Total Amount/i)
+        const totalInput = mapper.getByRole('textbox', { name: /Total Amount/i })
         const mathValidatePromise = page.waitForResponse(
             (response) =>
                 response.url().includes('/ocr/targets/invoice/validate') &&
@@ -178,6 +178,6 @@ test.describe('Workspace C — Structured model importer', () => {
         await expect(matchBanner).toContainText(/dx [+-]\d+\.\d{3}, dy [+-]\d+\.\d{3}/)
 
         const mapper = page.getByRole('region', { name: 'Model field mapper' })
-        await expect(mapper.getByLabel(/Invoice Number/i)).toHaveValue('INV-2026-002')
+        await expect(mapper.getByRole('textbox', { name: /Invoice Number/i })).toHaveValue('INV-2026-002')
     })
 })
