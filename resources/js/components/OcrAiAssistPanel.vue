@@ -61,6 +61,7 @@ const ai = useOcrAi(computed(() => scanId), {
   prefix,
   capabilities: capabilities !== undefined ? computed(() => capabilities ?? null) : undefined,
   ocrText: computed(() => ocrText),
+  selectedText: computed(() => selectedText),
   initialPiiFindings: computed(() => piiFindings),
   initialSavedPrompts: savedPrompts !== undefined ? computed(() => savedPrompts) : undefined,
 });
