@@ -144,10 +144,6 @@ final class BarcodeDecoder
             $ys[] = (float) $m[2];
         }
 
-        if ($xs === [] || $ys === []) {
-            return null;
-        }
-
         $minX = min($xs);
         $minY = min($ys);
         $maxX = max($xs);

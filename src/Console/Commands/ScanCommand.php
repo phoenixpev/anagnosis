@@ -66,7 +66,7 @@ final class ScanCommand extends Command
             ? OcrProfile::tryFrom(trim($profileOption))
             : $ocrManager->defaultProfile();
         if ($profile === null) {
-            $this->components->error('Invalid OCR profile: '.(is_string($profileOption) ? $profileOption : ''));
+            $this->components->error('Invalid OCR profile: '.$profileOption);
 
             return self::FAILURE;
         }

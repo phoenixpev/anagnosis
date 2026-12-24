@@ -46,7 +46,7 @@ final class BenchmarkCommand extends Command
         return $scratchFiles->withWorkspace(function (string $workspace) use ($ocrManager, $driverName, $profile, $iterations): int {
             $samplePath = $workspace.DIRECTORY_SEPARATOR.'benchmark-sample.png';
             $bytes = base64_decode(self::SAMPLE_PNG_BASE64, true);
-            if (! is_string($bytes) || @file_put_contents($samplePath, $bytes, LOCK_EX) === false) {
+            if (@file_put_contents($samplePath, $bytes, LOCK_EX) === false) {
                 $this->components->error('Unable to create temporary benchmark image.');
 
                 return self::FAILURE;

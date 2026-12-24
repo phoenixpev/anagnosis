@@ -241,20 +241,14 @@ final class UnitConverter
             return '0';
         }
 
-        $isNegative = str_starts_with($value, '-');
-        $unsigned = ltrim($value, '+-');
-        $halfStep = $precision === 0
-            ? '0.5'
-            : '0.'.str_repeat('0', $precision).'5';
+        $scale = max(0, $precision);
+        $halfStep = bcdiv('0.5', bcpow('10', (string) $scale, 0), $scale + 1);
+        $rounded = str_starts_with($value, '-')
+            ? bcsub($value, $halfStep, $scale)
+            : bcadd($value, $halfStep, $scale);
 
-        if (! is_numeric($unsigned) || ! is_numeric($halfStep)) {
-            return '0';
-        }
-
-        $rounded = bcadd($unsigned, $halfStep, $precision);
-
-        if ($isNegative && preg_match('/^0(?:\.0+)?$/', $rounded) !== 1) {
-            return '-'.$rounded;
+        if (preg_match('/^-0(?:\.0+)?$/', $rounded) === 1) {
+            return ltrim($rounded, '-');
         }
 
         return $rounded;
