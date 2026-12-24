@@ -102,9 +102,11 @@ const liveAnnouncement = computed<string>(() => {
     return `No provenance recorded for ${activeField}.`;
   }
 
+  const pageText =
+    typeof activeEntry.value.page === 'number' ? ` on page ${activeEntry.value.page}` : '';
   const confText =
     confidencePercent.value !== null ? `, confidence ${confidencePercent.value}%` : '';
-  return `Highlighting ${activeField} on page ${activeEntry.value.page}${confText}.`;
+  return `Highlighting ${activeField}${pageText}${confText}.`;
 });
 </script>
 
@@ -117,7 +119,7 @@ const liveAnnouncement = computed<string>(() => {
         </span>
 
         <span
-          v-if="activeEntry"
+          v-if="activeEntry && typeof activeEntry.page === 'number'"
           class="ocr-pill ocr-surface-subtle ocr-tabular"
         >
           Page {{ activeEntry.page }}

@@ -131,8 +131,11 @@ export async function parseErrorPayload(response: Response): Promise<OcrApiError
   }
 }
 
+export const DEFAULT_OCR_TIMEOUT_MS = 30_000 as const;
+
 export interface OcrFetchOptions extends RequestInit {
   allowedStatuses?: readonly number[];
+  timeoutMs?: number | null;
 }
 
 export interface OcrJsonResponse<T> {
@@ -141,15 +144,72 @@ export interface OcrJsonResponse<T> {
   data: T;
 }
 
-export async function ocrFetch(url: string, options: OcrFetchOptions = {}): Promise<Response> {
-  const { allowedStatuses, headers, credentials, ...rest } = options;
-  const mergedHeaders = buildCsrfHeaders(headers);
+function resolveFetchSignal(
+  callerSignal: AbortSignal | null | undefined,
+  timeoutMs: number | null | undefined,
+): { signal: AbortSignal | undefined; cleanup: () => void } {
+  const effectiveTimeout = timeoutMs === undefined ? DEFAULT_OCR_TIMEOUT_MS : timeoutMs;
+  const hasTimeout =
+    effectiveTimeout !== null &&
+    Number.isFinite(effectiveTimeout) &&
+    effectiveTimeout > 0 &&
+    typeof AbortSignal !== 'undefined' &&
+    typeof AbortSignal.timeout === 'function';
 
-  const response = await fetch(url, {
-    ...rest,
-    headers: mergedHeaders,
-    credentials: credentials ?? 'same-origin',
-  });
+  if (!hasTimeout) {
+    return { signal: callerSignal ?? undefined, cleanup: () => {} };
+  }
+
+  const timeoutSignal = AbortSignal.timeout(effectiveTimeout);
+  if (!callerSignal) {
+    return { signal: timeoutSignal, cleanup: () => {} };
+  }
+
+  if (typeof AbortSignal.any === 'function') {
+    return { signal: AbortSignal.any([callerSignal, timeoutSignal]), cleanup: () => {} };
+  }
+
+  const merged = new AbortController();
+  if (callerSignal.aborted) {
+    merged.abort(callerSignal.reason);
+    return { signal: merged.signal, cleanup: () => {} };
+  }
+  if (timeoutSignal.aborted) {
+    merged.abort(timeoutSignal.reason);
+    return { signal: merged.signal, cleanup: () => {} };
+  }
+
+  const abortFromCaller = (): void => merged.abort(callerSignal.reason);
+  const abortFromTimeout = (): void => merged.abort(timeoutSignal.reason);
+
+  callerSignal.addEventListener('abort', abortFromCaller, { once: true });
+  timeoutSignal.addEventListener('abort', abortFromTimeout, { once: true });
+
+  return {
+    signal: merged.signal,
+    cleanup: () => {
+      callerSignal.removeEventListener('abort', abortFromCaller);
+      timeoutSignal.removeEventListener('abort', abortFromTimeout);
+    },
+  };
+}
+
+export async function ocrFetch(url: string, options: OcrFetchOptions = {}): Promise<Response> {
+  const { allowedStatuses, timeoutMs, signal: callerSignal, headers, credentials, ...rest } = options;
+  const mergedHeaders = buildCsrfHeaders(headers);
+  const { signal, cleanup } = resolveFetchSignal(callerSignal, timeoutMs);
+
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      ...rest,
+      signal,
+      headers: mergedHeaders,
+      credentials: credentials ?? 'same-origin',
+    });
+  } finally {
+    cleanup();
+  }
 
   const isAllowed =
     response.ok || (allowedStatuses !== undefined && allowedStatuses.includes(response.status));

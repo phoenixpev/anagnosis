@@ -337,13 +337,16 @@ function onFileInputChange(event: Event): void {
 }
 
 function onDragEnter(): void {
+  if (ocr.isScanning.value) {
+    return;
+  }
   activeDragDepth.value += 1;
   isDragActive.value = true;
 }
 
 function onDragOver(event: DragEvent): void {
   if (event.dataTransfer !== null) {
-    event.dataTransfer.dropEffect = 'copy';
+    event.dataTransfer.dropEffect = ocr.isScanning.value ? 'none' : 'copy';
   }
 }
 
@@ -357,6 +360,10 @@ function onDragLeave(): void {
 function onDrop(event: DragEvent): void {
   activeDragDepth.value = 0;
   isDragActive.value = false;
+
+  if (ocr.isScanning.value) {
+    return;
+  }
 
   const files = event.dataTransfer?.files;
   if (!files || files.length === 0) {
@@ -468,10 +475,11 @@ function handleRetry(): void {
         ref="fileInputEl"
         type="file"
         class="ocr-sr-only"
+        tabindex="-1"
+        aria-hidden="true"
         :accept="accept"
         :multiple="multiple"
         :disabled="ocr.isScanning.value"
-        :aria-label="multiple ? 'Upload document files' : 'Upload document file'"
         @change="onFileInputChange"
       />
 

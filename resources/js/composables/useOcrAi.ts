@@ -402,6 +402,14 @@ export function useOcrAi(
     error.value = null;
   };
 
+  watch(
+    () => toValue(scanId),
+    () => {
+      resetStream();
+      cancelConsent();
+    },
+  );
+
   const acceptHunk = (id: string): void => {
     diffHunks.value = diffHunks.value.map((hunk) =>
       hunk.id === id ? { ...hunk, status: 'accepted' } : hunk,

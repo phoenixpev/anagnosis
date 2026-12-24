@@ -18,6 +18,10 @@ import type { PartialOcrTranslations } from '../utils/i18n';
 type CanvasTool = 'inspect' | 'dewarp' | 'crop' | 'redact';
 
 interface PreprocessPreviewApiResponse {
+  before_preview_url?: string | null;
+  after_preview_url?: string | null;
+  before_score?: number | null;
+  after_score?: number | null;
   preview_url?: string;
   before_url?: string;
   after_url?: string;
@@ -71,6 +75,7 @@ const canvasRef = useTemplateRef<HTMLCanvasElement>('canvasEl');
 
 const profileId = useId();
 const curtainInputId = useId();
+const boxMoveHintId = useId();
 
 const t = computed(() => resolveTranslations(translations));
 
@@ -80,6 +85,7 @@ const redaction = useOcrRedaction({ prefix });
 const activeTool = shallowRef<CanvasTool>('inspect');
 const selectedProfile = shallowRef<OcrProfile>(initialProfile);
 const curtainPercent = shallowRef<number>(50);
+const beforePreviewUrl = shallowRef<string>(imageUrl);
 const previewUrl = shallowRef<string>(imageUrl);
 const confidenceDelta = shallowRef<number | null>(null);
 const isLoadingImage = shallowRef<boolean>(false);
@@ -184,7 +190,10 @@ const localFilterStyle = computed<string>(() => {
 });
 
 const showCurtain = computed<boolean>(
-  () => previewUrl.value !== imageUrl || localFilterStyle.value !== 'none',
+  () =>
+    previewUrl.value !== beforePreviewUrl.value ||
+    previewUrl.value !== imageUrl ||
+    localFilterStyle.value !== 'none',
 );
 
 function revokeCreatedUrl(): void {
@@ -282,6 +291,7 @@ watch(
   () => imageUrl,
   (next) => {
     revokeCreatedUrl();
+    beforePreviewUrl.value = next;
     previewUrl.value = next;
     confidenceDelta.value = null;
     loadSourceImage(next);
@@ -464,9 +474,103 @@ function onRootKeydown(event: KeyboardEvent): void {
     return;
   }
 
-  if (event.key.toLowerCase() === 'r' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+  if (event.altKey && !event.ctrlKey && !event.metaKey && event.key.toLowerCase() === 'r') {
     event.preventDefault();
     handleRotate();
+    return;
+  }
+
+  if (
+    target === stageRef.value &&
+    !event.ctrlKey &&
+    !event.metaKey &&
+    !event.altKey &&
+    event.key.toLowerCase() === 'r'
+  ) {
+    event.preventDefault();
+    handleRotate();
+  }
+}
+
+function addDefaultCropRegion(): void {
+  cropBox.value = { x: 0.1, y: 0.1, w: 0.8, h: 0.8 };
+  statusMessage.value = 'Crop region added. Use arrow keys to move or Alt+arrow keys to resize.';
+}
+
+function addDefaultRedactionBox(): void {
+  if (!redactionEnabled) {
+    return;
+  }
+  const offset = (pageRedactionBoxes.value.length % 5) * 0.04;
+  redaction.addBox(
+    pageNumber,
+    clampBbox({ x: 0.12 + offset, y: 0.12 + offset, w: 0.3, h: 0.12 }),
+    { label: `Redacted region ${pageRedactionBoxes.value.length + 1}` },
+  );
+  statusMessage.value = 'Redaction box added. Use arrow keys to move or Alt+arrow keys to resize.';
+}
+
+function applyRectKeyAdjustment(
+  bbox: BoundingBox,
+  event: KeyboardEvent,
+): BoundingBox | null {
+  const step = event.shiftKey ? 0.05 : 0.01;
+  let dx = 0;
+  let dy = 0;
+
+  if (event.key === 'ArrowLeft') dx = -step;
+  else if (event.key === 'ArrowRight') dx = step;
+  else if (event.key === 'ArrowUp') dy = -step;
+  else if (event.key === 'ArrowDown') dy = step;
+  else return null;
+
+  if (event.altKey) {
+    return clampBbox({
+      x: bbox.x,
+      y: bbox.y,
+      w: clamp(bbox.w + dx, 0.02, 1 - bbox.x),
+      h: clamp(bbox.h + dy, 0.02, 1 - bbox.y),
+    });
+  }
+
+  return clampBbox({
+    x: clamp(bbox.x + dx, 0, Math.max(0, 1 - bbox.w)),
+    y: clamp(bbox.y + dy, 0, Math.max(0, 1 - bbox.h)),
+    w: bbox.w,
+    h: bbox.h,
+  });
+}
+
+function onCropKeydown(event: KeyboardEvent): void {
+  if (cropBox.value === null) {
+    return;
+  }
+  if (event.key === 'Delete' || event.key === 'Backspace') {
+    event.preventDefault();
+    resetCrop();
+    return;
+  }
+  const next = applyRectKeyAdjustment(cropBox.value, event);
+  if (next !== null) {
+    event.preventDefault();
+    cropBox.value = next;
+  }
+}
+
+function onRedactionKeydown(
+  box: { readonly id: string; readonly bbox: Readonly<BoundingBox> },
+  event: KeyboardEvent,
+): void {
+  if (event.key === 'Delete' || event.key === 'Backspace') {
+    event.preventDefault();
+    redaction.removeBox(pageNumber, box.id);
+    statusMessage.value = 'Redaction box removed.';
+    return;
+  }
+  const next = applyRectKeyAdjustment(box.bbox, event);
+  if (next !== null) {
+    event.preventDefault();
+    redaction.updateBox(pageNumber, box.id, next);
   }
 }
 
@@ -518,7 +622,15 @@ async function handleApply(): Promise<void> {
         },
       );
 
-      if (typeof data.after_url === 'string' && data.after_url.length > 0) {
+      if (typeof data.before_preview_url === 'string' && data.before_preview_url.length > 0) {
+        beforePreviewUrl.value = data.before_preview_url;
+      } else if (typeof data.before_url === 'string' && data.before_url.length > 0) {
+        beforePreviewUrl.value = data.before_url;
+      }
+
+      if (typeof data.after_preview_url === 'string' && data.after_preview_url.length > 0) {
+        nextPreviewUrl = data.after_preview_url;
+      } else if (typeof data.after_url === 'string' && data.after_url.length > 0) {
         nextPreviewUrl = data.after_url;
       } else if (typeof data.preview_url === 'string' && data.preview_url.length > 0) {
         nextPreviewUrl = data.preview_url;
@@ -526,6 +638,11 @@ async function handleApply(): Promise<void> {
 
       if (typeof data.confidence_delta === 'number') {
         nextDelta = data.confidence_delta;
+      } else if (
+        typeof data.after_score === 'number' &&
+        typeof data.before_score === 'number'
+      ) {
+        nextDelta = (data.after_score - data.before_score) / 100;
       } else if (
         typeof data.confidence_after === 'number' &&
         (typeof data.confidence_before === 'number' || baselineConfidence !== null)
@@ -580,6 +697,8 @@ async function handleApplyRedactions(): Promise<void> {
   }
 
   imageError.value = null;
+  statusMessage.value = null;
+  const previousPreviewUrl = previewUrl.value;
   let flattenedBlob: Blob | null = null;
   let serverResult: ServerRedactionResponse | null = null;
 
@@ -597,12 +716,23 @@ async function handleApplyRedactions(): Promise<void> {
         cause instanceof Error
           ? cause.message
           : 'Could not flatten image locally due to canvas restrictions.';
+      if (scanId === null || scanId === '') {
+        return;
+      }
     }
   }
 
   if (scanId !== null && scanId !== '') {
     serverResult = await redaction.commitServerRedaction(scanId);
-    if (serverResult?.redacted_preview_url) {
+    if (serverResult === null) {
+      if (createdObjectUrl !== null && previewUrl.value === createdObjectUrl) {
+        revokeCreatedUrl();
+        previewUrl.value = previousPreviewUrl;
+      }
+      imageError.value = redaction.error.value ?? 'Failed to commit redaction to server.';
+      return;
+    }
+    if (serverResult.redacted_preview_url) {
       previewUrl.value = serverResult.redacted_preview_url;
     }
   }
@@ -642,6 +772,7 @@ onBeforeUnmount(() => {
           type="button"
           class="ocr-btn ocr-btn-sm ocr-focus-ring"
           :class="{ 'ocr-btn-active': activeTool === 'inspect' }"
+          :aria-pressed="activeTool === 'inspect'"
           @click="activeTool = 'inspect'"
         >
           Inspect
@@ -650,6 +781,7 @@ onBeforeUnmount(() => {
           type="button"
           class="ocr-btn ocr-btn-sm ocr-focus-ring"
           :class="{ 'ocr-btn-active': activeTool === 'dewarp' }"
+          :aria-pressed="activeTool === 'dewarp'"
           @click="activeTool = 'dewarp'"
         >
           Dewarp
@@ -658,6 +790,7 @@ onBeforeUnmount(() => {
           type="button"
           class="ocr-btn ocr-btn-sm ocr-focus-ring"
           :class="{ 'ocr-btn-active': activeTool === 'crop' }"
+          :aria-pressed="activeTool === 'crop'"
           @click="activeTool = 'crop'"
         >
           Crop
@@ -667,6 +800,7 @@ onBeforeUnmount(() => {
           type="button"
           class="ocr-btn ocr-btn-sm ocr-focus-ring"
           :class="{ 'ocr-btn-active': activeTool === 'redact' }"
+          :aria-pressed="activeTool === 'redact'"
           @click="activeTool = 'redact'"
         >
           {{ t.actions.redact }}
@@ -688,10 +822,28 @@ onBeforeUnmount(() => {
         <button
           type="button"
           class="ocr-btn ocr-btn-sm ocr-focus-ring"
-          title="Rotate 90 degrees (R)"
+          title="Rotate 90 degrees (Alt+R)"
           @click="handleRotate"
         >
-          Rotate (R)
+          Rotate (Alt+R)
+        </button>
+
+        <button
+          v-if="activeTool === 'crop'"
+          type="button"
+          class="ocr-btn ocr-btn-sm ocr-focus-ring"
+          @click="addDefaultCropRegion"
+        >
+          Add crop region
+        </button>
+
+        <button
+          v-if="redactionEnabled && activeTool === 'redact'"
+          type="button"
+          class="ocr-btn ocr-btn-sm ocr-focus-ring"
+          @click="addDefaultRedactionBox"
+        >
+          Add redaction box
         </button>
 
         <button
@@ -768,6 +920,10 @@ onBeforeUnmount(() => {
       {{ statusMessage }}
     </p>
 
+    <p :id="boxMoveHintId" class="ocr-sr-only">
+      Use arrow keys to move, Shift plus arrow keys for larger steps, Alt plus arrow keys to resize, or Delete to remove.
+    </p>
+
     <!-- Canvas stage -->
     <div class="ocr-canvas-stage ocr-pp-viewport">
       <div v-if="isLoadingImage" class="ocr-skeleton ocr-pp-skeleton" role="status">
@@ -777,7 +933,8 @@ onBeforeUnmount(() => {
       <div
         v-show="!isLoadingImage"
         ref="stageEl"
-        class="ocr-pp-stage"
+        tabindex="0"
+        class="ocr-pp-stage ocr-focus-ring"
         :class="{
           'ocr-pp-cursor-cross': activeTool === 'crop' || activeTool === 'redact',
         }"
@@ -820,18 +977,32 @@ onBeforeUnmount(() => {
         <!-- Crop overlay -->
         <div
           v-if="cropBox"
-          class="ocr-pp-crop-box"
+          tabindex="0"
+          role="region"
+          class="ocr-pp-crop-box ocr-pp-crop-interactive ocr-focus-ring"
           :style="boxStyle(cropBox)"
-          aria-label="Selected crop region"
+          :aria-label="`Selected crop region: x ${Math.round(cropBox.x * 100)}%, y ${Math.round(cropBox.y * 100)}%, width ${Math.round(cropBox.w * 100)}%, height ${Math.round(cropBox.h * 100)}%`"
+          :aria-describedby="boxMoveHintId"
+          @keydown.stop="onCropKeydown"
         />
 
         <!-- Redaction boxes -->
         <div
           v-for="box in pageRedactionBoxes"
           :key="box.id"
+          role="group"
+          :aria-label="`Redaction box: ${box.label ?? box.id}`"
           class="ocr-pattern-redacted ocr-pp-redaction-box"
           :style="boxStyle(box.bbox)"
         >
+          <button
+            type="button"
+            class="ocr-pp-redaction-adjust ocr-focus-ring"
+            :aria-label="`Adjust ${box.label ?? box.id}`"
+            :aria-describedby="boxMoveHintId"
+            @pointerdown.stop
+            @keydown.stop="onRedactionKeydown(box, $event)"
+          />
           <button
             type="button"
             class="ocr-pp-redaction-remove ocr-focus-ring"
@@ -943,7 +1114,7 @@ onBeforeUnmount(() => {
 .ocr-pp-viewport {
   border: 0;
   border-radius: 0;
-  padding: 1rem;
+  padding: 1.5rem;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -965,7 +1136,6 @@ onBeforeUnmount(() => {
   box-shadow: var(--ocr-shadow-sm);
   user-select: none;
   touch-action: none;
-  overflow: hidden;
 }
 
 .ocr-pp-cursor-cross {
@@ -1000,6 +1170,10 @@ onBeforeUnmount(() => {
   pointer-events: none;
 }
 
+.ocr-pp-crop-interactive {
+  pointer-events: auto;
+}
+
 .ocr-pp-draft-box {
   position: absolute;
   pointer-events: none;
@@ -1012,7 +1186,18 @@ onBeforeUnmount(() => {
   justify-content: flex-end;
 }
 
+.ocr-pp-redaction-adjust {
+  position: absolute;
+  inset: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: default;
+}
+
 .ocr-pp-redaction-remove {
+  position: relative;
+  z-index: 1;
   width: 1.5rem;
   height: 1.5rem;
   margin: 2px;

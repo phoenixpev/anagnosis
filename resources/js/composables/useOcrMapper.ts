@@ -71,6 +71,7 @@ export interface UseOcrMapperReturn {
   isLoadingSchema: Readonly<Ref<boolean>>;
   isValidating: Readonly<Ref<boolean>>;
   isCommitting: Readonly<Ref<boolean>>;
+  isUndoing: Readonly<Ref<boolean>>;
   undoToken: Readonly<Ref<string | null>>;
   undoExpiresAt: Readonly<Ref<string | null>>;
   lastCommitResult: DeepReadonly<Ref<TargetCommitResponse | null>>;
@@ -109,6 +110,10 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function isArrayIndexSegment(segment: string): boolean {
+  return /^(0|[1-9]\d*)$/.test(segment);
+}
+
 function splitPath(path: string): string[] {
   return path
     .split('.')
@@ -121,13 +126,65 @@ function getAtPath(source: Record<string, unknown>, path: string): unknown {
   let cursor: unknown = source;
 
   for (const segment of segments) {
-    if (!isPlainRecord(cursor)) {
+    if (Array.isArray(cursor) && isArrayIndexSegment(segment)) {
+      cursor = cursor[Number(segment)];
+    } else if (isPlainRecord(cursor)) {
+      cursor = cursor[segment];
+    } else {
       return undefined;
     }
-    cursor = cursor[segment];
   }
 
   return cursor;
+}
+
+function setAtSegments(
+  node: unknown,
+  segments: readonly string[],
+  index: number,
+  value: unknown,
+): unknown {
+  const segment = segments[index];
+  if (segment === undefined) {
+    return value;
+  }
+
+  const isLeaf = index === segments.length - 1;
+  const nextSegment = segments[index + 1];
+  const shouldBeArray = Array.isArray(node) || isArrayIndexSegment(segment);
+
+  if (shouldBeArray && isArrayIndexSegment(segment)) {
+    const arr = Array.isArray(node) ? [...node] : [];
+    const numericIdx = Number(segment);
+    if (isLeaf) {
+      arr[numericIdx] = value;
+    } else {
+      const existing = arr[numericIdx];
+      const nextContainer =
+        existing !== undefined && existing !== null
+          ? existing
+          : nextSegment !== undefined && isArrayIndexSegment(nextSegment)
+            ? []
+            : {};
+      arr[numericIdx] = setAtSegments(nextContainer, segments, index + 1, value);
+    }
+    return arr;
+  }
+
+  const obj: Record<string, unknown> = isPlainRecord(node) ? { ...node } : {};
+  if (isLeaf) {
+    obj[segment] = value;
+  } else {
+    const existing = obj[segment];
+    const nextContainer =
+      existing !== undefined && existing !== null
+        ? existing
+        : nextSegment !== undefined && isArrayIndexSegment(nextSegment)
+          ? []
+          : {};
+    obj[segment] = setAtSegments(nextContainer, segments, index + 1, value);
+  }
+  return obj;
 }
 
 function setAtPath(
@@ -140,26 +197,8 @@ function setAtPath(
     return source;
   }
 
-  const root: Record<string, unknown> = { ...source };
-  let cursor: Record<string, unknown> = root;
-
-  for (let i = 0; i < segments.length - 1; i += 1) {
-    const segment = segments[i];
-    if (segment === undefined) {
-      continue;
-    }
-    const existing = cursor[segment];
-    const clonedChild: Record<string, unknown> = isPlainRecord(existing) ? { ...existing } : {};
-    cursor[segment] = clonedChild;
-    cursor = clonedChild;
-  }
-
-  const lastSegment = segments[segments.length - 1];
-  if (lastSegment !== undefined) {
-    cursor[lastSegment] = value;
-  }
-
-  return root;
+  const updated = setAtSegments(source, segments, 0, value);
+  return isPlainRecord(updated) ? updated : source;
 }
 
 function parseNumericAmount(raw: unknown): { value: number; decimals: number } | null {
@@ -240,6 +279,7 @@ export function useOcrMapper(
   const isLoadingSchema = shallowRef<boolean>(false);
   const isValidating = shallowRef<boolean>(false);
   const isCommitting = shallowRef<boolean>(false);
+  const isUndoing = shallowRef<boolean>(false);
   const undoToken = shallowRef<string | null>(null);
   const undoExpiresAt = shallowRef<string | null>(null);
   const lastCommitResult = shallowRef<TargetCommitResponse | null>(null);
@@ -255,6 +295,7 @@ export function useOcrMapper(
   const relationControllers = new Map<string, AbortController>();
   let validationController: AbortController | null = null;
   let commitController: AbortController | null = null;
+  let undoController: AbortController | null = null;
   let schemaController: AbortController | null = null;
 
   const abortAll = (): void => {
@@ -264,6 +305,8 @@ export function useOcrMapper(
     validationController = null;
     commitController?.abort();
     commitController = null;
+    undoController?.abort();
+    undoController = null;
     for (const controller of relationControllers.values()) {
       controller.abort();
     }
@@ -315,8 +358,17 @@ export function useOcrMapper(
     activeFieldPath.value = fieldPath;
   };
 
+  const invalidateParsedValue = (fieldPath: string): void => {
+    if (fieldPath in parsedValues.value) {
+      const nextParsed = { ...parsedValues.value };
+      delete nextParsed[fieldPath];
+      parsedValues.value = nextParsed;
+    }
+  };
+
   const setFieldValue = (fieldPath: string, value: unknown, markVerified = true): void => {
     values.value = setAtPath(values.value, fieldPath, value);
+    invalidateParsedValue(fieldPath);
 
     if (markVerified) {
       const nextVerified = new Set(manuallyVerifiedFields.value);
@@ -339,6 +391,7 @@ export function useOcrMapper(
 
   const setValues = (nextValues: Record<string, unknown>): void => {
     values.value = { ...nextValues };
+    parsedValues.value = {};
   };
 
   const bindBoxToField = (
@@ -426,9 +479,25 @@ export function useOcrMapper(
         },
       );
 
+      const safeErrors: Record<string, string[]> = isPlainRecord(data?.errors) ? data.errors : {};
+      const safeWarnings: Record<string, TargetSoftWarning[]> = isPlainRecord(data?.warnings)
+        ? data.warnings
+        : {};
+      const safeParsed: Record<string, ParsedFieldValue> = isPlainRecord(data?.parsed_values)
+        ? data.parsed_values
+        : {};
+      const safeComputed: Record<string, unknown> = isPlainRecord(data?.computed_values)
+        ? data.computed_values
+        : {};
+      const safeRelations: Record<string, ResolvedRelationResult> = isPlainRecord(
+        data?.resolved_relations,
+      )
+        ? data.resolved_relations
+        : {};
+
       const nextErrors: Record<string, string[]> = { ...errors.value };
-      const fieldErrors = data.errors[fieldPath];
-      if (fieldErrors !== undefined && fieldErrors.length > 0) {
+      const fieldErrors = safeErrors[fieldPath];
+      if (Array.isArray(fieldErrors) && fieldErrors.length > 0) {
         nextErrors[fieldPath] = fieldErrors;
       } else {
         delete nextErrors[fieldPath];
@@ -436,15 +505,15 @@ export function useOcrMapper(
       errors.value = nextErrors;
 
       const nextWarnings: Record<string, TargetSoftWarning[]> = { ...warnings.value };
-      const fieldWarnings = data.warnings[fieldPath];
-      if (fieldWarnings !== undefined && fieldWarnings.length > 0) {
+      const fieldWarnings = safeWarnings[fieldPath];
+      if (Array.isArray(fieldWarnings) && fieldWarnings.length > 0) {
         nextWarnings[fieldPath] = fieldWarnings;
       } else {
         delete nextWarnings[fieldPath];
       }
       warnings.value = nextWarnings;
 
-      const fieldParsed = data.parsed_values[fieldPath];
+      const fieldParsed = safeParsed[fieldPath];
       if (fieldParsed !== undefined) {
         parsedValues.value = {
           ...parsedValues.value,
@@ -452,17 +521,17 @@ export function useOcrMapper(
         };
       }
 
-      if (Object.keys(data.computed_values).length > 0) {
+      if (Object.keys(safeComputed).length > 0) {
         computedValues.value = {
           ...computedValues.value,
-          ...data.computed_values,
+          ...safeComputed,
         };
       }
 
-      if (Object.keys(data.resolved_relations).length > 0) {
+      if (Object.keys(safeRelations).length > 0) {
         resolvedRelations.value = {
           ...resolvedRelations.value,
-          ...data.resolved_relations,
+          ...safeRelations,
         };
       }
 
@@ -508,12 +577,28 @@ export function useOcrMapper(
         },
       );
 
-      parsedValues.value = { ...data.parsed_values };
-      computedValues.value = { ...data.computed_values };
-      resolvedRelations.value = { ...data.resolved_relations };
-      errors.value = { ...data.errors };
-      warnings.value = { ...data.warnings };
-      requiresWarningAcknowledgement.value = data.requires_warning_acknowledgement;
+      const safeErrors: Record<string, string[]> = isPlainRecord(data?.errors) ? data.errors : {};
+      const safeWarnings: Record<string, TargetSoftWarning[]> = isPlainRecord(data?.warnings)
+        ? data.warnings
+        : {};
+      const safeParsed: Record<string, ParsedFieldValue> = isPlainRecord(data?.parsed_values)
+        ? data.parsed_values
+        : {};
+      const safeComputed: Record<string, unknown> = isPlainRecord(data?.computed_values)
+        ? data.computed_values
+        : {};
+      const safeRelations: Record<string, ResolvedRelationResult> = isPlainRecord(
+        data?.resolved_relations,
+      )
+        ? data.resolved_relations
+        : {};
+
+      parsedValues.value = { ...safeParsed };
+      computedValues.value = { ...safeComputed };
+      resolvedRelations.value = { ...safeRelations };
+      errors.value = { ...safeErrors };
+      warnings.value = { ...safeWarnings };
+      requiresWarningAcknowledgement.value = Boolean(data?.requires_warning_acknowledgement);
 
       return data;
     } catch (cause) {
@@ -614,16 +699,20 @@ export function useOcrMapper(
 
   const undoCommit = async (): Promise<UndoCommitResponse | null> => {
     const token = undoToken.value;
-    if (!token) {
+    if (!token || isUndoing.value) {
       return null;
     }
 
+    undoController?.abort();
+    const controller = new AbortController();
+    undoController = controller;
+    isUndoing.value = true;
     error.value = null;
 
     try {
       const { data } = await ocrFetchJson<UndoCommitResponse>(
         joinOcrUrl(prefix, `/commits/${encodeURIComponent(token)}/undo`),
-        { method: 'POST' },
+        { method: 'POST', signal: controller.signal },
       );
 
       undoToken.value = null;
@@ -631,8 +720,16 @@ export function useOcrMapper(
       lastCommitResult.value = null;
       return data;
     } catch (cause) {
+      if (isAbortError(cause)) {
+        return null;
+      }
       error.value = cause instanceof Error ? cause.message : 'Undo commit failed.';
       return null;
+    } finally {
+      if (undoController === controller) {
+        undoController = null;
+        isUndoing.value = false;
+      }
     }
   };
 
@@ -727,6 +824,7 @@ export function useOcrMapper(
     isLoadingSchema: readonly(isLoadingSchema),
     isValidating: readonly(isValidating),
     isCommitting: readonly(isCommitting),
+    isUndoing: readonly(isUndoing),
     undoToken: readonly(undoToken),
     undoExpiresAt: readonly(undoExpiresAt),
     lastCommitResult: readonly(lastCommitResult),
