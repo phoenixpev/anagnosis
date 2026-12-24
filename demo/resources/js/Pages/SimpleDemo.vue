@@ -3,7 +3,10 @@ import { Head, usePage } from '@inertiajs/vue3'
 import {
   DEFAULT_OCR_PREFIX,
   OcrApiError,
+  clamp,
   clampBbox,
+  defaultQuadForRect,
+  dewarpImageFromUrl,
   isAbortError,
   joinOcrUrl,
   ocrFetchJson,
@@ -14,14 +17,18 @@ import type {
   BoundingBox,
   OcrLine,
   OcrPageResult,
+  OcrProfile,
   OcrResult,
   OcrTemplateData,
   OcrTemplateZone,
   OcrWord,
+  Point2D,
+  QuadPoints,
   ScanResponse,
 } from '@phoenixpev/anagnosis'
 import {
   computed,
+  nextTick,
   onBeforeUnmount,
   onMounted,
   ref,
@@ -94,6 +101,21 @@ interface ReocrApiResponse {
   driver?: string
 }
 
+interface PreprocessPreviewApiResponse {
+  after_preview_url?: string | null
+  before_preview_url?: string | null
+  before_score?: number | null
+  after_score?: number | null
+  confidence_delta?: number | null
+}
+
+const DEWARP_CORNER_LABELS: readonly [string, string, string, string] = [
+  'Top-left corner',
+  'Top-right corner',
+  'Bottom-right corner',
+  'Bottom-left corner',
+]
+
 const DEFAULT_INVOICE_SAMPLE: DemoSampleItem = {
   id: '03-acme-invoice-1',
   filename: '03-acme-invoice-1.pdf',
@@ -110,6 +132,16 @@ const DEFAULT_RECEIPT_SAMPLE: DemoSampleItem = {
   category: 'receipt',
   mimeType: 'image/png',
   description: 'High-contrast retail receipt with itemized lines, subtotal, tax, and total.',
+}
+
+const DEFAULT_BOOK_SAMPLE: DemoSampleItem = {
+  id: '11-warped-book-page',
+  filename: '11-warped-book-page.jpg',
+  title: 'Warped Book Page (Curved)',
+  category: 'book',
+  mimeType: 'image/jpeg',
+  description:
+    'Real-world severely curved book page photo (MIT sample from mzucker/page_dewarp) for testing perspective and book-curve dewarping.',
 }
 
 const SUMMARY_LINE_PATTERN =
@@ -153,9 +185,12 @@ const taxId = `${idPrefix}-tax`
 const totalId = `${idPrefix}-total`
 const rawTextId = `${idPrefix}-raw-text`
 const templateNameId = `${idPrefix}-template-name`
+const dewarpCompareSliderId = `${idPrefix}-dewarp-compare`
+const dewarpCornerHintId = `${idPrefix}-dewarp-corner-hint`
 
 const fileInputRef = useTemplateRef<HTMLInputElement>('fileInput')
 const previewFrameRef = useTemplateRef<HTMLDivElement>('previewFrame')
+const dewarpToggleRef = useTemplateRef<HTMLButtonElement>('dewarpToggleBtn')
 
 const step = shallowRef<WorkflowStep>('edit')
 const isInitializing = shallowRef(true)
@@ -189,6 +224,7 @@ const fieldBboxes = shallowRef<Record<string, FieldBboxEntry>>({})
 
 const originalRawText = shallowRef('')
 const rawText = shallowRef('')
+const isRawTextOpen = shallowRef(false)
 const templateName = shallowRef('')
 const savedTemplate = shallowRef<OcrTemplateData | null>(null)
 const isSavingTemplate = shallowRef(false)
@@ -198,6 +234,16 @@ const activeFieldTarget = shallowRef<ActiveFieldTarget | null>(null)
 const hoveredFieldKey = shallowRef<string | null>(null)
 
 const isDrawMode = shallowRef(false)
+const isDewarpMode = shallowRef(false)
+const isDewarping = shallowRef(false)
+const isPerspectiveMode = shallowRef(false)
+const isRescanningDewarped = shallowRef(false)
+const dewarpQuad = shallowRef<QuadPoints>(defaultQuadForRect(1, 1))
+const comparePercent = shallowRef(50)
+const dewarpNotice = shallowRef<string | null>(null)
+const dewarpError = shallowRef<string | null>(null)
+const dewarpedPreviewUrlsByPage = shallowRef<Record<string, string>>({})
+const dewarpBlobVersion = shallowRef(0)
 const isPointerDragging = shallowRef(false)
 const dragStartPoint = shallowRef<{ x: number; y: number } | null>(null)
 const dragBox = shallowRef<BoundingBox | null>(null)
@@ -212,12 +258,21 @@ let nextLineSeq = 1
 let scanSeq = 0
 let reocrSeq = 0
 let saveSeq = 0
+let dewarpSeq = 0
+let rescanSeq = 0
 let scanAbortController: AbortController | null = null
 let reocrAbortController: AbortController | null = null
 let saveAbortController: AbortController | null = null
+let dewarpAbortController: AbortController | null = null
+let rescanAbortController: AbortController | null = null
 let activePdfRevoke: (() => void) | null = null
 let copyResetTimer: ReturnType<typeof setTimeout> | null = null
 let activePointerId: number | null = null
+let activeCornerIndex: 0 | 1 | 2 | 3 | null = null
+let activeCornerPointerId: number | null = null
+let activeCornerButton: HTMLButtonElement | null = null
+const managedDewarpBlobUrls = new Set<string>()
+const dewarpedBlobsByPage = new Map<string, Blob>()
 
 const isBusy = computed(() => isInitializing.value || isScanning.value)
 
@@ -232,6 +287,14 @@ const receiptSample = computed<DemoSampleItem>(
     demoState.value.samples.find((s) => s.id === DEFAULT_RECEIPT_SAMPLE.id) ??
     DEFAULT_RECEIPT_SAMPLE,
 )
+
+const bookSample = computed<DemoSampleItem>(
+  () =>
+    demoState.value.samples.find((s) => s.id === DEFAULT_BOOK_SAMPLE.id) ??
+    DEFAULT_BOOK_SAMPLE,
+)
+
+const isBookSampleActive = computed(() => activeSampleId.value === DEFAULT_BOOK_SAMPLE.id)
 
 const pageCount = computed(() => {
   const resultPages = activeScan.value?.result?.pages.length ?? 0
@@ -249,7 +312,7 @@ const currentPageResult = computed<OcrPageResult | null>(() => {
   )
 })
 
-const activePreviewUrl = computed<string | null>(() => {
+const basePreviewUrl = computed<string | null>(() => {
   const pageKey = String(activePage.value)
   const pdfUrl = pdfPreviewUrls.value[pageKey]
   if (typeof pdfUrl === 'string' && pdfUrl.length > 0) {
@@ -264,6 +327,43 @@ const activePreviewUrl = computed<string | null>(() => {
   }
   return null
 })
+
+const activeDewarpedUrl = computed<string | null>(() => {
+  const url = dewarpedPreviewUrlsByPage.value[String(activePage.value)]
+  return typeof url === 'string' && url.length > 0 ? url : null
+})
+
+const activePageIsDewarped = computed(() => activeDewarpedUrl.value !== null)
+
+const activePageHasDewarpedBlob = computed(() => {
+  void dewarpBlobVersion.value
+  return dewarpedBlobsByPage.has(String(activePage.value))
+})
+
+const activePreviewUrl = computed<string | null>(
+  () => activeDewarpedUrl.value ?? basePreviewUrl.value,
+)
+
+const showDewarpCompare = computed(
+  () =>
+    step.value === 'edit' &&
+    activePageIsDewarped.value &&
+    !isPerspectiveMode.value &&
+    basePreviewUrl.value !== null &&
+    activeDewarpedUrl.value !== null &&
+    activeDewarpedUrl.value !== basePreviewUrl.value,
+)
+
+const dewarpPolygonSvg = computed(() =>
+  dewarpQuad.value
+    .map((pt) => `${(pt.x * 100).toFixed(2)},${(pt.y * 100).toFixed(2)}`)
+    .join(' '),
+)
+
+const dewarpAfterClipStyle = computed<Record<string, string>>(() => ({
+  objectFit: 'fill',
+  clipPath: `inset(0 ${100 - clamp(comparePercent.value, 0, 100)}% 0 0)`,
+}))
 
 const frameAspectRatio = computed(() => {
   const nat = naturalImageSize.value
@@ -375,6 +475,9 @@ const sourceBadgeLabel = computed(() => {
   }
   if (activeSampleId.value === DEFAULT_RECEIPT_SAMPLE.id) {
     return 'Sample receipt (PNG)'
+  }
+  if (activeSampleId.value === DEFAULT_BOOK_SAMPLE.id) {
+    return 'Sample book page (JPG)'
   }
   return 'Example invoice (PDF)'
 })
@@ -943,9 +1046,88 @@ function revokeLocalImagePreview(): void {
   }
 }
 
+function revokeDewarpBlobUrl(url: string | undefined): void {
+  if (url !== undefined && managedDewarpBlobUrls.has(url)) {
+    URL.revokeObjectURL(url)
+    managedDewarpBlobUrls.delete(url)
+  }
+}
+
+function revokeAllDewarpUrls(): void {
+  for (const url of managedDewarpBlobUrls) {
+    URL.revokeObjectURL(url)
+  }
+  managedDewarpBlobUrls.clear()
+  dewarpedBlobsByPage.clear()
+  dewarpedPreviewUrlsByPage.value = {}
+  dewarpBlobVersion.value += 1
+}
+
 function revokeAllLocalPreviews(): void {
   revokePdfPreviews()
   revokeLocalImagePreview()
+  revokeAllDewarpUrls()
+}
+
+function stopCornerPointerTracking(): void {
+  if (
+    activeCornerButton !== null &&
+    activeCornerPointerId !== null &&
+    typeof activeCornerButton.releasePointerCapture === 'function'
+  ) {
+    try {
+      if (
+        typeof activeCornerButton.hasPointerCapture !== 'function' ||
+        activeCornerButton.hasPointerCapture(activeCornerPointerId)
+      ) {
+        activeCornerButton.releasePointerCapture(activeCornerPointerId)
+      }
+    } catch {
+      // Ignore synthetic pointer capture release errors.
+    }
+  }
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('pointermove', onDewarpCornerPointerMove)
+    window.removeEventListener('pointerup', onDewarpCornerPointerUp)
+    window.removeEventListener('pointercancel', onDewarpCornerPointerUp)
+  }
+  activeCornerIndex = null
+  activeCornerPointerId = null
+  activeCornerButton = null
+}
+
+function cancelPendingDewarpOperations(): void {
+  dewarpSeq += 1
+  rescanSeq += 1
+  dewarpAbortController?.abort()
+  dewarpAbortController = null
+  rescanAbortController?.abort()
+  rescanAbortController = null
+  stopCornerPointerTracking()
+  isDewarping.value = false
+  isRescanningDewarped.value = false
+}
+
+function resetDewarpState(clearPreviews = true): void {
+  cancelPendingDewarpOperations()
+  isDewarpMode.value = false
+  isPerspectiveMode.value = false
+  dewarpQuad.value = defaultQuadForRect(1, 1)
+  comparePercent.value = 50
+  dewarpNotice.value = null
+  dewarpError.value = null
+  if (clearPreviews) {
+    revokeAllDewarpUrls()
+  }
+}
+
+function cloneQuad(quad: QuadPoints): QuadPoints {
+  return [
+    { x: quad[0].x, y: quad[0].y },
+    { x: quad[1].x, y: quad[1].y },
+    { x: quad[2].x, y: quad[2].y },
+    { x: quad[3].x, y: quad[3].y },
+  ]
 }
 
 function clearCopyTimer(): void {
@@ -980,6 +1162,7 @@ function abortAllOperations(): void {
   scanAbortController = null
   saveAbortController?.abort()
   saveAbortController = null
+  resetDewarpState(true)
   fixtureOcr.cancel()
   browserOcr.cancel()
   resetRegionOcrState()
@@ -1002,6 +1185,7 @@ function applyMappedScan(
   const text = result?.text ?? ''
   originalRawText.value = text
   rawText.value = text
+  isRawTextOpen.value = sampleId === DEFAULT_BOOK_SAMPLE.id
 
   if (result !== null) {
     const mapped = autoMapOcrResult(result)
@@ -1311,7 +1495,11 @@ function handleRetryLastSample(): void {
   const targetId = lastFailedSampleId.value ?? DEFAULT_INVOICE_SAMPLE.id
   const sample =
     demoState.value.samples.find((s) => s.id === targetId) ??
-    (targetId === DEFAULT_RECEIPT_SAMPLE.id ? receiptSample.value : invoiceSample.value)
+    (targetId === DEFAULT_BOOK_SAMPLE.id
+      ? bookSample.value
+      : targetId === DEFAULT_RECEIPT_SAMPLE.id
+        ? receiptSample.value
+        : invoiceSample.value)
   void loadAndScanSample(sample, activeScan.value === null)
 }
 
@@ -1331,6 +1519,11 @@ function handlePreviewImageLoad(event: Event): void {
 function changePage(delta: number): void {
   const next = Math.max(1, Math.min(pageCount.value, activePage.value + delta))
   if (next !== activePage.value) {
+    cancelPendingDewarpOperations()
+    isPerspectiveMode.value = false
+    dewarpQuad.value = defaultQuadForRect(1, 1)
+    dewarpNotice.value = null
+    dewarpError.value = null
     activePage.value = next
     naturalImageSize.value = null
   }
@@ -1350,6 +1543,9 @@ function goToStep(nextStep: WorkflowStep): void {
     statusAnnouncement.value = 'Step 2: Review and edit mapped fields.'
   } else {
     isDrawMode.value = false
+    isDewarpMode.value = false
+    isPerspectiveMode.value = false
+    stopCornerPointerTracking()
     statusAnnouncement.value = 'Step 3: Read-only preview.'
   }
 }
@@ -1475,16 +1671,473 @@ function resetRawText(): void {
   statusAnnouncement.value = 'Restored original extracted text.'
 }
 
+function onRawTextDetailsToggle(event: Event): void {
+  const details = event.currentTarget
+  if (details instanceof HTMLDetailsElement) {
+    isRawTextOpen.value = details.open
+  }
+}
+
+function clearDrawDragState(): void {
+  isPointerDragging.value = false
+  dragStartPoint.value = null
+  dragBox.value = null
+  activePointerId = null
+}
+
 function toggleDrawMode(): void {
   isDrawMode.value = !isDrawMode.value
   if (!isDrawMode.value) {
-    isPointerDragging.value = false
-    dragStartPoint.value = null
-    dragBox.value = null
-    activePointerId = null
+    clearDrawDragState()
     statusAnnouncement.value = 'Draw box to OCR turned off.'
   } else {
+    if (isDewarpMode.value) {
+      stopCornerPointerTracking()
+      isDewarpMode.value = false
+      isPerspectiveMode.value = false
+    }
     statusAnnouncement.value = 'Draw box to OCR active. Drag over any text on the document, or press Escape to cancel.'
+  }
+}
+
+function toggleDewarpMode(): void {
+  if (isDewarping.value || activePreviewUrl.value === null) {
+    return
+  }
+  if (isDewarpMode.value) {
+    closeDewarpMode(false)
+    return
+  }
+  isDrawMode.value = false
+  clearDrawDragState()
+  dewarpError.value = null
+  isDewarpMode.value = true
+  statusAnnouncement.value =
+    'Dewarp tools opened. Auto-flatten curved book lines or adjust 4-corner perspective handles. Press Escape to close.'
+}
+
+function closeDewarpMode(restoreFocus: boolean): void {
+  stopCornerPointerTracking()
+  isDewarpMode.value = false
+  isPerspectiveMode.value = false
+  statusAnnouncement.value = 'Exited Dewarp mode.'
+  if (restoreFocus && !isDewarping.value) {
+    void nextTick(() => {
+      dewarpToggleRef.value?.focus()
+    })
+  }
+}
+
+function togglePerspectiveMode(): void {
+  const next = !isPerspectiveMode.value
+  isPerspectiveMode.value = next
+  if (!next) {
+    stopCornerPointerTracking()
+    statusAnnouncement.value = '4-corner perspective handles hidden.'
+  } else {
+    statusAnnouncement.value =
+      '4-corner perspective handles shown. Drag a corner or use arrow keys (Shift for 5%).'
+  }
+}
+
+function resetDewarpCorners(): void {
+  dewarpQuad.value = defaultQuadForRect(1, 1)
+  statusAnnouncement.value = 'Perspective corners reset to full page.'
+}
+
+function pointerEventToNormalizedPoint(event: PointerEvent): Point2D | null {
+  const frame = previewFrameRef.value
+  if (frame === null) {
+    return null
+  }
+  const rect = frame.getBoundingClientRect()
+  if (rect.width <= 0 || rect.height <= 0) {
+    return null
+  }
+  return {
+    x: clamp((event.clientX - rect.left) / rect.width, 0, 1),
+    y: clamp((event.clientY - rect.top) / rect.height, 0, 1),
+  }
+}
+
+function onDewarpCornerPointerDown(index: 0 | 1 | 2 | 3, event: PointerEvent): void {
+  if (isDewarping.value || activeCornerIndex !== null) {
+    return
+  }
+  if (event.pointerType === 'mouse' && event.button !== 0) {
+    return
+  }
+  event.preventDefault()
+  activeCornerIndex = index
+  activeCornerPointerId = typeof event.pointerId === 'number' ? event.pointerId : null
+  activeCornerButton =
+    event.currentTarget instanceof HTMLButtonElement ? event.currentTarget : null
+
+  if (
+    activeCornerButton !== null &&
+    activeCornerPointerId !== null &&
+    typeof activeCornerButton.setPointerCapture === 'function'
+  ) {
+    try {
+      activeCornerButton.setPointerCapture(activeCornerPointerId)
+    } catch {
+      // Ignore synthetic pointer capture errors.
+    }
+  }
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener('pointermove', onDewarpCornerPointerMove)
+    window.addEventListener('pointerup', onDewarpCornerPointerUp)
+    window.addEventListener('pointercancel', onDewarpCornerPointerUp)
+  }
+}
+
+function onDewarpCornerPointerMove(event: PointerEvent): void {
+  if (activeCornerIndex === null) {
+    return
+  }
+  if (
+    activeCornerPointerId !== null &&
+    typeof event.pointerId === 'number' &&
+    event.pointerId !== activeCornerPointerId
+  ) {
+    return
+  }
+  const pt = pointerEventToNormalizedPoint(event)
+  if (pt === null) {
+    return
+  }
+  const updated = cloneQuad(dewarpQuad.value)
+  updated[activeCornerIndex] = pt
+  dewarpQuad.value = updated
+}
+
+function onDewarpCornerPointerUp(event: PointerEvent): void {
+  if (
+    activeCornerPointerId !== null &&
+    typeof event.pointerId === 'number' &&
+    event.pointerId !== activeCornerPointerId
+  ) {
+    return
+  }
+  stopCornerPointerTracking()
+}
+
+function onDewarpCornerKeydown(index: 0 | 1 | 2 | 3, event: KeyboardEvent): void {
+  if (isDewarping.value) {
+    return
+  }
+  const delta = event.shiftKey ? 0.05 : 0.01
+  let dx = 0
+  let dy = 0
+
+  if (event.key === 'ArrowLeft') dx = -delta
+  else if (event.key === 'ArrowRight') dx = delta
+  else if (event.key === 'ArrowUp') dy = -delta
+  else if (event.key === 'ArrowDown') dy = delta
+  else return
+
+  event.preventDefault()
+  const updated = cloneQuad(dewarpQuad.value)
+  const current = updated[index]
+  const nextPoint: Point2D = {
+    x: Math.round(clamp(current.x + dx, 0, 1) * 1000) / 1000,
+    y: Math.round(clamp(current.y + dy, 0, 1) * 1000) / 1000,
+  }
+  updated[index] = nextPoint
+  dewarpQuad.value = updated
+  statusAnnouncement.value = `${DEWARP_CORNER_LABELS[index]} moved to x ${Math.round(nextPoint.x * 100)}%, y ${Math.round(nextPoint.y * 100)}%.`
+}
+
+function setDewarpedPageUrl(pageKey: string, nextUrl: string, blob: Blob | null): void {
+  const prevUrl = dewarpedPreviewUrlsByPage.value[pageKey]
+  if (prevUrl !== undefined && prevUrl !== nextUrl) {
+    revokeDewarpBlobUrl(prevUrl)
+  }
+  if (blob !== null) {
+    managedDewarpBlobUrls.add(nextUrl)
+    dewarpedBlobsByPage.set(pageKey, blob)
+  } else {
+    dewarpedBlobsByPage.delete(pageKey)
+  }
+  dewarpedPreviewUrlsByPage.value = {
+    ...dewarpedPreviewUrlsByPage.value,
+    [pageKey]: nextUrl,
+  }
+  dewarpBlobVersion.value += 1
+}
+
+async function applyClientDewarp(
+  sourceUrl: string,
+  pageKey: string,
+  mode: 'auto_book' | 'perspective',
+  quad: QuadPoints,
+  seq: number,
+  signal: AbortSignal,
+): Promise<void> {
+  const result = await dewarpImageFromUrl(
+    sourceUrl,
+    mode === 'auto_book'
+      ? { mode: 'auto_book', maxSide: 1600, mimeType: 'image/jpeg', quality: 0.9 }
+      : { mode: 'perspective', quad, maxSide: 1600, mimeType: 'image/jpeg', quality: 0.9 },
+  )
+
+  if (seq !== dewarpSeq || signal.aborted) {
+    URL.revokeObjectURL(result.previewUrl)
+    return
+  }
+
+  setDewarpedPageUrl(pageKey, result.previewUrl, result.blob)
+  comparePercent.value = 50
+  isPerspectiveMode.value = false
+  stopCornerPointerTracking()
+
+  if (mode === 'auto_book' && 'applied' in result) {
+    dewarpNotice.value = result.applied
+      ? `Book-curve dewarp applied (max shift ${Math.round(result.maxShiftPx)} px).`
+      : 'Page appears flat — no curve shift needed.'
+  } else {
+    dewarpNotice.value = '4-corner perspective dewarp applied.'
+  }
+  statusAnnouncement.value = dewarpNotice.value
+}
+
+async function runDewarp(mode: 'auto_book' | 'perspective'): Promise<void> {
+  const scan = activeScan.value
+  const sourceUrl = basePreviewUrl.value
+  if (scan === null || sourceUrl === null || isDewarping.value) {
+    return
+  }
+
+  const pageNumber = activePage.value
+  const pageKey = String(pageNumber)
+  const requestScanId = scan.scan_id
+  const profile: OcrProfile = mode === 'auto_book' ? 'book_page' : 'mobile_photo'
+  const quadSnapshot = cloneQuad(dewarpQuad.value)
+
+  dewarpSeq += 1
+  const seq = dewarpSeq
+  dewarpAbortController?.abort()
+  const controller = new AbortController()
+  dewarpAbortController = controller
+
+  isDewarping.value = true
+  dewarpError.value = null
+  dewarpNotice.value =
+    mode === 'auto_book' ? 'Flattening curved lines...' : 'Applying perspective warp...'
+  statusAnnouncement.value = dewarpNotice.value
+
+  const isBookSample =
+    activeSourceKind.value === 'sample' && activeSampleId.value === DEFAULT_BOOK_SAMPLE.id
+  const useClientDirectly =
+    isBookSample ||
+    activeSourceKind.value === 'upload' ||
+    scan.result?.trace.driver === 'browser_wasm' ||
+    sourceUrl.startsWith('blob:')
+
+  try {
+    if (useClientDirectly) {
+      await applyClientDewarp(sourceUrl, pageKey, mode, quadSnapshot, seq, controller.signal)
+      return
+    }
+
+    const bodyPayload: Record<string, unknown> = {
+      page: pageNumber,
+      profile,
+      ...(mode === 'perspective' ? { quad: quadSnapshot } : {}),
+    }
+
+    const { data } = await ocrFetchJson<PreprocessPreviewApiResponse>(
+      joinOcrUrl(
+        DEFAULT_OCR_PREFIX,
+        `/scans/${encodeURIComponent(requestScanId)}/preprocess-preview`,
+      ),
+      {
+        method: 'POST',
+        signal: controller.signal,
+        body: JSON.stringify(bodyPayload),
+      },
+    )
+
+    if (
+      seq !== dewarpSeq ||
+      controller.signal.aborted ||
+      activeScan.value?.scan_id !== requestScanId
+    ) {
+      return
+    }
+
+    if (typeof data.after_preview_url === 'string' && data.after_preview_url.length > 0) {
+      setDewarpedPageUrl(pageKey, data.after_preview_url, null)
+      comparePercent.value = 50
+      isPerspectiveMode.value = false
+      stopCornerPointerTracking()
+      dewarpNotice.value =
+        mode === 'auto_book'
+          ? 'Book-curve dewarp applied via server pipeline.'
+          : '4-corner perspective dewarp applied via server pipeline.'
+      statusAnnouncement.value = dewarpNotice.value
+      return
+    }
+
+    await applyClientDewarp(sourceUrl, pageKey, mode, quadSnapshot, seq, controller.signal)
+  } catch (cause) {
+    if (
+      isAbortError(cause) ||
+      seq !== dewarpSeq ||
+      controller.signal.aborted ||
+      activeScan.value?.scan_id !== requestScanId
+    ) {
+      return
+    }
+
+    const isPreviewNotFound =
+      cause instanceof OcrApiError &&
+      (cause.status === 404 || cause.code === 'preview_not_found')
+
+    if (isPreviewNotFound) {
+      try {
+        await applyClientDewarp(sourceUrl, pageKey, mode, quadSnapshot, seq, controller.signal)
+        return
+      } catch (fallbackCause) {
+        if (isAbortError(fallbackCause) || seq !== dewarpSeq || controller.signal.aborted) {
+          return
+        }
+        dewarpError.value =
+          fallbackCause instanceof Error
+            ? fallbackCause.message
+            : 'Client-side dewarping failed.'
+        dewarpNotice.value = null
+        statusAnnouncement.value = `Error: ${dewarpError.value}`
+        return
+      }
+    }
+
+    dewarpError.value =
+      cause instanceof Error ? cause.message : 'Could not dewarp document preview.'
+    dewarpNotice.value = null
+    statusAnnouncement.value = `Error: ${dewarpError.value}`
+  } finally {
+    if (seq === dewarpSeq) {
+      dewarpAbortController = null
+      isDewarping.value = false
+    }
+  }
+}
+
+function revertDewarp(): void {
+  const pageKey = String(activePage.value)
+  cancelPendingDewarpOperations()
+
+  const prevUrl = dewarpedPreviewUrlsByPage.value[pageKey]
+  if (prevUrl !== undefined) {
+    revokeDewarpBlobUrl(prevUrl)
+  }
+  dewarpedBlobsByPage.delete(pageKey)
+
+  const nextUrls = { ...dewarpedPreviewUrlsByPage.value }
+  delete nextUrls[pageKey]
+  dewarpedPreviewUrlsByPage.value = nextUrls
+  dewarpBlobVersion.value += 1
+
+  isPerspectiveMode.value = false
+  comparePercent.value = 50
+  dewarpError.value = null
+  dewarpNotice.value = 'Reverted to original page image.'
+  statusAnnouncement.value = dewarpNotice.value
+}
+
+async function rescanDewarped(): Promise<void> {
+  const scan = activeScan.value
+  const pageNumber = activePage.value
+  const pageKey = String(pageNumber)
+  const blob = dewarpedBlobsByPage.get(pageKey)
+  if (scan === null || blob === undefined || isDewarping.value || isRescanningDewarped.value) {
+    return
+  }
+
+  rescanSeq += 1
+  const seq = rescanSeq
+  rescanAbortController?.abort()
+  const controller = new AbortController()
+  rescanAbortController = controller
+  const requestScanId = scan.scan_id
+
+  isRescanningDewarped.value = true
+  dewarpError.value = null
+  dewarpNotice.value = 'Re-scanning dewarped image in your browser...'
+  statusAnnouncement.value = dewarpNotice.value
+
+  try {
+    const baseName = (activeFilename.value || 'page').replace(/\.[^.]+$/, '') || 'page'
+    const file = new File([blob], `${baseName}-dewarped.jpg`, {
+      type: blob.type || 'image/jpeg',
+    })
+
+    const result = await browserOcr.scanWithBrowserWasm(file, {
+      profile: 'book_page',
+      syncToServer: false,
+      zeroServerImage: true,
+    })
+
+    if (
+      seq !== rescanSeq ||
+      controller.signal.aborted ||
+      activeScan.value?.scan_id !== requestScanId
+    ) {
+      return
+    }
+
+    if (result === null) {
+      if (browserOcr.status.value === 'cancelled') {
+        return
+      }
+      throw new Error(browserOcr.error.value ?? 'Could not re-scan dewarped image.')
+    }
+
+    const currentScan = activeScan.value
+    if (currentScan !== null) {
+      activeScan.value = {
+        ...currentScan,
+        result,
+      }
+    }
+
+    originalRawText.value = result.text
+    rawText.value = result.text
+    const mapped = autoMapOcrResult(result)
+    docKind.value = mapped.docKind
+    vendorName.value = mapped.vendorName
+    invoiceNumber.value = mapped.invoiceNumber
+    issuedAt.value = mapped.issuedAt
+    dueAt.value = mapped.dueAt
+    currency.value = mapped.currency
+    taxAmount.value = mapped.taxAmount
+    totalAmount.value = mapped.totalAmount
+    detectedSubtotal.value = mapped.detectedSubtotal
+    lineItems.value = mapped.lineItems
+    fieldBboxes.value = mapped.fieldBboxes
+    templateName.value = buildDefaultTemplateName(mapped.vendorName, mapped.docKind)
+    if (isBookSampleActive.value) {
+      isRawTextOpen.value = true
+    }
+
+    const wordCount = result.text.trim().length > 0 ? result.text.trim().split(/\s+/).length : 0
+    dewarpNotice.value = `Re-scanned dewarped image (${wordCount} word${wordCount === 1 ? '' : 's'} extracted).`
+    statusAnnouncement.value = dewarpNotice.value
+  } catch (cause) {
+    if (isAbortError(cause) || seq !== rescanSeq || controller.signal.aborted) {
+      return
+    }
+    dewarpError.value =
+      cause instanceof Error ? cause.message : 'Failed to re-scan dewarped image.'
+    dewarpNotice.value = null
+    statusAnnouncement.value = `Error: ${dewarpError.value}`
+  } finally {
+    if (seq === rescanSeq) {
+      rescanAbortController = null
+      isRescanningDewarped.value = false
+    }
   }
 }
 
@@ -1503,7 +2156,7 @@ function getNormalizedPointerPoint(event: PointerEvent): { x: number; y: number 
 }
 
 function handlePreviewPointerDown(event: PointerEvent): void {
-  if (!isDrawMode.value || step.value !== 'edit') {
+  if (!isDrawMode.value || isDewarpMode.value || step.value !== 'edit') {
     return
   }
   if (event.pointerType === 'mouse' && event.button !== 0) {
@@ -1593,12 +2246,20 @@ function handleGlobalKeydown(event: KeyboardEvent): void {
   if (event.key !== 'Escape' || step.value !== 'edit') {
     return
   }
+  if (activeCornerIndex !== null) {
+    event.preventDefault()
+    stopCornerPointerTracking()
+    statusAnnouncement.value = 'Cancelled corner adjustment.'
+    return
+  }
+  if (isDewarpMode.value) {
+    event.preventDefault()
+    closeDewarpMode(true)
+    return
+  }
   if (isPointerDragging.value) {
     event.preventDefault()
-    isPointerDragging.value = false
-    activePointerId = null
-    dragStartPoint.value = null
-    dragBox.value = null
+    clearDrawDragState()
     statusAnnouncement.value = 'Cancelled selection box.'
     return
   }
@@ -2154,6 +2815,9 @@ async function saveTemplate(): Promise<void> {
 
     savedTemplate.value = responseData
     isDrawMode.value = false
+    isDewarpMode.value = false
+    isPerspectiveMode.value = false
+    stopCornerPointerTracking()
     step.value = 'preview'
     statusAnnouncement.value = `Saved template "${responseData.name}". Showing read-only preview.`
   } catch (cause) {
@@ -2315,7 +2979,7 @@ onBeforeUnmount(() => {
     <section
       v-if="step === 'upload'"
       aria-labelledby="simple-upload-heading"
-      class="mx-auto flex w-full max-w-2xl flex-col gap-5 py-2"
+      class="mx-auto flex w-full max-w-4xl flex-col gap-5 py-2"
     >
       <div class="demo-workspace-surface flex flex-col gap-5 p-6 sm:p-8">
         <div class="flex flex-col gap-1 text-center">
@@ -2376,7 +3040,7 @@ onBeforeUnmount(() => {
           <p class="text-center text-xs font-medium text-slate-600 dark:text-slate-400">
             Or try a sample document
           </p>
-          <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <button
               type="button"
               :disabled="isBusy"
@@ -2402,6 +3066,20 @@ onBeforeUnmount(() => {
               </span>
               <span class="text-xs text-slate-600 dark:text-slate-400">
                 Harbor Market · 5 line items
+              </span>
+            </button>
+
+            <button
+              type="button"
+              :disabled="isBusy"
+              class="ocr-focus-ring flex min-h-[44px] flex-col items-start gap-0.5 rounded-lg border border-(--demo-control-border) bg-(--demo-surface) px-4 py-2.5 text-left transition-colors hover:border-teal-700 hover:bg-teal-50/60 disabled:cursor-not-allowed disabled:opacity-60 dark:hover:border-teal-400 dark:hover:bg-teal-950/40"
+              @click="loadAndScanSample(bookSample)"
+            >
+              <span class="text-sm font-medium text-slate-900 dark:text-slate-100">
+                Try warped book page (JPG)
+              </span>
+              <span class="text-xs text-slate-600 dark:text-slate-400">
+                MIT curved book photo · Dewarp demo
               </span>
             </button>
           </div>
@@ -2455,6 +3133,15 @@ onBeforeUnmount(() => {
 
         <div class="flex flex-wrap items-center gap-2">
           <button
+            v-if="activeSampleId !== DEFAULT_INVOICE_SAMPLE.id"
+            type="button"
+            :disabled="isBusy"
+            class="ocr-focus-ring inline-flex min-h-[34px] items-center rounded-lg border border-(--demo-border-strong) bg-(--demo-surface) px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50 dark:text-slate-200 dark:hover:bg-slate-800"
+            @click="loadAndScanSample(invoiceSample)"
+          >
+            Try invoice (PDF)
+          </button>
+          <button
             v-if="activeSampleId !== DEFAULT_RECEIPT_SAMPLE.id"
             type="button"
             :disabled="isBusy"
@@ -2464,13 +3151,13 @@ onBeforeUnmount(() => {
             Try receipt (PNG)
           </button>
           <button
-            v-else
+            v-if="activeSampleId !== DEFAULT_BOOK_SAMPLE.id"
             type="button"
             :disabled="isBusy"
             class="ocr-focus-ring inline-flex min-h-[34px] items-center rounded-lg border border-(--demo-border-strong) bg-(--demo-surface) px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50 dark:text-slate-200 dark:hover:bg-slate-800"
-            @click="loadAndScanSample(invoiceSample)"
+            @click="loadAndScanSample(bookSample)"
           >
-            Try invoice (PDF)
+            Try warped book (JPG)
           </button>
 
           <button
@@ -2533,44 +3220,93 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- Active 2-Column Workspace -->
-      <div v-else class="grid grid-cols-1 items-start gap-6 xl:grid-cols-12">
+      <template v-else>
+        <!-- Book Page Dewarp Helper Note -->
+        <div
+          v-if="isBookSampleActive"
+          role="note"
+          class="rounded-xl border border-teal-300 bg-teal-50/90 px-4 py-3 text-xs font-medium text-teal-950 dark:border-teal-600/60 dark:bg-teal-950/50 dark:text-teal-100"
+        >
+          Book page sample loaded — click <strong>Dewarp</strong> next to Document preview to flatten curved lines, then compare Before / After.
+        </div>
+
+        <div class="grid grid-cols-1 items-start gap-6 xl:grid-cols-12">
         <!-- Left: Document Preview -->
         <div class="demo-workspace-surface flex flex-col gap-3 p-4 xl:sticky xl:top-24 xl:col-span-5">
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <h2 class="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Document preview
-            </h2>
-            <button
-              type="button"
-              :aria-pressed="isDrawMode"
-              class="ocr-focus-ring inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border px-3 py-1 text-xs font-medium transition-colors"
-              :class="
-                isDrawMode
-                  ? 'border-teal-700 bg-teal-700 text-white dark:border-teal-400 dark:bg-teal-400 dark:text-slate-950'
-                  : 'border-(--demo-control-border) bg-(--demo-surface) text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800'
-              "
-              @click="toggleDrawMode"
-            >
-              <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M5 3H3v2" />
-                <path d="M19 3h2v2" />
-                <path d="M21 19v2h-2" />
-                <path d="M5 21H3v-2" />
-                <path d="M9 3h1" />
-                <path d="M14 3h1" />
-                <path d="M9 21h1" />
-                <path d="M14 21h1" />
-                <path d="M3 9v1" />
-                <path d="M3 14v1" />
-                <path d="M21 9v1" />
-                <path d="M21 14v1" />
-              </svg>
-              <span>{{ isDrawMode ? 'Drawing active' : 'Draw box to OCR' }}</span>
-            </button>
+            <div class="flex flex-wrap items-center gap-2">
+              <h2 class="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Document preview
+              </h2>
+              <span
+                v-if="activePageIsDewarped"
+                class="rounded-full border border-teal-300 bg-teal-50 px-2 py-0.5 text-[11px] font-semibold text-teal-900 dark:border-teal-500/60 dark:bg-teal-950/60 dark:text-teal-200"
+              >
+                Dewarped
+              </span>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                :aria-pressed="isDrawMode"
+                class="ocr-focus-ring inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors"
+                :class="
+                  isDrawMode
+                    ? 'border-teal-700 bg-teal-700 text-white dark:border-teal-400 dark:bg-teal-400 dark:text-slate-950'
+                    : 'border-(--demo-control-border) bg-(--demo-surface) text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800'
+                "
+                @click="toggleDrawMode"
+              >
+                <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M5 3H3v2" />
+                  <path d="M19 3h2v2" />
+                  <path d="M21 19v2h-2" />
+                  <path d="M5 21H3v-2" />
+                  <path d="M9 3h1" />
+                  <path d="M14 3h1" />
+                  <path d="M9 21h1" />
+                  <path d="M14 21h1" />
+                  <path d="M3 9v1" />
+                  <path d="M3 14v1" />
+                  <path d="M21 9v1" />
+                  <path d="M21 14v1" />
+                </svg>
+                <span>{{ isDrawMode ? 'Drawing active' : 'Draw box to OCR' }}</span>
+              </button>
+
+              <button
+                ref="dewarpToggleBtn"
+                type="button"
+                :aria-pressed="isDewarpMode"
+                :disabled="isDewarping || activePreviewUrl === null"
+                class="ocr-focus-ring inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50"
+                :class="
+                  isDewarpMode
+                    ? 'border-teal-700 bg-teal-700 text-white dark:border-teal-400 dark:bg-teal-400 dark:text-slate-950'
+                    : 'border-(--demo-control-border) bg-(--demo-surface) text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800'
+                "
+                @click="toggleDewarpMode"
+              >
+                <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M4 7c4-2 12-2 16 0" />
+                  <path d="M4 17c4-2 12-2 16 0" />
+                  <path d="M4 7v10" />
+                  <path d="M20 7v10" />
+                </svg>
+                <span>Dewarp</span>
+              </button>
+            </div>
           </div>
 
           <p class="text-xs text-slate-600 dark:text-slate-400">
-            <template v-if="isDrawMode">
+            <template v-if="isDewarpMode && isPerspectiveMode">
+              Drag corner handles 1–4 or use arrow keys (Shift for 5%), then apply perspective. Press Escape to exit.
+            </template>
+            <template v-else-if="isDewarpMode">
+              Flatten curved book lines automatically or adjust 4-corner perspective handles. Press Escape to close.
+            </template>
+            <template v-else-if="isDrawMode">
               Drag on the document to read text inside a box. Press Escape to exit drawing mode.
             </template>
             <template v-else>
@@ -2578,12 +3314,140 @@ onBeforeUnmount(() => {
             </template>
           </p>
 
+          <!-- Inline Dewarp Controls Panel -->
+          <div
+            v-if="isDewarpMode || activePageIsDewarped"
+            role="region"
+            aria-label="Dewarp controls"
+            class="flex flex-col gap-2.5 rounded-lg border border-(--demo-border) bg-(--demo-surface-inset) p-3"
+          >
+            <div class="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                :disabled="isDewarping || isRescanningDewarped || basePreviewUrl === null"
+                class="ocr-focus-ring inline-flex min-h-[30px] items-center rounded-md bg-teal-700 px-2.5 py-1 text-xs font-semibold text-white transition-colors hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-55 dark:bg-teal-400 dark:text-slate-950 dark:hover:bg-teal-300"
+                @click="runDewarp('auto_book')"
+              >
+                {{ isDewarping ? 'Dewarping...' : 'Auto-flatten (book curve)' }}
+              </button>
+
+              <button
+                v-if="isDewarpMode"
+                type="button"
+                :aria-pressed="isPerspectiveMode"
+                :disabled="isDewarping || basePreviewUrl === null"
+                class="ocr-focus-ring inline-flex min-h-[30px] items-center rounded-md border px-2.5 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-55"
+                :class="
+                  isPerspectiveMode
+                    ? 'border-teal-700 bg-teal-50 text-teal-950 dark:border-teal-400 dark:bg-teal-950/60 dark:text-teal-100'
+                    : 'border-(--demo-control-border) bg-(--demo-surface) text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800'
+                "
+                @click="togglePerspectiveMode"
+              >
+                4-corner perspective
+              </button>
+
+              <template v-if="isDewarpMode && isPerspectiveMode">
+                <button
+                  type="button"
+                  :disabled="isDewarping"
+                  class="ocr-focus-ring inline-flex min-h-[30px] items-center rounded-md border border-(--demo-control-border) bg-(--demo-surface) px-2.5 py-1 text-xs font-medium text-slate-800 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-55 dark:text-slate-100 dark:hover:bg-slate-800"
+                  @click="resetDewarpCorners"
+                >
+                  Reset corners
+                </button>
+                <button
+                  type="button"
+                  :disabled="isDewarping || basePreviewUrl === null"
+                  class="ocr-focus-ring inline-flex min-h-[30px] items-center rounded-md bg-teal-700 px-2.5 py-1 text-xs font-semibold text-white hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-55 dark:bg-teal-400 dark:text-slate-950 dark:hover:bg-teal-300"
+                  @click="runDewarp('perspective')"
+                >
+                  Apply perspective
+                </button>
+              </template>
+
+              <button
+                v-if="activePageIsDewarped"
+                type="button"
+                :disabled="isDewarping || isRescanningDewarped"
+                class="ocr-focus-ring inline-flex min-h-[30px] items-center rounded-md border border-(--demo-control-border) bg-(--demo-surface) px-2.5 py-1 text-xs font-medium text-slate-800 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-55 dark:text-slate-100 dark:hover:bg-slate-800"
+                @click="revertDewarp"
+              >
+                Revert original
+              </button>
+
+              <button
+                v-if="activePageIsDewarped && activePageHasDewarpedBlob"
+                type="button"
+                :disabled="isDewarping || isRescanningDewarped"
+                class="ocr-focus-ring inline-flex min-h-[30px] items-center rounded-md border border-teal-700 bg-teal-50 px-2.5 py-1 text-xs font-semibold text-teal-950 hover:bg-teal-100 disabled:cursor-not-allowed disabled:opacity-55 dark:border-teal-400 dark:bg-teal-950/60 dark:text-teal-100 dark:hover:bg-teal-900/60"
+                @click="rescanDewarped"
+              >
+                {{ isRescanningDewarped ? 'Re-scanning...' : 'Re-scan dewarped' }}
+              </button>
+
+              <button
+                v-if="isDewarpMode"
+                type="button"
+                class="ocr-focus-ring ml-auto inline-flex min-h-[30px] items-center rounded-md px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800"
+                @click="closeDewarpMode(true)"
+              >
+                Close
+              </button>
+            </div>
+
+            <div
+              v-if="showDewarpCompare"
+              class="flex flex-col gap-1 border-t border-(--demo-border) pt-2"
+            >
+              <div class="flex items-center justify-between gap-2 text-[11px] font-medium text-slate-700 dark:text-slate-300">
+                <label :for="dewarpCompareSliderId">Before / After split</label>
+                <span class="tabular-nums">
+                  {{ comparePercent }}%
+                  ({{ comparePercent === 0 ? 'Before' : comparePercent === 100 ? 'After' : 'Split' }})
+                </span>
+              </div>
+              <div class="flex items-center gap-2 text-[10px] font-medium text-slate-600 dark:text-slate-400">
+                <span>Before</span>
+                <input
+                  :id="dewarpCompareSliderId"
+                  v-model.number="comparePercent"
+                  type="range"
+                  min="0"
+                  max="100"
+                  step="1"
+                  class="ocr-focus-ring h-2 flex-1 cursor-pointer accent-teal-700 dark:accent-teal-400"
+                />
+                <span>After</span>
+              </div>
+            </div>
+
+            <p :id="dewarpCornerHintId" class="sr-only">
+              Use arrow keys to nudge corner by 1%, hold Shift for 5%, or drag with pointer.
+            </p>
+
+            <p
+              v-if="dewarpError !== null"
+              role="alert"
+              class="text-xs font-medium text-red-800 dark:text-red-200"
+            >
+              {{ dewarpError }}
+            </p>
+            <p
+              v-else-if="dewarpNotice !== null"
+              role="status"
+              class="text-xs font-medium text-teal-900 dark:text-teal-200"
+            >
+              {{ dewarpNotice }}
+            </p>
+          </div>
+
           <div class="max-h-[72vh] overflow-auto rounded-lg border border-(--demo-border) bg-slate-100 p-2 dark:bg-slate-900">
             <div
               v-if="activePreviewUrl !== null"
               ref="previewFrame"
               class="relative mx-auto w-full select-none overflow-hidden rounded bg-white shadow-sm"
-              :class="isDrawMode ? 'cursor-crosshair touch-none' : ''"
+              :class="isDrawMode && !isDewarpMode ? 'cursor-crosshair touch-none' : ''"
               :style="{ aspectRatio: frameAspectRatio }"
               @pointerdown="handlePreviewPointerDown"
               @pointermove="handlePreviewPointerMove"
@@ -2591,7 +3455,7 @@ onBeforeUnmount(() => {
               @pointercancel="handlePreviewPointerCancel"
             >
               <img
-                :src="activePreviewUrl"
+                :src="isPerspectiveMode && basePreviewUrl !== null ? basePreviewUrl : showDewarpCompare && basePreviewUrl !== null ? basePreviewUrl : activePreviewUrl"
                 :alt="`Page ${activePage} preview of ${activeFilename || 'document'}`"
                 draggable="false"
                 class="block h-full w-full select-none"
@@ -2599,8 +3463,43 @@ onBeforeUnmount(() => {
                 @load="handlePreviewImageLoad"
               />
 
+              <!-- Dewarped Before/After Split Overlay -->
+              <template v-if="showDewarpCompare && activeDewarpedUrl !== null">
+                <img
+                  :src="activeDewarpedUrl"
+                  :alt="`Dewarped page ${activePage} of ${activeFilename || 'document'}`"
+                  draggable="false"
+                  class="pointer-events-none absolute inset-0 block h-full w-full select-none"
+                  :style="dewarpAfterClipStyle"
+                  aria-hidden="true"
+                />
+                <div
+                  class="pointer-events-none absolute inset-y-0 z-20 w-0.5 bg-teal-600 shadow"
+                  :style="{ left: `${comparePercent}%` }"
+                  aria-hidden="true"
+                />
+                <span
+                  v-if="comparePercent > 8"
+                  class="pointer-events-none absolute left-2 top-2 z-20 rounded bg-teal-900/90 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-white shadow"
+                  aria-hidden="true"
+                >
+                  After
+                </span>
+                <span
+                  v-if="comparePercent < 92"
+                  class="pointer-events-none absolute right-2 top-2 z-20 rounded bg-slate-900/85 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-white shadow"
+                  aria-hidden="true"
+                >
+                  Before
+                </span>
+              </template>
+
               <!-- Non-interactive highlight overlay -->
-              <div class="pointer-events-none absolute inset-0" aria-hidden="true">
+              <div
+                v-if="!(isDewarpMode && isPerspectiveMode)"
+                class="pointer-events-none absolute inset-0"
+                aria-hidden="true"
+              >
                 <div
                   v-for="overlay in visibleFieldOverlays"
                   :key="overlay.key"
@@ -2627,6 +3526,39 @@ onBeforeUnmount(() => {
                   :style="bboxStyle(activeSelectionBox)"
                 />
               </div>
+
+              <!-- 4-corner perspective dewarp polygon & keyboard/pointer handles -->
+              <template v-if="isDewarpMode && isPerspectiveMode">
+                <svg
+                  class="pointer-events-none absolute inset-0 z-20 h-full w-full"
+                  viewBox="0 0 100 100"
+                  preserveAspectRatio="none"
+                  aria-hidden="true"
+                >
+                  <polygon
+                    :points="dewarpPolygonSvg"
+                    fill="rgba(13, 148, 136, 0.14)"
+                    stroke="#0f766e"
+                    stroke-width="2"
+                    vector-effect="non-scaling-stroke"
+                  />
+                </svg>
+
+                <button
+                  v-for="(pt, idx) in dewarpQuad"
+                  :key="`simple-dewarp-corner-${idx}`"
+                  type="button"
+                  :aria-label="`${idx + 1}: ${DEWARP_CORNER_LABELS[idx] ?? 'Corner'}: x ${Math.round(pt.x * 100)}%, y ${Math.round(pt.y * 100)}%`"
+                  :aria-describedby="dewarpCornerHintId"
+                  :disabled="isDewarping"
+                  class="ocr-focus-ring absolute z-30 flex h-7 w-7 -translate-x-1/2 -translate-y-1/2 cursor-grab touch-none items-center justify-center rounded-full border-2 border-white bg-teal-700 text-xs font-bold text-white shadow-md active:cursor-grabbing disabled:cursor-not-allowed disabled:opacity-60 dark:border-slate-900 dark:bg-teal-400 dark:text-slate-950"
+                  :style="{ left: `${pt.x * 100}%`, top: `${pt.y * 100}%` }"
+                  @pointerdown.stop="onDewarpCornerPointerDown(idx as 0 | 1 | 2 | 3, $event)"
+                  @keydown="onDewarpCornerKeydown(idx as 0 | 1 | 2 | 3, $event)"
+                >
+                  {{ idx + 1 }}
+                </button>
+              </template>
             </div>
 
             <div
@@ -2847,14 +3779,14 @@ onBeforeUnmount(() => {
             </div>
 
             <div class="overflow-x-auto rounded-lg border border-(--demo-border)">
-              <table class="w-full min-w-[520px] border-collapse text-sm">
+              <table class="w-full min-w-[600px] border-collapse text-sm">
                 <caption class="sr-only">Editable line items and costs</caption>
                 <thead class="bg-(--demo-surface-inset) text-xs font-medium text-slate-700 dark:text-slate-300">
                   <tr>
-                    <th scope="col" class="px-3 py-2.5 text-left">Description</th>
-                    <th scope="col" class="w-20 px-2 py-2.5 text-right">Qty</th>
-                    <th scope="col" class="w-28 px-2 py-2.5 text-right">Unit price</th>
-                    <th scope="col" class="w-28 px-2 py-2.5 text-right">Amount</th>
+                    <th scope="col" class="min-w-[200px] px-3 py-2.5 text-left">Description</th>
+                    <th scope="col" class="w-16 px-2 py-2.5 text-right">Qty</th>
+                    <th scope="col" class="w-24 px-2 py-2.5 text-right">Unit price</th>
+                    <th scope="col" class="w-24 px-2 py-2.5 text-right">Amount</th>
                     <th scope="col" class="w-11 px-2 py-2.5 text-center">
                       <span class="sr-only">Remove</span>
                     </th>
@@ -2997,7 +3929,11 @@ onBeforeUnmount(() => {
           </div>
 
           <!-- Collapsible Raw OCR Text -->
-          <details class="rounded-lg border border-(--demo-border) bg-(--demo-surface-inset)">
+          <details
+            :open="isRawTextOpen"
+            class="rounded-lg border border-(--demo-border) bg-(--demo-surface-inset)"
+            @toggle="onRawTextDetailsToggle"
+          >
             <summary class="ocr-focus-ring cursor-pointer select-none rounded-lg px-4 py-2.5 text-xs font-medium text-slate-700 hover:bg-slate-200/50 dark:text-slate-200 dark:hover:bg-slate-800/60">
               Edit extracted text
             </summary>
@@ -3079,6 +4015,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
       </div>
+      </template>
     </section>
 
     <!-- Step 3: Read-Only Preview (ZERO input, textarea, or select elements) -->
@@ -3130,9 +4067,17 @@ onBeforeUnmount(() => {
         <!-- Left: Read-Only Document Preview -->
         <div class="demo-workspace-surface flex flex-col gap-3 p-4 xl:sticky xl:top-24 xl:col-span-5">
           <div class="flex items-center justify-between gap-2">
-            <h2 class="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Source document
-            </h2>
+            <div class="flex items-center gap-2">
+              <h2 class="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Source document
+              </h2>
+              <span
+                v-if="activePageIsDewarped"
+                class="rounded-full border border-teal-300 bg-teal-50 px-2 py-0.5 text-[11px] font-semibold text-teal-900 dark:border-teal-500/60 dark:bg-teal-950/60 dark:text-teal-200"
+              >
+                Dewarped
+              </span>
+            </div>
             <span class="truncate text-xs text-slate-600 dark:text-slate-400">
               {{ activeFilename }}
             </span>
