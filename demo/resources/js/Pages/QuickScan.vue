@@ -207,6 +207,7 @@ interface PreprocessPreviewApiResponse {
   before_score?: number | null
   after_score?: number | null
   confidence_delta?: number | null
+  applied_stages?: readonly string[]
 }
 
 const isReocringRegion = shallowRef(false)
@@ -658,16 +659,18 @@ async function applyClientDewarpForPage(
   sourceUrl: string,
   pageKey: string,
   requestScanId: string,
-  mode: 'auto_book' | 'perspective',
+  mode: 'auto_flatten' | 'auto_book' | 'perspective',
   quad: QuadPoints | null,
   seq: number,
   signal: AbortSignal,
 ): Promise<void> {
   const result = await dewarpImageFromUrl(
     sourceUrl,
-    mode === 'auto_book'
-      ? { mode: 'auto_book', maxSide: 1800 }
-      : { mode: 'perspective', quad: quad ?? defaultQuadForRect(1, 1), maxSide: 1800 },
+    mode === 'auto_flatten'
+      ? { mode: 'auto_flatten', maxSide: 1800 }
+      : mode === 'auto_book'
+        ? { mode: 'auto_book', maxSide: 1800 }
+        : { mode: 'perspective', quad: quad ?? defaultQuadForRect(1, 1), maxSide: 1800 },
   )
 
   if (
@@ -700,7 +703,18 @@ async function applyClientDewarpForPage(
     }
   }
 
-  if (mode === 'auto_book' && 'applied' in result) {
+  if (mode === 'auto_flatten' && 'method' in result) {
+    if (result.method === 'coons_patch') {
+      statusMessage.value =
+        'Auto-flattened sheet boundaries (desk cropped & edges straightened).'
+    } else if (result.method === 'both') {
+      statusMessage.value = 'Auto-flattened sheet boundaries and curved text lines.'
+    } else if (result.method === 'book_curve') {
+      statusMessage.value = `Book-curve dewarp applied (max shift ${Math.round(result.maxShiftPx)} px).`
+    } else {
+      statusMessage.value = 'Page appears flat — no flatten needed.'
+    }
+  } else if (mode === 'auto_book' && 'applied' in result) {
     statusMessage.value = result.applied
       ? `Applied book-curve dewarp (max shift ${Math.round(result.maxShiftPx)} px).`
       : 'Page appears flat — no curve shift needed.'
@@ -711,7 +725,7 @@ async function applyClientDewarpForPage(
 
 async function handleSplitViewDewarpApply(payload: {
   page: number
-  mode: 'auto_book' | 'perspective'
+  mode: 'auto_flatten' | 'auto_book' | 'perspective'
   quad: QuadPoints | null
   profile: OcrProfile
 }): Promise<void> {
@@ -750,9 +764,11 @@ async function handleSplitViewDewarpApply(payload: {
   isDewarping.value = true
   localError.value = null
   statusMessage.value =
-    payload.mode === 'auto_book'
-      ? `Applying book-curve dewarp on page ${pageNumber}...`
-      : `Applying perspective dewarp on page ${pageNumber}...`
+    payload.mode === 'auto_flatten'
+      ? `Auto-flattening page ${pageNumber}...`
+      : payload.mode === 'auto_book'
+        ? `Applying book-curve dewarp on page ${pageNumber}...`
+        : `Applying perspective dewarp on page ${pageNumber}...`
 
   const canUseServer =
     requestScanId.length > 0 &&
@@ -805,10 +821,25 @@ async function handleSplitViewDewarpApply(payload: {
             },
           }
         }
-        statusMessage.value =
-          payload.mode === 'auto_book'
-            ? 'Applied book-curve dewarp.'
-            : 'Perspective dewarp applied.'
+        const appliedStages = Array.isArray(data.applied_stages) ? data.applied_stages : []
+        const hasAutoFlatten = appliedStages.includes('auto_flatten')
+        const hasBookCurve = appliedStages.includes('book_spine_curvature')
+        if (payload.mode === 'auto_flatten') {
+          statusMessage.value =
+            hasAutoFlatten && hasBookCurve
+              ? 'Auto-flattened sheet boundaries and book-curve stages via server.'
+              : hasAutoFlatten
+                ? 'Auto-flattened sheet boundaries via server.'
+                : hasBookCurve
+                  ? 'Applied book-curve dewarp via server.'
+                  : 'Auto-flatten completed via server.'
+        } else if (payload.mode === 'auto_book') {
+          statusMessage.value = hasAutoFlatten
+            ? 'Auto-flattened sheet boundaries and applied book-curve dewarp.'
+            : 'Applied book-curve dewarp.'
+        } else {
+          statusMessage.value = 'Perspective dewarp applied.'
+        }
         return
       }
     }
