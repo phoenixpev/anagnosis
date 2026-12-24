@@ -135,12 +135,26 @@ final class ExtractionController extends Controller
     {
         $validated = $request->validate([
             'note' => ['required', 'string', 'max:4000'],
+            'field' => ['nullable', 'string', 'max:120'],
+            'version_lock' => ['nullable', 'integer', 'min:1'],
         ]);
 
         $note = is_string($validated['note'] ?? null) ? $validated['note'] : '';
+        $rawField = $validated['field'] ?? null;
+        $field = is_string($rawField) && trim($rawField) !== '' ? trim($rawField) : 'general';
+        $rawVersion = $validated['version_lock'] ?? null;
+        $expectedVersion = is_int($rawVersion)
+            ? $rawVersion
+            : (is_string($rawVersion) && ctype_digit($rawVersion) && (int) $rawVersion >= 1 ? (int) $rawVersion : null);
 
         try {
-            $updated = $actions->addNote($extraction, $note, $request->user());
+            $updated = $actions->addNote(
+                extractionId: $extraction,
+                note: $note,
+                user: $request->user(),
+                field: $field,
+                expectedVersion: $expectedVersion,
+            );
         } catch (OcrException $e) {
             return response()->json($e->toArray(), $e->httpStatus);
         }
