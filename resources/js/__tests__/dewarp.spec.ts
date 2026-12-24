@@ -5,7 +5,11 @@ import { nextTick } from 'vue';
 import OcrPreprocessCanvas from '../components/OcrPreprocessCanvas.vue';
 import OcrResultSplitView from '../components/OcrResultSplitView.vue';
 import type { QuadPoints, ScanResponse } from '../types';
-import { estimateBookCurvatureField, isIdentityQuad } from '../utils/dewarp';
+import {
+  detectDocumentSheet,
+  estimateBookCurvatureField,
+  isIdentityQuad,
+} from '../utils/dewarp';
 import { defaultQuadForRect } from '../utils/geometry';
 
 const mountedWrappers: VueWrapper[] = [];
@@ -194,8 +198,123 @@ describe('estimateBookCurvatureField', () => {
   });
 });
 
+function buildSyntheticCurvedSheetLuma(
+  width: number,
+  height: number,
+  corners: QuadPoints,
+  edgeBowPx: number,
+): Float32Array {
+  const luma = new Float32Array(width * height);
+  luma.fill(35);
+
+  const [tl, tr, br, bl] = corners;
+  const scaleX = width - 1;
+  const scaleY = height - 1;
+
+  for (let y = 0; y < height; y += 1) {
+    const ny = y / scaleY;
+    for (let x = 0; x < width; x += 1) {
+      const nx = x / scaleX;
+
+      // Approximate parametric bounds along curved sheet edges.
+      const leftBound = tl.x + (bl.x - tl.x) * ny - (edgeBowPx / scaleX) * Math.sin(Math.PI * ny);
+      const rightBound = tr.x + (br.x - tr.x) * ny + (edgeBowPx / scaleX) * Math.sin(Math.PI * ny);
+      if (nx < leftBound || nx > rightBound) {
+        continue;
+      }
+
+      const u = (nx - leftBound) / Math.max(1e-6, rightBound - leftBound);
+      const topBound = tl.y + (tr.y - tl.y) * u + (edgeBowPx / scaleY) * Math.sin(Math.PI * u);
+      const bottomBound = bl.y + (br.y - bl.y) * u + (edgeBowPx / scaleY) * Math.sin(Math.PI * u);
+      if (ny < topBound || ny > bottomBound) {
+        continue;
+      }
+
+      const v = (ny - topBound) / Math.max(1e-6, bottomBound - topBound);
+      // Paint faint dark horizontal bars inside the sheet to mimic printed lines.
+      const isInk = u > 0.14 && u < 0.86 && v > 0.12 && v < 0.88 && Math.floor(v * 20) % 2 === 1 && (v * 20) % 1 < 0.35;
+      luma[y * width + x] = isInk ? 70 : 235;
+    }
+  }
+
+  return luma;
+}
+
+describe('detectDocumentSheet', () => {
+  it('detects a skewed and curved bright sheet on a dark slate background', () => {
+    const width = 260;
+    const height = 320;
+    const expectedCorners: QuadPoints = [
+      { x: 0.18, y: 0.14 },
+      { x: 0.8, y: 0.1 },
+      { x: 0.86, y: 0.86 },
+      { x: 0.12, y: 0.88 },
+    ];
+    const luma = buildSyntheticCurvedSheetLuma(width, height, expectedCorners, 10);
+
+    const sheet = detectDocumentSheet(luma, width, height);
+    expect(sheet).not.toBeNull();
+    if (sheet === null) {
+      return;
+    }
+
+    expect(sheet.top).toHaveLength(65);
+    expect(sheet.bottom).toHaveLength(65);
+    expect(sheet.left).toHaveLength(65);
+    expect(sheet.right).toHaveLength(65);
+
+    for (let i = 0; i < 4; i += 1) {
+      const actual = sheet.corners[i];
+      const expected = expectedCorners[i];
+      expect(actual).toBeDefined();
+      expect(expected).toBeDefined();
+      if (actual === undefined || expected === undefined) {
+        continue;
+      }
+      expect(Math.abs(actual.x - expected.x)).toBeLessThan(0.03);
+      expect(Math.abs(actual.y - expected.y)).toBeLessThan(0.03);
+    }
+
+    // Endpoints stay pinned to the detected corners.
+    expect(sheet.top[0]).toEqual(sheet.corners[0]);
+    expect(sheet.left[0]).toEqual(sheet.corners[0]);
+    expect(sheet.top[64]).toEqual(sheet.corners[1]);
+    expect(sheet.right[0]).toEqual(sheet.corners[1]);
+    expect(sheet.bottom[64]).toEqual(sheet.corners[2]);
+    expect(sheet.right[64]).toEqual(sheet.corners[2]);
+    expect(sheet.bottom[0]).toEqual(sheet.corners[3]);
+    expect(sheet.left[64]).toEqual(sheet.corners[3]);
+
+    // Midpoint of the bowed top edge lies strictly below the straight TL-TR chord.
+    const topMid = sheet.top[32];
+    const topChordY = (sheet.corners[0].y + sheet.corners[1].y) * 0.5;
+    expect(topMid).toBeDefined();
+    expect((topMid?.y ?? 0) - topChordY).toBeGreaterThan(0.015);
+  });
+
+  it('returns null for full-bleed white images and tiny images below 40x40', () => {
+    const fullBleed = new Float32Array(260 * 320);
+    fullBleed.fill(250);
+    expect(detectDocumentSheet(fullBleed, 260, 320)).toBeNull();
+
+    const lowContrastCorners: QuadPoints = [
+      { x: 0.2, y: 0.2 },
+      { x: 0.8, y: 0.2 },
+      { x: 0.8, y: 0.8 },
+      { x: 0.2, y: 0.8 },
+    ];
+    const lowContrast = buildSyntheticCurvedSheetLuma(200, 240, lowContrastCorners, 0).map((v) =>
+      v > 120 ? 205 : 175,
+    );
+    expect(detectDocumentSheet(new Float32Array(lowContrast), 200, 240)).toBeNull();
+
+    const tiny = buildSyntheticCurvedSheetLuma(39, 39, lowContrastCorners, 0);
+    expect(detectDocumentSheet(tiny, 39, 39)).toBeNull();
+  });
+});
+
 describe('OcrResultSplitView dewarp controls', () => {
-  it('enforces mutual exclusivity with Re-OCR region and emits auto_book, perspective, and revert payloads', async () => {
+  it('enforces mutual exclusivity with Re-OCR region and emits auto_flatten, perspective, and revert payloads', async () => {
     const wrapper = track(
       mount(OcrResultSplitView, {
         props: {
@@ -223,14 +342,14 @@ describe('OcrResultSplitView dewarp controls', () => {
     expect(wrapper.find('.ocr-sv-dewarp-bar').exists()).toBe(true);
     expect(wrapper.find('.ocr-sv-page-canvas').classes()).toContain('ocr-sv-dewarp-active');
 
-    // Auto-flatten emits book_page auto_book payload
-    const autoBtn = findButton(wrapper, 'Auto-flatten (book curve)');
+    // Auto-flatten emits book_page auto_flatten payload
+    const autoBtn = findButton(wrapper, 'Auto-flatten');
     expect(autoBtn).toBeDefined();
     await autoBtn?.trigger('click');
     expect(wrapper.emitted('dewarp-apply')?.[0]).toEqual([
       {
         page: 1,
-        mode: 'auto_book',
+        mode: 'auto_flatten',
         quad: null,
         profile: 'book_page',
       },
@@ -377,7 +496,7 @@ describe('OcrPreprocessCanvas dewarp fallback', () => {
     await dewarpTool?.trigger('click');
     await nextTick();
 
-    const autoBtn = findButton(wrapper, 'Auto-dewarp (book curve)');
+    const autoBtn = findButton(wrapper, 'Auto-flatten');
     expect(autoBtn).toBeDefined();
     await autoBtn?.trigger('click');
     await flushPromises();
