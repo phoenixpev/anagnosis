@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use App\Http\Controllers\DemoPlaygroundController;
 use App\Models\User;
 use Database\Seeders\DemoSeeder;
 use Illuminate\Support\Facades\Auth;
@@ -24,7 +25,7 @@ it('exposes v2.0 playground props including targets, debug-gated pipeline inspec
             ->component('Playground')
             ->has('targets', 2)
             ->where('targets.0.key', 'invoice')
-            ->where('targets.1.key', 'contact_quick_fill')
+            ->where('targets.1.key', 'contact')
             ->where('debugEnabled', true)
             ->has('pipelineTrace', fn (AssertableInertia $trace): AssertableInertia => $trace
                 ->hasAll(['engine', 'driver', 'data_locality', 'stage_timings_ms', 'cache_hit', 'retry_count'])
@@ -126,7 +127,7 @@ it('returns all 14 ExportFormat cases (6 v1.0 + 8 v2.0) and container limits fro
 it('returns schema for registered invoice target and 404 for unknown or unregistered class names on GET /playground/targets/{target}', function (): void {
     $this->seed(DemoSeeder::class);
 
-    $this->getJson('/playground/targets/invoice')
+    $targetResponse = $this->getJson('/playground/targets/invoice')
         ->assertOk()
         ->assertJsonPath('key', 'invoice')
         ->assertJsonPath('model_name', 'Invoice')
@@ -143,6 +144,17 @@ it('returns schema for registered invoice target and 404 for unknown or unregist
             'scaffolded_fields',
             'attribute_metadata',
         ]);
+
+    /** @var list<array{key: string, rules?: list<string>}> $targetFields */
+    $targetFields = $targetResponse->json('fields');
+    expect($targetFields)->not->toBeEmpty();
+    expect($targetFields[0])->toHaveKey('rules');
+    expect($targetFields[0]['rules'])->toBeArray();
+
+    $currencyField = collect($targetFields)->firstWhere('key', 'currency');
+    expect($currencyField)->not->toBeNull();
+    expect($currencyField['rules'])->toBe(['size:3']);
+    expect($targetResponse->json('field_rules.currency'))->toBe(['size:3']);
 
     foreach (['unknown-target', 'stdClass', 'User', 'App-Models-User', 'App%5CModels%5CUser'] as $candidate) {
         $this->getJson("/playground/targets/{$candidate}")->assertNotFound();
@@ -458,6 +470,47 @@ it('includes trace and stage_snapshots from POST /demo/playground/debug-match on
         ->assertJsonPath('debug_enabled', false)
         ->assertJsonPath('trace', null)
         ->assertJsonPath('stage_snapshots', []);
+
+    // In production with APP_DEBUG=false, debug inspector stays disabled even if demo.debug_inspector is true.
+    $originalEnv = app()['env'];
+    $originalDebug = config('app.debug');
+    try {
+        config()->set('demo.debug_inspector', true);
+        config()->set('app.debug', false);
+        app()['env'] = 'production';
+
+        $controller = app(DemoPlaygroundController::class);
+        $debugMethod = new ReflectionMethod($controller, 'isDebugInspectorEnabled');
+        expect($debugMethod->invoke($controller))->toBeFalse();
+
+        $this->withSession(['_token' => 'test-csrf-token'])
+            ->postJson(
+                '/demo/playground/debug-match',
+                ['sample_id' => '10-acme-invoice-2-tilted'],
+                ['X-CSRF-TOKEN' => 'test-csrf-token'],
+            )
+            ->assertOk()
+            ->assertJsonPath('debug_enabled', false)
+            ->assertJsonPath('trace', null)
+            ->assertJsonPath('stage_snapshots', []);
+
+        // Unauthenticated requests outside local/testing fail closed with 401.
+        Auth::logout();
+        app()['env'] = 'staging';
+        config()->set('demo.auto_auth_enabled', false);
+
+        $this->withSession(['_token' => 'test-csrf-token'])
+            ->postJson(
+                '/demo/playground/debug-match',
+                ['sample_id' => '10-acme-invoice-2-tilted'],
+                ['X-CSRF-TOKEN' => 'test-csrf-token'],
+            )
+            ->assertUnauthorized();
+    } finally {
+        Auth::logout();
+        app()['env'] = $originalEnv;
+        config()->set('app.debug', $originalDebug);
+    }
 });
 
 it('exposes four-eyes demo props on /batch and guards POST /batch/switch-reviewer strictly by allowlist and environment', function (): void {
@@ -691,4 +744,6 @@ it('ships a valid demo/public/manifest.webmanifest with share_target pointing to
     expect($params['files'] ?? [])->not->toBeEmpty();
     expect($params['files'][0]['name'] ?? null)->toBe('files');
     expect($params['files'][0]['accept'] ?? [])->toContain('image/*', 'application/pdf');
+    expect($params['files'][0]['accept'] ?? [])->not->toContain('text/plain');
+    expect($params['files'][0]['accept'] ?? [])->toBe(['image/*', 'application/pdf']);
 });

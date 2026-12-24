@@ -7,10 +7,15 @@ use Illuminate\Foundation\Auth\User;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\File;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\URL;
+use Phoenixpev\Anagnosis\Actions\CompareAiProvidersAction;
+use Phoenixpev\Anagnosis\Actions\ExtractionCrudActions;
+use Phoenixpev\Anagnosis\Actions\FourEyesAction;
 use Phoenixpev\Anagnosis\Actions\LearnTemplateCorrectionsAction;
 use Phoenixpev\Anagnosis\Actions\StreamFigureAction;
 use Phoenixpev\Anagnosis\Ai\MultiProviderComparator;
@@ -44,6 +49,7 @@ use Phoenixpev\Anagnosis\Exporters\PdfaExporter;
 use Phoenixpev\Anagnosis\Exporters\VcfExporter;
 use Phoenixpev\Anagnosis\Exporters\XlsxExporter;
 use Phoenixpev\Anagnosis\Jobs\DispatchOcrWebhook;
+use Phoenixpev\Anagnosis\Jobs\ProcessOcrDocument;
 use Phoenixpev\Anagnosis\Models\OcrDateTrigger;
 use Phoenixpev\Anagnosis\Models\OcrDocument;
 use Phoenixpev\Anagnosis\Models\OcrDropLink;
@@ -107,6 +113,28 @@ final class TestV20ScaffoldRecord extends Model
 
     #[OcrFieldAttribute(type: 'string', sensitive: true, pii: true)]
     public string $tax_ref;
+}
+
+final class TestV20MethodCastsRecord extends Model
+{
+    /** @var list<string> */
+    protected $fillable = [
+        'published_on',
+        'unit_price',
+        'is_verified',
+    ];
+
+    /**
+     * @return array<string, string>
+     */
+    protected function casts(): array
+    {
+        return [
+            'published_on' => 'date',
+            'unit_price' => 'decimal:2',
+            'is_verified' => 'boolean',
+        ];
+    }
 }
 
 function makeV20User(int $id = 1): User
@@ -1308,6 +1336,8 @@ it('creates signed handoff and drop links, hides secrets, enforces quotas and MI
 
     try {
         foreach (['/ocr/handoff', '/ocr/drop-links'] as $createEndpoint) {
+            Queue::fake();
+
             $created = $this->actingAs($owner)
                 ->postJson($createEndpoint, [
                     'target_key' => 'record',
@@ -1352,16 +1382,24 @@ it('creates signed handoff and drop links, hides secrets, enforces quotas and MI
                     ->assertStatus(415)
                     ->assertJsonPath('code', 'unsupported_format');
                 expect($linkRow?->fresh()?->upload_count)->toBe(0);
+                Queue::assertNotPushed(ProcessOcrDocument::class);
             } finally {
                 @unlink($spoofPath);
             }
 
-            // Valid upload queues scan (202) and increments upload_count.
-            $this->post($signedUploadUrl, ['file' => $doc->toUploadedFile('guest.png', 'png')], ['Accept' => 'application/json'])
+            // Valid upload queues scan (202), dispatches ProcessOcrDocument, and increments upload_count.
+            $uploadResponse = $this->post($signedUploadUrl, ['file' => $doc->toUploadedFile('guest.png', 'png')], ['Accept' => 'application/json'])
                 ->assertStatus(202)
                 ->assertJsonPath('status', 'queued')
                 ->assertJsonPath('upload_count', 1)
                 ->assertJsonPath('remaining_uploads', 0);
+
+            $queuedScanId = (string) $uploadResponse->json('scan_id');
+            Queue::assertPushed(
+                ProcessOcrDocument::class,
+                static fn (ProcessOcrDocument $job): bool => $job->scanId === $queuedScanId,
+            );
+            Queue::assertPushed(ProcessOcrDocument::class, 1);
 
             // Second upload after quota reached returns 429.
             $this->post($signedUploadUrl, ['file' => $doc->toUploadedFile('guest2.png', 'png')], ['Accept' => 'application/json'])
@@ -1508,4 +1546,249 @@ it('registers 1:1 route parity of 74 routes each across routes/web.php and route
     expect($webRoutes)->toHaveCount(74);
     expect($apiRoutes)->toHaveCount(74);
     expect($apiRoutes)->toBe($webRoutes);
+});
+
+// ---------------------------------------------------------------------------
+// 13. Wave 15R1 Hardening Regressions
+// ---------------------------------------------------------------------------
+
+it('blocks NAT64 local-use, trailing-dot localhost, and port 0 SSRF targets, keeps stable deliveryId, and uses retryUntil without $tries on DispatchOcrWebhook', function (): void {
+    $blockedUrls = [
+        'https://[64:ff9b:1::a9fe:a9fe]/hook',
+        'https://localhost./hook',
+        'https://93.184.216.34:0/hook',
+    ];
+
+    foreach ($blockedUrls as $url) {
+        try {
+            DispatchOcrWebhook::validateTargetUrl($url, allowInsecureLocal: false);
+            test()->fail("Expected SSRF validation to reject {$url}.");
+        } catch (OcrException $e) {
+            expect($e->errorCode, "URL {$url}")->toBe('webhook_ssrf_blocked');
+            expect($e->httpStatus, "URL {$url}")->toBe(422);
+        }
+    }
+
+    expect(DispatchOcrWebhook::isDisallowedIp('64:ff9b:1::a9fe:a9fe'))->toBeTrue();
+
+    $job = DispatchOcrWebhook::forEndpoint(
+        url: 'https://93.184.216.34/webhook',
+        event: 'scan.completed',
+        payload: ['scan_id' => 'scan-r1-wh'],
+        secret: 'whsec_r1_secret_value',
+    );
+
+    expect($job->deliveryId)->not->toBe('');
+    /** @var DispatchOcrWebhook $restored */
+    $restored = unserialize(serialize($job));
+    expect($restored->deliveryId)->toBe($job->deliveryId);
+
+    expect(property_exists(DispatchOcrWebhook::class, 'tries'))->toBeFalse();
+    expect(method_exists(DispatchOcrWebhook::class, 'retryUntil'))->toBeTrue();
+    expect($job->retryUntil())->toBeInstanceOf(DateTimeInterface::class);
+});
+
+it('fails closed on null submitter, blocks self-rejection, rejects PendingApproval bypasses, and enforces reviewOcrExtractions gate', function (): void {
+    migrateV20Tables();
+
+    $submitter = makeV20User(301);
+    $reviewer = makeV20User(302);
+    $fourEyes = app(FourEyesApprovalService::class);
+    $crud = app(ExtractionCrudActions::class);
+    $action = app(FourEyesAction::class);
+
+    // Null committed_by_user_id must fail closed on canApprove, approve, and reject.
+    $nullSubmitter = seedV20Extraction($submitter, ExtractionStatus::PendingApproval);
+    $nullSubmitter->forceFill(['committed_by_user_id' => null])->save();
+    $nullSubmitter->refresh();
+
+    expect($fourEyes->canApprove($nullSubmitter, $reviewer))->toBeFalse();
+
+    try {
+        $fourEyes->approve($nullSubmitter, $reviewer, expectedVersion: 1);
+        test()->fail('Expected FourEyesApprovalService::approve() to fail closed when committed_by_user_id is null.');
+    } catch (OcrException $e) {
+        expect($e->httpStatus)->toBe(403);
+        expect($e->errorCode)->toBe('four_eyes_submitter_required');
+    }
+
+    try {
+        $fourEyes->reject($nullSubmitter, $reviewer, reason: 'Missing submitter', expectedVersion: 1);
+        test()->fail('Expected FourEyesApprovalService::reject() to fail closed when committed_by_user_id is null.');
+    } catch (OcrException $e) {
+        expect($e->httpStatus)->toBe(403);
+        expect($e->errorCode)->toBe('four_eyes_self_review_forbidden');
+    }
+
+    // Self-rejection forbidden.
+    $pending = seedV20Extraction($submitter, ExtractionStatus::PendingApproval);
+    try {
+        $fourEyes->reject($pending, $submitter, reason: 'Self reject', expectedVersion: 1);
+        test()->fail('Expected self-rejection to be forbidden.');
+    } catch (OcrException $e) {
+        expect($e->httpStatus)->toBe(403);
+        expect($e->errorCode)->toBe('four_eyes_self_review_forbidden');
+    }
+
+    // ExtractionCrudActions::approveAndNext() and update() cannot bypass PendingApproval.
+    try {
+        $crud->approveAndNext($pending->id, expectedVersion: 1, user: $submitter);
+        test()->fail('Expected approveAndNext() to reject PendingApproval extraction.');
+    } catch (OcrException $e) {
+        expect($e->httpStatus)->toBe(409);
+        expect($e->errorCode)->toBe('four_eyes_approval_required');
+    }
+
+    try {
+        $crud->update($pending->id, ['version_lock' => 1, 'mapped_payload' => ['reference_code' => 'BYPASS']], $submitter);
+        test()->fail('Expected update() to reject editing PendingApproval extraction.');
+    } catch (OcrException $e) {
+        expect($e->httpStatus)->toBe(409);
+        expect($e->errorCode)->toBe('four_eyes_approval_required');
+    }
+
+    $draft = seedV20Extraction($submitter, ExtractionStatus::Draft);
+    try {
+        $crud->update($draft->id, ['version_lock' => 1, 'status' => ExtractionStatus::Committed->value], $submitter);
+        test()->fail('Expected update() to reject transitioning draft directly to committed.');
+    } catch (OcrException $e) {
+        expect($e->httpStatus)->toBe(409);
+        expect($e->errorCode)->toBe('four_eyes_approval_required');
+    }
+
+    // FourEyesAction enforces reviewOcrExtractions gate.
+    Gate::define('reviewOcrExtractions', static fn (): bool => false);
+
+    try {
+        $action->approve($pending->id, $reviewer, expectedVersion: 1);
+        test()->fail('Expected FourEyesAction::approve() to deny when reviewOcrExtractions gate returns false.');
+    } catch (OcrException $e) {
+        expect($e->httpStatus)->toBe(403);
+        expect($e->errorCode)->toBe('forbidden');
+    }
+
+    try {
+        $action->reject($pending->id, $reviewer, reason: 'Denied by gate', expectedVersion: 1);
+        test()->fail('Expected FourEyesAction::reject() to deny when reviewOcrExtractions gate returns false.');
+    } catch (OcrException $e) {
+        expect($e->httpStatus)->toBe(403);
+        expect($e->errorCode)->toBe('forbidden');
+    }
+});
+
+it('enforces allow_freeform_prompts = false with 403 ai_freeform_disabled on CompareAiProvidersAction', function (): void {
+    config()->set('ocr.ai.default', 'fake_alpha');
+    config()->set('ocr.ai.allowed_providers', ['fake_alpha']);
+    config()->set('ocr.ai.allow_freeform_prompts', false);
+
+    $profile = new PrivacyProfile(
+        providerName: 'Alpha Sandbox AI',
+        locality: DataLocality::External,
+        requiresConsent: true,
+        endpointRegion: 'EU-Test',
+    );
+    $fakeAlpha = OcrAiFake::fake(responses: 'Action output', providerKey: 'fake_alpha', profile: $profile);
+    $owner = makeV20User(311);
+    $scanId = seedV20Scan($owner, OcrResult::mock(text: 'Safe body', id: 'scan-r1-freeform'));
+    $action = app(CompareAiProvidersAction::class);
+
+    $blockedPayloads = [
+        ['scan_id' => $scanId, 'providers' => ['fake_alpha'], 'prompt' => 'Custom freeform prompt'],
+        ['scan_id' => $scanId, 'providers' => ['fake_alpha'], 'action_key' => 'summarize', 'prompt' => 'Override prompt'],
+        ['scan_id' => $scanId, 'providers' => ['fake_alpha'], 'action_key' => 'summarize', 'system_prompt' => 'Override system'],
+        ['scan_id' => $scanId, 'providers' => ['fake_alpha'], 'action_key' => 'unknown_action'],
+    ];
+
+    foreach ($blockedPayloads as $payload) {
+        try {
+            $action->execute($payload, $owner);
+            test()->fail('Expected CompareAiProvidersAction to reject freeform prompt when allow_freeform_prompts is false.');
+        } catch (OcrException $e) {
+            expect($e->httpStatus)->toBe(403);
+            expect($e->errorCode)->toBe('ai_freeform_disabled');
+        }
+    }
+
+    $fakeAlpha->assertNothingSent();
+});
+
+it('reads Laravel 11/12 casts() method in ModelTargetScaffolder', function (): void {
+    $scaffolder = new ModelTargetScaffolder;
+    $target = $scaffolder->fromModel(TestV20MethodCastsRecord::class);
+
+    expect($target->allowedFieldKeys())->toBe(['published_on', 'unit_price', 'is_verified']);
+    expect($target->field('published_on')?->getType())->toBe('date');
+    expect($target->field('unit_price')?->getType())->toBe('decimal');
+    expect($target->field('is_verified')?->getType())->toBe('boolean');
+});
+
+it('preserves existing anchor_relative strategy and ignores redaction zones in PatternLearner', function (): void {
+    $template = new OcrTemplateData(
+        id: 'tpl-r1-preserve',
+        slug: 'preserve-record',
+        name: 'Preserve Record',
+        definition: [
+            'zones' => [
+                [
+                    'id' => 'z_ref',
+                    'key' => 'ref_code',
+                    'label' => 'Reference Code',
+                    'type' => 'field',
+                    'bbox' => ['x' => 0.1, 'y' => 0.1, 'w' => 0.2, 'h' => 0.05],
+                    'strategy' => 'anchor_relative',
+                    'anchor_text' => 'Invoice No:',
+                    'target_field_path' => 'ref_code',
+                ],
+                [
+                    'id' => 'z_redact',
+                    'key' => 'secret_code',
+                    'label' => 'Redacted Secret',
+                    'type' => 'redaction',
+                    'bbox' => ['x' => 0.1, 'y' => 0.4, 'w' => 0.3, 'h' => 0.05],
+                ],
+            ],
+        ],
+    );
+
+    $learner = new PatternLearner;
+    $suggestions = $learner->suggestUpdates($template, [
+        [
+            'field_key' => 'ref_code',
+            'original_value' => 'INV-100',
+            'corrected_value' => 'INV-100',
+        ],
+        [
+            'field_key' => 'secret_code',
+            'zone_id' => 'z_redact',
+            'original_value' => 'SEC-999',
+            'corrected_value' => 'SEC-999',
+            'anchor_text' => 'Secret:',
+            'corrected_bbox' => ['x' => 0.5, 'y' => 0.5, 'w' => 0.2, 'h' => 0.05],
+        ],
+    ]);
+
+    expect($suggestions)->toHaveCount(1);
+    expect($suggestions[0]['zone_id'])->toBe('z_ref');
+    expect($suggestions[0]['changes']['pattern'] ?? null)->toBe('([A-Z]{1,6}-\d{1,12})');
+    expect(array_key_exists('strategy', $suggestions[0]['changes']))->toBeFalse();
+
+    $updated = $learner->applySuggestions($template, $suggestions);
+    expect($updated->definition['zones'][0]['strategy'] ?? null)->toBe('anchor_relative');
+    expect($updated->definition['zones'][0]['anchor_text'] ?? null)->toBe('Invoice No:');
+    expect($updated->definition['zones'][0]['pattern'] ?? null)->toBe('([A-Z]{1,6}-\d{1,12})');
+
+    // Redaction zone must remain untouched even if targeted directly during applySuggestions().
+    $untouched = $learner->applySuggestions($template, [
+        [
+            'zone_id' => 'z_redact',
+            'field_key' => 'secret_code',
+            'changes' => [
+                'bbox' => ['x' => 0.8, 'y' => 0.8, 'w' => 0.1, 'h' => 0.1],
+                'anchor_text' => 'Secret:',
+            ],
+        ],
+    ]);
+    expect($untouched->version)->toBe(1);
+    expect($untouched->definition['zones'][1]['bbox'])->toBe(['x' => 0.1, 'y' => 0.4, 'w' => 0.3, 'h' => 0.05]);
+    expect($untouched->definition['zones'][1]['anchor_text'] ?? null)->toBeNull();
 });
