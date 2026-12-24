@@ -91,13 +91,15 @@ test.describe('Workspace A — Quick scan', () => {
                 response.url().includes('/demo/settings') &&
                 response.request().method() === 'POST',
         )
+        await page.getByLabel('AI provider').selectOption('fake')
+        await settingsPromise
+
+        // Register after settings POST resolves to avoid single-threaded php artisan serve race
         const capabilitiesPromise = page.waitForResponse(
             (response) =>
                 response.url().includes('/ocr/capabilities') &&
                 response.request().method() === 'GET',
         )
-        await page.getByLabel('AI provider').selectOption('fake')
-        await settingsPromise
         const capsResponse = await capabilitiesPromise
         expect(capsResponse.status()).toBe(200)
 
