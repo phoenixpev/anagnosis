@@ -7,6 +7,8 @@ import {
   joinOcrUrl,
   ocrFetch,
   ocrFetchJson,
+  renderPdfToPreviewUrls,
+  revokePreviewUrls,
   useOcr,
 } from '@phoenixpev/anagnosis'
 import type {
@@ -120,6 +122,9 @@ const deleteTriggerRefs = new Map<string, HTMLButtonElement>()
 const deleteConfirmRefs = new Map<string, HTMLButtonElement>()
 
 let sampleAbortController: AbortController | null = null
+let pdfPreviewAbortController: AbortController | null = null
+let pdfPreviewRequestSeq = 0
+let revokeManagedPdfPreviews: (() => void) | null = null
 let redactAbortController: AbortController | null = null
 let pdfRedactAbortController: AbortController | null = null
 let draftAbortController: AbortController | null = null
@@ -180,12 +185,151 @@ const isAiDraftEnabled = computed<boolean>(
   () => inertiaCapabilities.value.aiEnabled && ocrCapabilities.value?.ai.enabled === true,
 )
 
-function isPdfScan(scan: ScanResponse): boolean {
-  const selectedFile = selectedFiles.value[0]
-  if (selectedFile?.type === 'application/pdf') {
+function isPdfScan(scan: ScanResponse, source?: Blob | string): boolean {
+  const candidate = source ?? selectedFiles.value[0]
+  if (candidate instanceof Blob) {
+    const mime = candidate.type.toLowerCase()
+    if (mime === 'application/pdf' || mime.startsWith('application/pdf;')) {
+      return true
+    }
+  } else if (typeof candidate === 'string' && candidate.toLowerCase().endsWith('.pdf')) {
     return true
   }
   return scan.original_filename.toLowerCase().endsWith('.pdf')
+}
+
+function clearManagedPdfPreviews(): void {
+  pdfPreviewRequestSeq += 1
+  pdfPreviewAbortController?.abort()
+  pdfPreviewAbortController = null
+  if (revokeManagedPdfPreviews !== null) {
+    revokeManagedPdfPreviews()
+    revokeManagedPdfPreviews = null
+  }
+}
+
+function collectNonEmptyPreviewUrls(
+  previewUrls: Readonly<Record<string, string>>,
+): Record<string, string> {
+  const nonEmpty: Record<string, string> = {}
+  for (const [key, url] of Object.entries(previewUrls)) {
+    if (typeof url === 'string' && url.trim().length > 0) {
+      nonEmpty[key] = url
+    }
+  }
+  return nonEmpty
+}
+
+function hasMissingPagePreview(scan: ScanResponse): boolean {
+  const pages = scan.result?.pages ?? []
+  const pageNumbers = pages.length > 0 ? pages.map((pg) => pg.page_number) : [1]
+  return pageNumbers.some((pageNumber) => {
+    const url = scan.preview_urls[String(pageNumber)]
+    return typeof url !== 'string' || url.trim().length === 0
+  })
+}
+
+async function ensurePdfPreviews(
+  scan: ScanResponse,
+  pdfSource: Blob | ArrayBuffer | string,
+  requestSeq: number,
+  password?: string,
+): Promise<void> {
+  if (!hasMissingPagePreview(scan)) {
+    return
+  }
+
+  pdfPreviewAbortController?.abort()
+  const controller = new AbortController()
+  pdfPreviewAbortController = controller
+  const signal = controller.signal
+
+  try {
+    let sourceBytes: Blob | ArrayBuffer
+    if (typeof pdfSource === 'string') {
+      const response = await fetch(pdfSource, {
+        credentials: 'same-origin',
+        signal,
+      })
+      if (!response.ok) {
+        return
+      }
+      sourceBytes = await response.arrayBuffer()
+    } else {
+      sourceBytes = pdfSource
+    }
+
+    if (
+      signal.aborted ||
+      requestSeq !== pdfPreviewRequestSeq ||
+      activeScan.value?.scan_id !== scan.scan_id
+    ) {
+      return
+    }
+
+    const rendered = await renderPdfToPreviewUrls(sourceBytes, {
+      scale: 1.5,
+      maxPages: 50,
+      signal,
+      ...(password !== undefined ? { password } : {}),
+    })
+
+    if (
+      signal.aborted ||
+      requestSeq !== pdfPreviewRequestSeq ||
+      activeScan.value?.scan_id !== scan.scan_id
+    ) {
+      rendered.revoke()
+      return
+    }
+
+    const currentScan = activeScan.value
+    if (currentScan === null) {
+      rendered.revoke()
+      return
+    }
+
+    const existingNonEmptyServerUrls = collectNonEmptyPreviewUrls(currentScan.preview_urls)
+    const mergedPreviewUrls: Record<string, string> = {
+      ...rendered.previewUrls,
+      ...existingNonEmptyServerUrls,
+    }
+
+    const unusedRenderedUrls: string[] = []
+    for (const [pageKey, renderedUrl] of Object.entries(rendered.previewUrls)) {
+      if (existingNonEmptyServerUrls[pageKey] !== undefined) {
+        unusedRenderedUrls.push(renderedUrl)
+      }
+    }
+
+    if (unusedRenderedUrls.length === Object.keys(rendered.previewUrls).length) {
+      rendered.revoke()
+      return
+    }
+
+    if (unusedRenderedUrls.length > 0) {
+      revokePreviewUrls(unusedRenderedUrls)
+    }
+
+    if (revokeManagedPdfPreviews !== null) {
+      revokeManagedPdfPreviews()
+    }
+    revokeManagedPdfPreviews = rendered.revoke
+
+    activeScan.value = {
+      ...currentScan,
+      preview_urls: mergedPreviewUrls,
+    }
+  } catch (cause) {
+    if (isAbortError(cause) || signal.aborted) {
+      return
+    }
+    // Keep OCR scan text usable even if optional client-side PDF rendering fails.
+  } finally {
+    if (pdfPreviewAbortController === controller) {
+      pdfPreviewAbortController = null
+    }
+  }
 }
 
 function applyExistingRedactedUrls(scan: ScanResponse): void {
@@ -458,12 +602,16 @@ async function loadSample(sample: DemoSampleItem, templateId?: string): Promise<
     }
 
     if (result !== null) {
+      clearManagedPdfPreviews()
       activeScan.value = result
       applyExistingRedactedUrls(result)
       const matchName = result.result?.template_match?.applied_template_name
       statusMessage.value = matchName
         ? `Matched template "${matchName}" on "${sample.title}".`
         : `Scanned "${sample.title}". Draw zones below or select a template.`
+      if (isPdfScan(result, file)) {
+        void ensurePdfPreviews(result, file, pdfPreviewRequestSeq)
+      }
     } else if (ocr.error.value !== null) {
       localError.value = ocr.error.value
       statusMessage.value = null
@@ -500,6 +648,7 @@ function handleScanned(scan: ScanResponse): void {
   draftAbortController = null
   isDraftingTemplate.value = false
   draftConsentOpen.value = false
+  clearManagedPdfPreviews()
   activeScan.value = scan
   matchCleared.value = false
   localError.value = null
@@ -510,6 +659,10 @@ function handleScanned(scan: ScanResponse): void {
   pdfRedactError.value = null
   applyExistingRedactedUrls(scan)
   statusMessage.value = `Scanned "${scan.original_filename}".`
+  const uploadedFile = selectedFiles.value[0]
+  if (uploadedFile !== undefined && isPdfScan(scan, uploadedFile)) {
+    void ensurePdfPreviews(scan, uploadedFile, pdfPreviewRequestSeq)
+  }
 }
 
 function handleScanError(message: string): void {
@@ -542,8 +695,12 @@ async function handleChangeTemplate(templateId: string): Promise<void> {
     syncToServer: demoState.value.ocrDriver === 'browser_wasm' ? false : undefined,
   })
   if (result !== null) {
+    clearManagedPdfPreviews()
     activeScan.value = result
     statusMessage.value = `Applied template "${found?.name ?? templateId}".`
+    if (isPdfScan(result, file)) {
+      void ensurePdfPreviews(result, file, pdfPreviewRequestSeq)
+    }
   } else if (ocr.error.value !== null) {
     localError.value = ocr.error.value
     statusMessage.value = null
@@ -1070,6 +1227,7 @@ async function handleGenerateRedactedPreview(): Promise<void> {
 onBeforeUnmount(() => {
   sampleAbortController?.abort()
   sampleAbortController = null
+  clearManagedPdfPreviews()
   redactAbortController?.abort()
   redactAbortController = null
   pdfRedactAbortController?.abort()

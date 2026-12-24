@@ -33,6 +33,13 @@ const THEME_STORAGE_KEY = 'anagnosis-demo-theme'
 
 const NAV_ITEMS: readonly NavItem[] = [
   {
+    id: 'simple',
+    label: 'Simple flow',
+    href: '/simple',
+    tierLabel: 'Start',
+    summary: '3-step upload & map',
+  },
+  {
     id: 'quick-scan',
     label: 'Quick scan',
     href: '/quick-scan',

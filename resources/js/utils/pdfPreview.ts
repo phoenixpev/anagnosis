@@ -70,6 +70,7 @@ function isWorkerLoadError(error: unknown): boolean {
 
 function resolveDefaultPdfWorkerSrc(): string | null {
   try {
+    // Library build preserves this bare URL sentinel so consumers resolve pdf.worker.min.mjs without inlining it.
     return new URL('pdfjs-dist/build/pdf.worker.min.mjs', import.meta.url).toString();
   } catch {
     return null;
@@ -83,7 +84,7 @@ async function tryLoadLocalPdfWorkerFallback(): Promise<boolean> {
   }
 
   try {
-    const workerModule: unknown = await import(/* @vite-ignore */ PDF_WORKER_SPECIFIER);
+    const workerModule: unknown = await import(PDF_WORKER_SPECIFIER);
     if (
       typeof workerModule === 'object' &&
       workerModule !== null &&
@@ -100,15 +101,15 @@ async function tryLoadLocalPdfWorkerFallback(): Promise<boolean> {
 }
 
 async function readSourceBytes(source: ArrayBuffer | Blob | Uint8Array): Promise<Uint8Array> {
-  if (typeof Blob !== 'undefined' && source instanceof Blob) {
-    return new Uint8Array(await source.arrayBuffer());
-  }
-
   if (source instanceof Uint8Array) {
     return source.slice();
   }
 
-  return new Uint8Array(source.slice(0));
+  if (source instanceof ArrayBuffer) {
+    return new Uint8Array(source.slice(0));
+  }
+
+  return new Uint8Array(await source.arrayBuffer());
 }
 
 function canvasToPngBlob(canvas: HTMLCanvasElement): Promise<Blob> {
