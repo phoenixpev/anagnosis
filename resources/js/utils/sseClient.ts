@@ -213,7 +213,14 @@ function parseDoneEventData(parsed: Record<string, unknown>): AiDoneEventData | 
     return null;
   }
 
-  if (structuredData !== null && structuredData !== undefined && !isRecord(structuredData)) {
+  const normalizedStructuredData =
+    Array.isArray(structuredData) && structuredData.length === 0 ? null : structuredData;
+
+  if (
+    normalizedStructuredData !== null &&
+    normalizedStructuredData !== undefined &&
+    !isRecord(normalizedStructuredData)
+  ) {
     return null;
   }
 
@@ -239,7 +246,7 @@ function parseDoneEventData(parsed: Record<string, unknown>): AiDoneEventData | 
 
   return {
     content,
-    structured_data: structuredData ?? null,
+    structured_data: normalizedStructuredData ?? null,
     input_tokens: inputTokens ?? null,
     output_tokens: outputTokens ?? null,
     audit_log_id: auditLogId ?? null,

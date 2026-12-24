@@ -88,6 +88,8 @@ const localError = shallowRef<string | null>(null)
 const packInputId = useId()
 const builderSectionRef = useTemplateRef<HTMLElement>('builderSectionEl')
 const packFileInputRef = useTemplateRef<HTMLInputElement>('packFileInputEl')
+const deleteTriggerRefs = new Map<string, HTMLButtonElement>()
+const deleteConfirmRefs = new Map<string, HTMLButtonElement>()
 
 let sampleAbortController: AbortController | null = null
 let redactAbortController: AbortController | null = null
@@ -206,6 +208,38 @@ function templateKey(tpl: DemoTemplateItem): string {
   return tpl.id ?? tpl.slug
 }
 
+function setDeleteTriggerRef(key: string, el: unknown): void {
+  if (el instanceof HTMLButtonElement) {
+    deleteTriggerRefs.set(key, el)
+  } else {
+    deleteTriggerRefs.delete(key)
+  }
+}
+
+function setDeleteConfirmRef(key: string, el: unknown): void {
+  if (el instanceof HTMLButtonElement) {
+    deleteConfirmRefs.set(key, el)
+  } else {
+    deleteConfirmRefs.delete(key)
+  }
+}
+
+function requestDeleteTemplate(tpl: DemoTemplateItem): void {
+  const key = templateKey(tpl)
+  deletingTemplateKey.value = key
+  void nextTick(() => {
+    deleteConfirmRefs.get(key)?.focus()
+  })
+}
+
+function cancelDeleteTemplate(tpl: DemoTemplateItem): void {
+  const key = templateKey(tpl)
+  deletingTemplateKey.value = null
+  void nextTick(() => {
+    deleteTriggerRefs.get(key)?.focus()
+  })
+}
+
 async function loadSample(sample: DemoSampleItem, templateId?: string): Promise<void> {
   if (sampleAbortController !== null) {
     sampleAbortController.abort()
@@ -292,6 +326,10 @@ async function loadSample(sample: DemoSampleItem, templateId?: string): Promise<
 }
 
 function handleScanned(scan: ScanResponse): void {
+  sampleAbortController?.abort()
+  sampleAbortController = null
+  loadingSampleId.value = null
+  ocr.cancel()
   redactAbortController?.abort()
   redactAbortController = null
   isRedacting.value = false
@@ -569,6 +607,8 @@ onBeforeUnmount(() => {
   sampleAbortController = null
   redactAbortController?.abort()
   redactAbortController = null
+  deleteTriggerRefs.clear()
+  deleteConfirmRefs.clear()
   revokeDownloadUrl()
   ocr.cancel()
 })
@@ -598,7 +638,7 @@ onBeforeUnmount(() => {
 
       <Link
         href="/importer"
-        class="ocr-focus-ring inline-flex items-center rounded-lg border border-(--demo-border) bg-(--demo-surface) px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800"
+        class="ocr-focus-ring inline-flex items-center rounded-lg border border-(--demo-control-border) bg-(--demo-surface) px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800"
       >
         Open Importer
       </Link>
@@ -661,7 +701,7 @@ onBeforeUnmount(() => {
         <button
           v-if="demoState.samples.length > featuredSamples.length"
           type="button"
-          class="ocr-focus-ring rounded-lg border border-(--demo-border) px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+          class="ocr-focus-ring rounded-lg border border-(--demo-control-border) px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
           @click="showAllSamples = !showAllSamples"
         >
           {{ showAllSamples ? 'Show featured' : `Show all ${demoState.sampleCount}` }}
@@ -682,7 +722,7 @@ onBeforeUnmount(() => {
             :class="
               activeSampleId === sample.id
                 ? 'border-teal-700 bg-teal-50/70 dark:border-teal-400 dark:bg-teal-950/50'
-                : 'border-(--demo-border) bg-(--demo-surface-inset) hover:border-(--demo-border-strong) hover:bg-(--demo-surface)'
+                : 'border-(--demo-control-border) bg-(--demo-surface-inset) hover:border-(--demo-accent) hover:bg-(--demo-surface)'
             "
             @click="loadSample(sample)"
           >
@@ -751,7 +791,7 @@ onBeforeUnmount(() => {
         <div class="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            class="ocr-focus-ring rounded-lg border border-(--demo-border) bg-(--demo-surface) px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800"
+            class="ocr-focus-ring rounded-lg border border-(--demo-control-border) bg-(--demo-surface) px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800"
             :aria-expanded="importDrawerOpen"
             @click="importDrawerOpen = !importDrawerOpen"
           >
@@ -788,7 +828,7 @@ onBeforeUnmount(() => {
           />
           <button
             type="button"
-            class="ocr-focus-ring rounded-md border border-(--demo-border) bg-(--demo-surface) px-2.5 py-1 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800"
+            class="ocr-focus-ring rounded-md border border-(--demo-control-border) bg-(--demo-surface) px-2.5 py-1 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800"
             @click="packFileInputRef?.click()"
           >
             Choose .json file
@@ -816,7 +856,7 @@ onBeforeUnmount(() => {
         <div class="mt-3 flex items-center justify-end gap-2">
           <button
             type="button"
-            class="ocr-focus-ring rounded-lg border border-(--demo-border) px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+            class="ocr-focus-ring rounded-lg border border-(--demo-control-border) px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
             @click="importDrawerOpen = false"
           >
             Cancel
@@ -931,6 +971,7 @@ onBeforeUnmount(() => {
 
             <template v-if="deletingTemplateKey === templateKey(tpl)">
               <button
+                :ref="(el) => setDeleteConfirmRef(templateKey(tpl), el)"
                 type="button"
                 :disabled="busyTemplateKey === templateKey(tpl)"
                 :aria-label="`Confirm delete: ${tpl.name}`"
@@ -943,17 +984,18 @@ onBeforeUnmount(() => {
                 type="button"
                 :aria-label="`Cancel delete: ${tpl.name}`"
                 class="ocr-focus-ring rounded-md px-2 py-1 text-xs font-medium text-slate-600 hover:underline dark:text-slate-300"
-                @click="deletingTemplateKey = null"
+                @click="cancelDeleteTemplate(tpl)"
               >
                 Cancel
               </button>
             </template>
             <button
               v-else
+              :ref="(el) => setDeleteTriggerRef(templateKey(tpl), el)"
               type="button"
               :aria-label="`Delete: ${tpl.name}`"
               class="ocr-focus-ring ml-auto rounded-md px-2 py-1 text-xs font-medium text-red-700 hover:bg-red-50 dark:text-red-300 dark:hover:bg-red-950/50"
-              @click="deletingTemplateKey = templateKey(tpl)"
+              @click="requestDeleteTemplate(tpl)"
             >
               Delete
             </button>

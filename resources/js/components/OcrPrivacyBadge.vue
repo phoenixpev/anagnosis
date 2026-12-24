@@ -85,14 +85,6 @@ const tooltipText = computed<string | undefined>(() => {
 
   return parts.join(' — ');
 });
-
-const accessibleLabel = computed<string>(() => {
-  if (needsConsent.value) {
-    return `${label.value} (${t.value.privacy.consent_required})`;
-  }
-
-  return label.value;
-});
 </script>
 
 <template>
@@ -100,7 +92,6 @@ const accessibleLabel = computed<string>(() => {
     class="ocr-root ocr-privacy-badge ocr-pill inline-flex items-center gap-1.5 text-xs font-medium"
     :class="[localityClass, compact ? 'ocr-privacy-badge-compact' : '']"
     :title="tooltipText"
-    :aria-label="accessibleLabel"
     :data-locality="effectiveLocality"
     :data-requires-consent="needsConsent ? 'true' : 'false'"
   >
@@ -178,6 +169,12 @@ const accessibleLabel = computed<string>(() => {
       class="ocr-privacy-consent-hint"
     >
       {{ t.privacy.consent_required }}
+    </span>
+    <span
+      v-else-if="needsConsent"
+      class="ocr-sr-only"
+    >
+      ({{ t.privacy.consent_required }})
     </span>
   </span>
 </template>
