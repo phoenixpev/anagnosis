@@ -22,6 +22,45 @@ export type PdfTextLayerMode = 'skip' | 'redo' | 'force';
 
 export type ContextScope = 'text_only' | 'selected_excerpt' | 'image_and_text';
 
+export type RetentionPolicy = 'ephemeral' | 'redacted_only' | 'retain_days' | 'permanent';
+
+export type TemplateMode = 'standard' | 'per_page' | 'classification_only';
+
+export type ZoneType =
+  | 'anchor'
+  | 'negative_anchor'
+  | 'field'
+  | 'repeating_group'
+  | 'redaction'
+  | 'margin_mask'
+  | 'checkbox'
+  | 'signature'
+  | 'comb_field'
+  | 'color_badge'
+  | 'barcode';
+
+export type ExtractionStrategy = 'zone' | 'anchor_relative' | 'regex' | 'table';
+
+export type ExtractionStatus =
+  | 'draft'
+  | 'needs_review'
+  | 'needs_clarification'
+  | 'pending_approval'
+  | 'committed'
+  | 'rejected';
+
+export type BatchStatus = 'pending' | 'processing' | 'ready_for_review' | 'completed' | 'failed';
+
+export type AuditAction =
+  | 'scan'
+  | 'ai_assist'
+  | 'template_draft'
+  | 'redaction'
+  | 'commit'
+  | 'undo'
+  | 'gdpr_erase'
+  | 'gdpr_export';
+
 export type ExportFormat =
   | 'txt'
   | 'md'
@@ -56,6 +95,33 @@ export interface BoundingBox {
   w: number;
   h: number;
 }
+
+export interface Point2D {
+  x: number;
+  y: number;
+}
+
+export type QuadPoints = [Point2D, Point2D, Point2D, Point2D];
+
+export interface PixelRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/** Row-major 3x3 projective transformation matrix. */
+export type Matrix3x3 = [
+  number,
+  number,
+  number,
+  number,
+  number,
+  number,
+  number,
+  number,
+  number,
+];
 
 export interface OcrWord {
   text: string;
@@ -260,3 +326,679 @@ export interface CapabilitiesPayload {
   ai: AiCapabilities;
   targets: TargetSummary[];
 }
+
+// ---------------------------------------------------------------------------
+// Scan HTTP contracts (§3.7B)
+// ---------------------------------------------------------------------------
+
+export type ScanStatus = 'pending' | 'queued' | 'processing' | 'completed' | 'failed';
+
+export interface ScanProgress {
+  processed_pages: number;
+  total_pages: number;
+  percent: number;
+}
+
+export type PiiFindingType = 'email' | 'iban' | 'payment_card' | 'national_id' | 'phone' | (string & {});
+
+export interface PiiFinding {
+  type: PiiFindingType;
+  match_preview: string;
+  start_offset: number;
+  end_offset: number;
+  page: number;
+  bbox: BoundingBox | null;
+  confidence: number;
+}
+
+export interface ScanResponse {
+  scan_id: string;
+  status: ScanStatus;
+  progress: ScanProgress;
+  requires_password: boolean;
+  original_filename: string;
+  preview_urls: Record<string, string>;
+  redacted_preview_urls: Record<string, string>;
+  pii_findings: PiiFinding[];
+  result: OcrResult | null;
+}
+
+export interface OcrApiErrorPayload {
+  code?: string;
+  message?: string;
+  scan_id?: string;
+  required_provider?: string;
+  consent_policy_hash?: string;
+  estimated_tokens?: number;
+  max_context_tokens?: number;
+  locked_by?: string;
+  errors?: Record<string, string[]>;
+  warnings?: Record<string, TargetSoftWarning[]>;
+  [key: string]: unknown;
+}
+
+// ---------------------------------------------------------------------------
+// AI Assist & SSE contracts (§3.7C)
+// ---------------------------------------------------------------------------
+
+export interface AiConsentPayload {
+  ai_consent_confirmed: boolean;
+  ai_consent_provider: string;
+  ai_consent_policy_hash: string;
+}
+
+export interface AiAssistRequest extends Partial<AiConsentPayload> {
+  provider: string | null;
+  action_key: string | null;
+  prompt: string | null;
+  scope: ContextScope;
+  selected_text: string | null;
+  page_numbers: number[];
+  target_key: string | null;
+  pseudonymize_pii: boolean;
+  stream: boolean;
+}
+
+export interface AiGroundingEntry {
+  grounded: boolean;
+  matched_word_confidence?: number | null;
+  badge?: string | null;
+}
+
+export interface AiMetaEventData {
+  provider: string;
+  locality: DataLocality;
+  model: string | null;
+  pseudonymized_count: number;
+  stripped_sensitive_fields: string[];
+  estimated_input_tokens: number;
+}
+
+export interface AiDeltaEventData {
+  text: string;
+}
+
+export interface AiGroundingEventData {
+  fields: Record<string, AiGroundingEntry>;
+}
+
+export interface AiDoneEventData {
+  content: string;
+  structured_data: Record<string, unknown> | null;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  audit_log_id: string | null;
+}
+
+export interface AiErrorEventData {
+  code: string;
+  message: string;
+}
+
+export type AiSseEvent =
+  | { event: 'meta'; data: AiMetaEventData }
+  | { event: 'delta'; data: AiDeltaEventData }
+  | { event: 'grounding'; data: AiGroundingEventData }
+  | { event: 'done'; data: AiDoneEventData }
+  | { event: 'error'; data: AiErrorEventData };
+
+export interface DiffHunk {
+  id: string;
+  start_line: number;
+  end_line: number;
+  original: string;
+  proposed: string;
+  status: 'pending' | 'accepted' | 'rejected';
+  label?: string | null;
+}
+
+export interface SavedPrompt {
+  id: string;
+  user_id?: string | number;
+  label: string;
+  prompt: string;
+  default_scope: ContextScope;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// OcrTarget Schema, Validation & Commit contracts (§3.7D & §3.7E)
+// ---------------------------------------------------------------------------
+
+export interface OcrFieldSchema {
+  key: string;
+  path?: string;
+  label: string;
+  type: string;
+  required: boolean;
+  nullable?: boolean;
+  sensitive?: boolean;
+  pii?: boolean;
+  computed?: boolean;
+  default?: unknown;
+  options?: Record<string, unknown>;
+  rules?: string[];
+  help_text?: string | null;
+}
+
+export type OcrRelationKind = 'belongs_to' | 'has_one' | 'has_many' | 'belongs_to_many';
+
+export interface OcrRelationSchema {
+  key: string;
+  label: string;
+  kind: OcrRelationKind;
+  required?: boolean;
+  allow_create?: boolean;
+  display_field?: string;
+  search_fields?: string[];
+  fields?: OcrFieldSchema[];
+  min_items?: number;
+  max_items?: number;
+}
+
+export interface OcrTargetSchema {
+  key: string;
+  label: string;
+  description?: string | null;
+  can_create: boolean;
+  can_update?: boolean;
+  supports_upsert?: boolean;
+  fields: OcrFieldSchema[];
+  relations: OcrRelationSchema[];
+  computed_fields?: OcrFieldSchema[];
+}
+
+export interface RelationCandidate {
+  id: string | number;
+  label: string;
+  match_score: number;
+  matched_on: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface ResolvedRelationResult {
+  selected_id?: string | number | null;
+  selected_ids?: Array<string | number>;
+  candidates: RelationCandidate[];
+  allow_create?: boolean;
+}
+
+export interface ParsedFieldValue {
+  raw: unknown;
+  normalized: unknown;
+  parsed_ok: boolean;
+  error?: string;
+}
+
+export interface TargetSoftWarning {
+  code: string;
+  message: string;
+}
+
+export interface TargetValidationRequest {
+  scan_id: string | null;
+  existing_model_id: string | number | null;
+  values: Record<string, unknown>;
+  field_confidences: Record<string, number>;
+  manually_verified_fields: string[];
+}
+
+export interface TargetValidationResponse {
+  valid: boolean;
+  requires_warning_acknowledgement: boolean;
+  parsed_values: Record<string, ParsedFieldValue>;
+  computed_values: Record<string, unknown>;
+  resolved_relations: Record<string, ResolvedRelationResult>;
+  errors: Record<string, string[]>;
+  warnings: Record<string, TargetSoftWarning[]>;
+}
+
+export type ProvenanceSource = 'ocr' | 'template' | 'manual' | 'ai';
+
+export interface ProvenanceEntry {
+  page: number;
+  bbox: BoundingBox | null;
+  raw_text: string;
+  confidence: number | null;
+  source: ProvenanceSource;
+  template_version: number | null;
+}
+
+export interface TargetCommitRequest extends TargetValidationRequest {
+  acknowledge_warnings: boolean;
+  provenance: Record<string, ProvenanceEntry>;
+  source_scan_ids: string[];
+  idempotency_key: string | null;
+  duplicate_resolution: null | 'update_existing' | 'skip';
+}
+
+export interface TargetDiffEntry {
+  before: unknown;
+  after: unknown;
+}
+
+export interface TargetCommitResponse {
+  status: ExtractionStatus;
+  model_type: string;
+  model_id: string;
+  model_summary: string | null;
+  diff: Record<string, TargetDiffEntry> | null;
+  undo_token: string | null;
+  undo_expires_at: string | null;
+  extraction_id: string | null;
+  chain_of_custody_hash: string | null;
+}
+
+export interface UndoCommitResponse {
+  undone: boolean;
+  model_type?: string;
+  model_id?: string;
+  mode?: 'create' | 'update';
+  message?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Templates & Portable Template Pack contracts (§3.7G)
+// ---------------------------------------------------------------------------
+
+export interface ZoneTransform {
+  type: string;
+  options?: Record<string, unknown>;
+}
+
+export interface TemplateFallbackRule {
+  strategy: ExtractionStrategy;
+  bbox?: BoundingBox;
+  anchor_text?: string;
+  direction?: 'right_of' | 'below' | 'left_of' | 'above';
+  regex?: string;
+  transforms?: ZoneTransform[];
+}
+
+export interface ZonalReocrConfig {
+  psm?: number;
+  whitelist?: string;
+  blacklist?: string;
+  languages?: string[];
+  profile?: OcrProfile;
+}
+
+export interface TemplateZoneCondition {
+  field: string;
+  operator: 'equals' | 'not_equals' | 'contains' | 'matches' | 'exists';
+  value?: string | number | boolean | null;
+}
+
+export interface OcrTemplateZone {
+  id: string;
+  type: ZoneType;
+  key?: string;
+  label: string;
+  page_target: number | 'first' | 'last' | 'all';
+  bbox: BoundingBox;
+  text?: string;
+  weight?: number;
+  required?: boolean;
+  fuzzy_tolerance?: number;
+  strategy?: ExtractionStrategy;
+  anchor_text?: string;
+  direction?: 'right_of' | 'below' | 'left_of' | 'above';
+  regex?: string;
+  target_field_path?: string;
+  transforms?: ZoneTransform[];
+  fallbacks?: TemplateFallbackRule[];
+  zonal_reocr?: ZonalReocrConfig | null;
+  dual_profile_check?: boolean;
+  when?: TemplateZoneCondition | null;
+  columns?: Array<{ key: string; label: string; x_start: number; x_end: number }>;
+  options?: Record<string, unknown>;
+}
+
+export interface TemplateMarginMask {
+  top_pct: number;
+  bottom_pct: number;
+  left_pct: number;
+  right_pct: number;
+}
+
+export interface TemplateVisualHashes {
+  header_dhash?: string | null;
+  full_dhash?: string | null;
+}
+
+export interface OcrTemplateDefinition {
+  page_aspect_ratio?: number;
+  expected_page_count?: number;
+  visual_hashes?: TemplateVisualHashes;
+  margin_mask?: TemplateMarginMask;
+  zones: OcrTemplateZone[];
+  [key: string]: unknown;
+}
+
+export interface OcrTemplateData {
+  id: string | null;
+  slug: string;
+  name: string;
+  description: string | null;
+  parent_template_id: string | null;
+  target_key: string | null;
+  ocr_profile: OcrProfile;
+  mode: TemplateMode;
+  schema_version: number;
+  version: number;
+  definition: OcrTemplateDefinition;
+  filename_pattern: string | null;
+  auto_tags: string[];
+  auto_approve_config: Record<string, unknown> | null;
+  is_active: boolean;
+  match_count: number;
+  manual_override_rate: number;
+  owner_scope_key: string;
+  owner_type: string | null;
+  owner_id: string | null;
+}
+
+export interface TemplatePackTemplate {
+  slug: string;
+  name: string;
+  description: string | null;
+  target_key: string | null;
+  ocr_profile: OcrProfile;
+  mode: TemplateMode;
+  schema_version: number;
+  version: number;
+  filename_pattern: string | null;
+  auto_tags: string[];
+  definition: OcrTemplateDefinition;
+}
+
+export interface TemplatePack {
+  format: 'phoenixpev.anagnosis.template_pack';
+  schema_version: 1;
+  exported_at: string;
+  templates: TemplatePackTemplate[];
+}
+
+export interface TemplateSimulationEntry {
+  snapshot_id: string;
+  label: string;
+  before_fields: Record<string, unknown>;
+  after_fields: Record<string, unknown>;
+  changed_fields: string[];
+  score_before: number;
+  score_after: number;
+}
+
+export interface TemplateSimulationReport {
+  template_id: string | null;
+  tested_count: number;
+  improved_count: number;
+  regressed_count: number;
+  unchanged_count: number;
+  entries: TemplateSimulationEntry[];
+}
+
+// ---------------------------------------------------------------------------
+// Redaction, Audit & Translations
+// ---------------------------------------------------------------------------
+
+export interface RedactionBox {
+  id: string;
+  page: number;
+  bbox: BoundingBox;
+  label?: string | null;
+  fill_color?: string;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  user_id: string | number | null;
+  owner_type: string | null;
+  owner_id: string | number | null;
+  action: AuditAction;
+  driver: string | null;
+  ai_provider: string | null;
+  data_locality: DataLocality;
+  consent_accepted_at: string | null;
+  consent_policy_hash: string | null;
+  file_hash: string | null;
+  payload_scope: ContextScope | string | null;
+  estimated_tokens: number | null;
+  ip_hash: string | null;
+  metadata: Record<string, unknown> | null;
+  created_at: string | null;
+}
+
+export interface PaginatedResponse<T> {
+  data: T[];
+  current_page: number;
+  last_page: number;
+  per_page: number;
+  total: number;
+}
+
+export interface OcrTranslations {
+  title: string;
+  privacy: {
+    browser: string;
+    local_server: string;
+    self_hosted: string;
+    external: string;
+    disabled: string;
+    consent_required: string;
+    offline_badge: string;
+    browser_badge: string;
+    self_hosted_badge: string;
+    external_badge: string;
+  };
+  consent: {
+    title: string;
+    description: string;
+    provider_label: string;
+    locality_label: string;
+    region_label: string;
+    policy_label: string;
+    payload_preview: string;
+    payload_size: string;
+    estimated_tokens: string;
+    estimated_cost: string;
+    pii_warning: string;
+    pseudonymize_label: string;
+    sensitive_stripped_note: string;
+    confirm_checkbox: string;
+    confirm_button: string;
+    cancel_button: string;
+    open_redaction: string;
+  };
+  errors: {
+    ai_disabled: string;
+    ai_consent_required: string;
+    privacy_boundary_escalation: string;
+    ai_context_budget_exceeded: string;
+    ai_quota_exceeded: string;
+    pdf_password_required: string;
+    binary_not_found: string;
+    unsupported_format: string;
+    file_too_large: string;
+    too_many_pages: string;
+    redaction_verification_failed: string;
+    optimistic_lock_conflict: string;
+    warnings_unacknowledged: string;
+    scan_failed: string;
+    provider_error: string;
+  };
+  quality: {
+    overall_score: string;
+    low_dpi: string;
+    skewed: string;
+    low_contrast: string;
+    uneven_lighting: string;
+    blurry: string;
+    blank_candidate: string;
+    oversized_downscaled: string;
+    low_confidence: string;
+    good: string;
+  };
+  validation: {
+    parse_error: string;
+    invalid_date: string;
+    invalid_number: string;
+    invalid_bbox: string;
+    pii_anchor_warning: string;
+    schema_drift_field_removed: string;
+    math_mismatch: string;
+    duplicate_detected: string;
+    acknowledge_warnings: string;
+    jump_to_next_error: string;
+  };
+  actions: {
+    scan: string;
+    cancel: string;
+    retry: string;
+    discard: string;
+    apply: string;
+    save: string;
+    save_as_template: string;
+    commit: string;
+    undo: string;
+    export: string;
+    redact: string;
+    reload_latest: string;
+    unlock_pdf: string;
+    clear_template: string;
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Worker message contracts (exported here so package .d.ts always includes them)
+// ---------------------------------------------------------------------------
+
+export type WorkerErrorCode =
+  | 'worker_not_implemented'
+  | 'invalid_request'
+  | 'engine_error'
+  | 'password_required'
+  | 'cancelled';
+
+export type WorkerRequest =
+  | {
+      type: 'init';
+      request_id: string;
+      languages: string[];
+      worker_path?: string;
+      core_path?: string;
+      lang_path?: string;
+      gzip?: boolean;
+      use_indexeddb_cache?: boolean;
+    }
+  | {
+      type: 'recognize';
+      request_id: string;
+      page_number: number;
+      image: ArrayBuffer | Blob | ImageData;
+      profile?: OcrProfile;
+      languages?: string[];
+      width_px?: number;
+      height_px?: number;
+    }
+  | {
+      type: 'render_pdf_page';
+      request_id: string;
+      page_number: number;
+      pdf_data: ArrayBuffer;
+      scale?: number;
+      password?: string;
+      pdf_worker_src?: string;
+    }
+  | {
+      type: 'cancel';
+      request_id: string;
+    }
+  | {
+      type: 'terminate';
+      request_id: string;
+    };
+
+export type WorkerResponse =
+  | {
+      type: 'ready';
+      request_id: string;
+      languages: string[];
+      engine: 'browser_wasm';
+      cache_hit?: boolean;
+    }
+  | {
+      type: 'progress';
+      request_id: string;
+      page_number: number;
+      progress: number;
+      status: string;
+    }
+  | {
+      type: 'result';
+      request_id: string;
+      page_number: number;
+      page: OcrPageResult;
+    }
+  | {
+      type: 'pdf_page_rendered';
+      request_id: string;
+      page_number: number;
+      total_pages: number;
+      width_px: number;
+      height_px: number;
+      image_blob: Blob;
+    }
+  | {
+      type: 'cancelled';
+      request_id: string;
+    }
+  | {
+      type: 'error';
+      request_id: string;
+      code: WorkerErrorCode;
+      message: string;
+    };
+
+export type TesseractWorkerRequest = WorkerRequest;
+export type TesseractWorkerResponse = WorkerResponse;
+
+export interface CanvasAnalysisMetrics {
+  width: number;
+  height: number;
+  ink_coverage_ratio: number;
+  contrast_ratio: number;
+  skew_angle_degrees: number;
+  otsu_threshold: number;
+}
+
+export type CanvasWorkerRequest =
+  | {
+      type: 'analyze';
+      request_id: string;
+      image_data: ImageData;
+    }
+  | {
+      type: 'grayscale_contrast';
+      request_id: string;
+      image_data: ImageData;
+      contrast?: number;
+    };
+
+export type CanvasWorkerResponse =
+  | {
+      type: 'analyzed';
+      request_id: string;
+      metrics: CanvasAnalysisMetrics;
+    }
+  | {
+      type: 'processed';
+      request_id: string;
+      image_data: ImageData;
+    }
+  | {
+      type: 'error';
+      request_id: string;
+      message: string;
+    };
