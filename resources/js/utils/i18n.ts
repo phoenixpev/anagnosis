@@ -227,6 +227,17 @@ export const DEFAULT_OCR_TRANSLATIONS: ResolvedOcrTranslations = {
     reocr_drawn_status: 'Drawn region highlighted on page :page.',
     reocr_cancel_drawing: 'Cancel drawing',
     reocr_clear_box: 'Clear box',
+    dewarp_toggle: 'Dewarp',
+    dewarp_auto_book: 'Auto-flatten (book curve)',
+    dewarp_perspective: '4-corner perspective',
+    dewarp_apply: 'Apply perspective',
+    dewarp_reset_corners: 'Reset corners',
+    dewarp_revert: 'Revert original',
+    dewarp_cancel: 'Done',
+    dewarp_banner:
+      'Flatten curved book pages automatically or drag the 4 corners to correct perspective.',
+    dewarp_applied_badge: 'Dewarped',
+    dewarp_working: 'Dewarping page…',
   },
   mapper: {
     open_sheet: 'Open mapper',

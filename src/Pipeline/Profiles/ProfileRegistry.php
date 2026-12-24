@@ -6,6 +6,7 @@ namespace Phoenixpev\Anagnosis\Pipeline\Profiles;
 
 use Phoenixpev\Anagnosis\Contracts\PreProcessStage;
 use Phoenixpev\Anagnosis\Enums\OcrProfile;
+use Phoenixpev\Anagnosis\Pipeline\PreProcessors\BookSpineCurvatureStage;
 use Phoenixpev\Anagnosis\Pipeline\PreProcessors\ContrastStage;
 use Phoenixpev\Anagnosis\Pipeline\PreProcessors\DeskewStage;
 use Phoenixpev\Anagnosis\Pipeline\PreProcessors\DpiNormalizeStage;
@@ -94,6 +95,7 @@ final class ProfileRegistry
                 'exif_orient' => new ExifOrientStage,
                 'megapixel_limit' => new MegapixelLimitStage,
                 'perspective_dewarp' => new PerspectiveDewarpStage,
+                'book_spine_curvature' => new BookSpineCurvatureStage,
                 'deskew' => new DeskewStage,
                 'grayscale' => new GrayscaleStage,
                 'contrast' => new ContrastStage(
@@ -168,7 +170,7 @@ final class ProfileRegistry
                 'dpi' => 300,
                 'psm' => 3,
                 'oem' => 3,
-                'stages' => ['megapixel_limit', 'exif_orient', 'perspective_dewarp', 'deskew', 'grayscale', 'contrast', 'dpi_normalize'],
+                'stages' => ['megapixel_limit', 'exif_orient', 'perspective_dewarp', 'book_spine_curvature', 'deskew', 'grayscale', 'contrast', 'dpi_normalize'],
                 'contrast_level' => 1.1,
                 'sharpen' => false,
                 'max_upscale_factor' => 2.5,

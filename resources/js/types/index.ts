@@ -1433,6 +1433,16 @@ export interface OcrTranslations {
     reocr_drawn_status?: string;
     reocr_cancel_drawing?: string;
     reocr_clear_box?: string;
+    dewarp_toggle?: string;
+    dewarp_auto_book?: string;
+    dewarp_perspective?: string;
+    dewarp_apply?: string;
+    dewarp_reset_corners?: string;
+    dewarp_revert?: string;
+    dewarp_cancel?: string;
+    dewarp_banner?: string;
+    dewarp_applied_badge?: string;
+    dewarp_working?: string;
   };
   mapper?: {
     open_sheet: string;
