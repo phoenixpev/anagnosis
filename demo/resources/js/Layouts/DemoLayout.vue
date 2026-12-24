@@ -94,6 +94,7 @@ const isDark = shallowRef(false)
 const mobileNavOpen = shallowRef(false)
 const tourOpen = shallowRef(false)
 const isUpdatingSettings = shallowRef(false)
+const confirmingReset = shallowRef(false)
 const isResetting = shallowRef(false)
 const actionError = shallowRef<string | null>(null)
 const dismissedFlashKey = shallowRef<string | null>(null)
@@ -102,6 +103,11 @@ const tourTriggerRef = useTemplateRef<HTMLButtonElement>('tourTrigger')
 const mobileMenuTriggerRef = useTemplateRef<HTMLButtonElement>('mobileMenuTrigger')
 const mobileDrawerRef = useTemplateRef<HTMLDivElement>('mobileDrawer')
 const mobileCloseRef = useTemplateRef<HTMLButtonElement>('mobileClose')
+const resetContainerRef = useTemplateRef<HTMLDivElement>('resetContainer')
+const resetTriggerRef = useTemplateRef<HTMLButtonElement>('resetTrigger')
+const resetConfirmRef = useTemplateRef<HTMLButtonElement>('resetConfirm')
+
+let previousBodyOverflow: string | null = null
 
 const currentPath = computed(() => {
   const withoutHash = page.url.split('#')[0] ?? '/'
@@ -252,6 +258,22 @@ function handleAiProviderChange(event: Event): void {
   )
 }
 
+function requestResetConfirmation(): void {
+  confirmingReset.value = true
+  void nextTick(() => {
+    resetConfirmRef.value?.focus()
+  })
+}
+
+function cancelResetConfirmation(restoreFocus = false): void {
+  confirmingReset.value = false
+  if (restoreFocus) {
+    void nextTick(() => {
+      resetTriggerRef.value?.focus()
+    })
+  }
+}
+
 function handleResetDemo(): void {
   actionError.value = null
   isResetting.value = true
@@ -266,6 +288,7 @@ function handleResetDemo(): void {
       },
       onFinish: () => {
         isResetting.value = false
+        confirmingReset.value = false
       },
     },
   )
@@ -326,8 +349,35 @@ function getFocusableElements(container: HTMLElement): HTMLElement[] {
   )
 }
 
+function lockMobileBodyScroll(): void {
+  if (typeof document !== 'undefined' && previousBodyOverflow === null) {
+    previousBodyOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+  }
+}
+
+function restoreMobileBodyScroll(): void {
+  if (typeof document !== 'undefined' && previousBodyOverflow !== null) {
+    document.body.style.overflow = previousBodyOverflow
+    previousBodyOverflow = null
+  }
+}
+
 function handleKeydown(event: KeyboardEvent): void {
-  if (tourOpen.value || !mobileNavOpen.value) {
+  if (tourOpen.value) {
+    return
+  }
+
+  if (!mobileNavOpen.value) {
+    if (
+      event.key === 'Escape' &&
+      !event.defaultPrevented &&
+      confirmingReset.value &&
+      resetContainerRef.value?.contains(document.activeElement)
+    ) {
+      event.preventDefault()
+      cancelResetConfirmation(true)
+    }
     return
   }
 
@@ -345,6 +395,8 @@ function handleKeydown(event: KeyboardEvent): void {
 
     const focusables = getFocusableElements(activeDialog)
     if (focusables.length === 0) {
+      event.preventDefault()
+      activeDialog.focus()
       return
     }
     const first = focusables[0]
@@ -353,10 +405,15 @@ function handleKeydown(event: KeyboardEvent): void {
       return
     }
     const active = document.activeElement
-    if (event.shiftKey && (active === first || active === activeDialog)) {
-      event.preventDefault()
-      last.focus()
-    } else if (!event.shiftKey && active === last) {
+    const isOutside = !(active instanceof Node) || !activeDialog.contains(active)
+    if (event.shiftKey) {
+      if (active === first || active === activeDialog || isOutside) {
+        event.preventDefault()
+        last.focus()
+      }
+      return
+    }
+    if (active === last || isOutside) {
       event.preventDefault()
       first.focus()
     }
@@ -365,9 +422,16 @@ function handleKeydown(event: KeyboardEvent): void {
 
 watch(mobileNavOpen, (opened) => {
   if (opened) {
+    lockMobileBodyScroll()
     void nextTick(() => {
-      mobileCloseRef.value?.focus()
+      if (mobileCloseRef.value) {
+        mobileCloseRef.value.focus()
+      } else {
+        mobileDrawerRef.value?.focus()
+      }
     })
+  } else {
+    restoreMobileBodyScroll()
   }
 })
 
@@ -379,6 +443,7 @@ onMounted(() => {
   window.addEventListener('keydown', handleKeydown)
   removeNavigateListener = router.on('navigate', () => {
     mobileNavOpen.value = false
+    confirmingReset.value = false
   })
   removeSuccessListener = router.on('success', () => {
     dismissedFlashKey.value = null
@@ -387,6 +452,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   window.removeEventListener('keydown', handleKeydown)
+  restoreMobileBodyScroll()
   removeNavigateListener?.()
   removeSuccessListener?.()
 })
@@ -528,7 +594,8 @@ onUnmounted(() => {
         <div
           id="demo-mobile-drawer"
           ref="mobileDrawer"
-          class="fixed inset-y-0 left-0 flex w-72 max-w-[85vw] flex-col bg-(--demo-rail) border-r border-(--demo-border) shadow-xl"
+          tabindex="-1"
+          class="fixed inset-y-0 left-0 flex w-72 max-w-[85vw] flex-col bg-(--demo-rail) border-r border-(--demo-border) shadow-xl outline-none"
         >
           <div class="flex items-center justify-between px-4 py-3.5 border-b border-(--demo-border)">
             <span class="text-sm font-semibold text-slate-900 dark:text-slate-50">
@@ -538,7 +605,7 @@ onUnmounted(() => {
               ref="mobileClose"
               type="button"
               aria-label="Close navigation menu"
-              class="ocr-focus-ring inline-flex h-8 w-8 items-center justify-center rounded-md border border-(--demo-border) bg-(--demo-surface) text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+              class="ocr-focus-ring inline-flex h-8 w-8 items-center justify-center rounded-md border border-(--demo-control-border) bg-(--demo-surface) text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
               @click="closeMobileNav(true)"
             >
               <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -576,9 +643,9 @@ onUnmounted(() => {
 
     <!-- Main Column -->
     <div class="flex min-w-0 flex-1 flex-col">
-      <!-- Sticky Top Live Data-Flow Bar & Controls -->
+      <!-- Top Live Data-Flow Bar & Controls (sticky only on desktop viewports) -->
       <header
-        class="sticky top-0 z-30 border-b border-(--demo-border) bg-(--demo-topbar-bg) backdrop-blur-sm"
+        class="relative z-30 lg:sticky lg:top-0 border-b border-(--demo-border) bg-(--demo-topbar-bg) backdrop-blur-sm"
       >
         <div class="flex flex-col gap-2.5 px-4 py-2.5 sm:px-6">
           <!-- Row 1: Mobile Menu + Live Data-Flow Path -->
@@ -587,7 +654,7 @@ onUnmounted(() => {
               <button
                 ref="mobileMenuTrigger"
                 type="button"
-                class="ocr-focus-ring inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-(--demo-border) bg-(--demo-surface) text-slate-800 hover:bg-slate-100 lg:hidden dark:text-slate-100 dark:hover:bg-slate-800"
+                class="ocr-focus-ring inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-(--demo-control-border) bg-(--demo-surface) text-slate-800 hover:bg-slate-100 lg:hidden dark:text-slate-100 dark:hover:bg-slate-800"
                 :aria-expanded="mobileNavOpen"
                 aria-controls="demo-mobile-drawer"
                 aria-label="Open workspace navigation"
@@ -740,7 +807,7 @@ onUnmounted(() => {
                 :aria-pressed="isDark"
                 :aria-label="themeButtonLabel"
                 :title="themeButtonLabel"
-                class="ocr-focus-ring inline-flex h-8 items-center gap-1.5 rounded-lg border border-(--demo-border) bg-(--demo-surface) px-2.5 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800"
+                class="ocr-focus-ring inline-flex h-8 items-center gap-1.5 rounded-lg border border-(--demo-control-border) bg-(--demo-surface) px-2.5 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800"
                 @click="toggleTheme"
               >
                 <svg
@@ -783,7 +850,7 @@ onUnmounted(() => {
               <button
                 ref="tourTrigger"
                 type="button"
-                class="ocr-focus-ring inline-flex h-8 items-center gap-1.5 rounded-lg border border-(--demo-border) bg-(--demo-surface) px-2.5 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800"
+                class="ocr-focus-ring inline-flex h-8 items-center gap-1.5 rounded-lg border border-(--demo-control-border) bg-(--demo-surface) px-2.5 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800"
                 @click="openTour"
               >
                 <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -793,18 +860,41 @@ onUnmounted(() => {
                 <span>Guided tour</span>
               </button>
 
-              <button
-                type="button"
-                :disabled="isResetting"
-                class="ocr-focus-ring inline-flex h-8 items-center gap-1.5 rounded-lg border border-(--demo-border) bg-(--demo-surface) px-2.5 text-xs font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-60 disabled:cursor-not-allowed dark:text-slate-100 dark:hover:bg-slate-800"
-                @click="handleResetDemo"
-              >
-                <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
-                  <path d="M3 3v5h5" />
-                </svg>
-                <span>{{ isResetting ? 'Resetting...' : 'Reset demo' }}</span>
-              </button>
+              <div ref="resetContainer" class="inline-flex items-center gap-1.5">
+                <template v-if="confirmingReset">
+                  <button
+                    ref="resetConfirm"
+                    type="button"
+                    :disabled="isResetting"
+                    class="ocr-focus-ring inline-flex h-8 items-center rounded-lg bg-red-700 px-2.5 text-xs font-semibold text-white hover:bg-red-800 disabled:opacity-60 disabled:cursor-not-allowed"
+                    @click="handleResetDemo"
+                  >
+                    {{ isResetting ? 'Resetting...' : 'Confirm reset' }}
+                  </button>
+                  <button
+                    type="button"
+                    :disabled="isResetting"
+                    class="ocr-focus-ring inline-flex h-8 items-center rounded-lg border border-(--demo-control-border) bg-(--demo-surface) px-2 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-60 dark:text-slate-200 dark:hover:bg-slate-800"
+                    @click="cancelResetConfirmation(true)"
+                  >
+                    Cancel
+                  </button>
+                </template>
+                <button
+                  v-else
+                  ref="resetTrigger"
+                  type="button"
+                  :disabled="isResetting"
+                  class="ocr-focus-ring inline-flex h-8 items-center gap-1.5 rounded-lg border border-(--demo-control-border) bg-(--demo-surface) px-2.5 text-xs font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-60 disabled:cursor-not-allowed dark:text-slate-100 dark:hover:bg-slate-800"
+                  @click="requestResetConfirmation"
+                >
+                  <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+                    <path d="M3 3v5h5" />
+                  </svg>
+                  <span>Reset demo</span>
+                </button>
+              </div>
             </div>
           </div>
         </div>

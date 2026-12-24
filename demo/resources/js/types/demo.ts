@@ -101,6 +101,13 @@ export interface DemoInvoiceTag {
   color?: string | null
 }
 
+export interface DemoProvenanceEnvelope {
+  fields: Record<string, ProvenanceEntry> | []
+  source_scan_ids?: string[]
+  target_key?: string | null
+  chain_of_custody_hash?: string | null
+}
+
 export interface DemoInvoiceRecord {
   id: number | string
   user_id?: number | string | null
@@ -115,7 +122,7 @@ export interface DemoInvoiceRecord {
   tax_ref?: string | null
   status: string
   notes?: string | null
-  ocr_provenance: Record<string, ProvenanceEntry> | null
+  ocr_provenance: DemoProvenanceEnvelope | Record<string, ProvenanceEntry> | null
   preview_url?: string | null
   source_scan_id?: string | null
   vendor?: DemoInvoiceVendor | null

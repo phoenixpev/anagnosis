@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Head, Link, usePage } from '@inertiajs/vue3'
+import { Head, Link, router, usePage } from '@inertiajs/vue3'
 import {
   DEFAULT_OCR_PREFIX,
   isAbortError,
@@ -43,9 +43,15 @@ import {
   getDriverLocality,
   type DemoPageProps,
   type DemoSampleItem,
+  type DemoTemplateItem,
 } from '@/types/demo'
 
 defineOptions({ layout: DemoLayout })
+
+const { targetKey = 'invoice', templates = [] } = defineProps<{
+  targetKey?: string
+  templates?: DemoTemplateItem[]
+}>()
 
 const page = usePage<DemoPageProps>()
 const demoState = computed(() => page.props.demoState)
@@ -55,7 +61,7 @@ const ocr = useOcr({
   prefix: DEFAULT_OCR_PREFIX,
   driver: demoState.value.ocrDriver,
   profile: (inertiaCapabilities.value.defaultProfile || 'balanced') as OcrProfile,
-  targetKey: 'invoice',
+  targetKey,
 })
 
 const ocrCapabilities = shallowRef<CapabilitiesPayload | null>(null)
@@ -76,19 +82,33 @@ const isUndoing = shallowRef(false)
 const saveTemplateDrawerOpen = shallowRef(false)
 const saveTemplateName = shallowRef('')
 const isSavingTemplate = shallowRef(false)
+const liveBoundProvenance = ref<Record<string, ProvenanceEntry>>({})
 const pendingTemplateProvenance = ref<Record<string, ProvenanceEntry>>({})
 const savedTemplateNotice = shallowRef<string | null>(null)
 
 const localError = shallowRef<string | null>(null)
 const statusMessage = shallowRef<string | null>(null)
 const copiedHint = shallowRef(false)
+const copyAnnouncement = shallowRef('')
 
 const templateNameId = useId()
 const mapperRef = useTemplateRef<InstanceType<typeof OcrModelMapper>>('mapperEl')
 
 let sampleAbortController: AbortController | null = null
 let revokeDownloadTimer: ReturnType<typeof setTimeout> | null = null
+let pendingDownloadUrl: string | null = null
 let copyResetTimer: ReturnType<typeof setTimeout> | null = null
+
+function revokeDownloadUrl(): void {
+  if (revokeDownloadTimer !== null) {
+    clearTimeout(revokeDownloadTimer)
+    revokeDownloadTimer = null
+  }
+  if (pendingDownloadUrl !== null) {
+    URL.revokeObjectURL(pendingDownloadUrl)
+    pendingDownloadUrl = null
+  }
+}
 
 const driverLocality = computed(() => getDriverLocality(demoState.value.ocrDriver))
 const driverLabel = computed(() => getDriverLabel(demoState.value.ocrDriver))
@@ -128,6 +148,8 @@ async function loadSample(sample: DemoSampleItem, templateId?: string): Promise<
   if (sampleAbortController !== null) {
     sampleAbortController.abort()
   }
+  ocr.cancel()
+
   const controller = new AbortController()
   sampleAbortController = controller
 
@@ -136,6 +158,7 @@ async function loadSample(sample: DemoSampleItem, templateId?: string): Promise<
   localError.value = null
   matchCleared.value = false
   activeFieldBbox.value = null
+  liveBoundProvenance.value = {}
   statusMessage.value = `Loading "${sample.title}"...`
 
   try {
@@ -161,7 +184,7 @@ async function loadSample(sample: DemoSampleItem, templateId?: string): Promise<
     const result = await ocr.upload(file, {
       driver: demoState.value.ocrDriver,
       profile: (inertiaCapabilities.value.defaultProfile || 'balanced') as OcrProfile,
-      targetKey: 'invoice',
+      targetKey,
       fixtureKey: sample.id,
       templateId,
       syncToServer: demoState.value.ocrDriver === 'browser_wasm' ? false : undefined,
@@ -204,6 +227,7 @@ function handleScanned(scan: ScanResponse): void {
   activePage.value = 1
   matchCleared.value = false
   activeFieldBbox.value = null
+  liveBoundProvenance.value = {}
   localError.value = null
   statusMessage.value = `Scanned "${scan.original_filename}". Select a field to bind words from the document.`
 }
@@ -226,7 +250,7 @@ async function handleChangeTemplate(templateId: string): Promise<void> {
   const result = await ocr.upload(file, {
     driver: demoState.value.ocrDriver,
     profile: (inertiaCapabilities.value.defaultProfile || 'balanced') as OcrProfile,
-    targetKey: 'invoice',
+    targetKey,
     fixtureKey: activeSampleId.value ?? undefined,
     templateId,
     syncToServer: demoState.value.ocrDriver === 'browser_wasm' ? false : undefined,
@@ -249,6 +273,17 @@ function handleWordClick(word: OcrWord): void {
   activeFieldBbox.value = word.bbox
   if (activeFieldPath.value !== null) {
     mapperRef.value?.bindWord(word, 'replace', activePage.value)
+    liveBoundProvenance.value = {
+      ...liveBoundProvenance.value,
+      [activeFieldPath.value]: {
+        page: activePage.value,
+        bbox: { ...word.bbox },
+        raw_text: word.text.trim(),
+        confidence: word.confidence ?? null,
+        source: 'ocr',
+        template_version: null,
+      },
+    }
     statusMessage.value = `Bound "${word.text}" to ${activeFieldPath.value}.`
   } else {
     statusMessage.value = `Selected "${word.text}". Choose "Map" next to a target field to bind words.`
@@ -306,7 +341,7 @@ function openSaveTemplateDrawer(provenance: Record<string, ProvenanceEntry>): vo
 }
 
 function handleSaveAsTemplateFromSplit(): void {
-  openSaveTemplateDrawer(pendingTemplateProvenance.value)
+  openSaveTemplateDrawer({ ...liveBoundProvenance.value })
 }
 
 function handleSaveAsTemplateFromMapper(payload: {
@@ -314,7 +349,8 @@ function handleSaveAsTemplateFromMapper(payload: {
   values: Record<string, unknown>
   provenance: Record<string, ProvenanceEntry>
 }): void {
-  openSaveTemplateDrawer(payload.provenance)
+  liveBoundProvenance.value = { ...payload.provenance }
+  openSaveTemplateDrawer({ ...payload.provenance })
 }
 
 function slugify(value: string): string {
@@ -369,7 +405,7 @@ async function handleConfirmSaveTemplate(): Promise<void> {
         slug: slugify(name),
         name,
         description: 'Created from Invoice Importer field bindings.',
-        target_key: 'invoice',
+        target_key: targetKey,
         ocr_profile: inertiaCapabilities.value.defaultProfile || 'balanced',
         mode: 'standard',
         schema_version: 1,
@@ -384,6 +420,7 @@ async function handleConfirmSaveTemplate(): Promise<void> {
     saveTemplateDrawerOpen.value = false
     savedTemplateNotice.value = `Saved "${name}" with ${zones.length} field zone${zones.length === 1 ? '' : 's'}.`
     statusMessage.value = savedTemplateNotice.value
+    router.reload({ only: ['templates'] })
   } catch (cause) {
     localError.value =
       cause instanceof Error ? cause.message : 'Failed to save template from mapping.'
@@ -406,7 +443,9 @@ async function handleExport(format: ExportFormat): Promise<void> {
     )
     const response = await ocrFetch(url, { method: 'GET' })
     const blob = await response.blob()
+    revokeDownloadUrl()
     const downloadUrl = URL.createObjectURL(blob)
+    pendingDownloadUrl = downloadUrl
     const safeBase = scan.original_filename.replace(/\.[^.]+$/, '') || 'invoice-scan'
 
     const anchor = document.createElement('a')
@@ -417,12 +456,8 @@ async function handleExport(format: ExportFormat): Promise<void> {
     anchor.click()
     document.body.removeChild(anchor)
 
-    if (revokeDownloadTimer !== null) {
-      clearTimeout(revokeDownloadTimer)
-    }
     revokeDownloadTimer = setTimeout(() => {
-      URL.revokeObjectURL(downloadUrl)
-      revokeDownloadTimer = null
+      revokeDownloadUrl()
     }, 1500)
   } catch (cause) {
     localError.value =
@@ -434,14 +469,17 @@ async function copyBadDateSample(): Promise<void> {
   try {
     await navigator.clipboard.writeText('O1/12/2026')
     copiedHint.value = true
+    copyAnnouncement.value = 'Copied invalid date sample O1/12/2026 to clipboard.'
     if (copyResetTimer !== null) {
       clearTimeout(copyResetTimer)
     }
     copyResetTimer = setTimeout(() => {
       copiedHint.value = false
+      copyAnnouncement.value = ''
       copyResetTimer = null
     }, 2000)
   } catch {
+    copyAnnouncement.value = 'Clipboard unavailable. Example invalid date: O1/12/2026.'
     statusMessage.value = 'Example invalid date: O1/12/2026 (letter O instead of zero).'
   }
 }
@@ -449,10 +487,7 @@ async function copyBadDateSample(): Promise<void> {
 onBeforeUnmount(() => {
   sampleAbortController?.abort()
   sampleAbortController = null
-  if (revokeDownloadTimer !== null) {
-    clearTimeout(revokeDownloadTimer)
-    revokeDownloadTimer = null
-  }
+  revokeDownloadUrl()
   if (copyResetTimer !== null) {
     clearTimeout(copyResetTimer)
     copyResetTimer = null
@@ -604,9 +639,9 @@ onBeforeUnmount(() => {
         <li v-for="sample in visibleSamples" :key="sample.id" class="flex">
           <button
             type="button"
-            :disabled="loadingSampleId !== null && loadingSampleId !== sample.id"
+            :disabled="loadingSampleId !== null"
             :aria-busy="loadingSampleId === sample.id"
-            class="ocr-focus-ring flex w-full flex-col justify-between gap-2 rounded-lg border p-3.5 text-left transition-colors disabled:opacity-60"
+            class="ocr-focus-ring flex w-full flex-col justify-between gap-2 rounded-lg border p-3.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60"
             :class="
               activeSampleId === sample.id
                 ? 'border-teal-700 bg-teal-50/70 dark:border-teal-400 dark:bg-teal-950/50'
@@ -644,7 +679,7 @@ onBeforeUnmount(() => {
     <!-- Upload Dropzone -->
     <OcrDropzone
       v-model="selectedFiles"
-      target-key="invoice"
+      :target-key="targetKey"
       :driver="demoState.ocrDriver"
       :capabilities="ocrCapabilities"
       @scanned="handleScanned"
@@ -655,6 +690,7 @@ onBeforeUnmount(() => {
     <OcrTemplateMatchBanner
       v-if="activeScan"
       :match="effectiveMatch"
+      :templates="templates"
       :driver-locality="driverLocality"
       @change-template="handleChangeTemplate"
       @clear-template="handleClearTemplate"
@@ -681,6 +717,9 @@ onBeforeUnmount(() => {
         >
           {{ copiedHint ? 'Copied O1/12/2026' : 'Copy invalid date sample' }}
         </button>
+        <span class="sr-only" aria-live="polite" aria-atomic="true">
+          {{ copyAnnouncement }}
+        </span>
       </div>
 
       <div class="ocr-severity-warning flex flex-col justify-between gap-2 rounded-lg p-3.5 text-xs">
@@ -754,11 +793,11 @@ onBeforeUnmount(() => {
         />
       </div>
 
-      <div class="min-w-0 xl:col-span-5">
+      <div class="importer-mapper-shell min-w-0 xl:col-span-5">
         <OcrModelMapper
           ref="mapperEl"
           :scan="activeScan"
-          target-key="invoice"
+          :target-key="targetKey"
           @committed="handleCommitted"
           @undone="handleUndone"
           @save-as-template="handleSaveAsTemplateFromMapper"
@@ -768,3 +807,10 @@ onBeforeUnmount(() => {
     </section>
   </div>
 </template>
+
+<style scoped>
+/* Hide the mapper's internal undo bar because Importer renders the single top commit/undo banner. */
+.importer-mapper-shell :deep(.ocr-mapper-undo-toast) {
+  display: none;
+}
+</style>

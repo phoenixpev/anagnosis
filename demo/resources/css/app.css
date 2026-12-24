@@ -18,6 +18,7 @@
   --demo-surface-inset: #f8fafc;
   --demo-border: #d5dce6;
   --demo-border-strong: #94a3b8;
+  --demo-control-border: #768396;
   --demo-accent: #0f766e;
   --demo-accent-hover: #115e59;
   --demo-accent-soft: #f0fdfa;
@@ -35,6 +36,7 @@
   --demo-surface-inset: #0d1526;
   --demo-border: #243247;
   --demo-border-strong: #475569;
+  --demo-control-border: #64748b;
   --demo-accent: #14b8a6;
   --demo-accent-hover: #2dd4bf;
   --demo-accent-soft: rgba(20, 184, 166, 0.14);
@@ -48,6 +50,7 @@
 @layer base {
   html {
     color-scheme: light;
+    scroll-padding-top: 7.5rem;
     background-color: var(--demo-canvas);
     color: var(--ocr-text);
     font-family: var(--font-sans);
@@ -93,13 +96,13 @@
 
 .demo-control-input {
   background-color: var(--demo-surface);
-  border: 1px solid var(--demo-border);
+  border: 1px solid var(--demo-control-border);
   color: var(--ocr-text);
   border-radius: 0.5rem;
 }
 
 .demo-control-input:hover:not(:disabled) {
-  border-color: var(--demo-border-strong);
+  border-color: var(--demo-accent);
 }
 
 .demo-control-input:focus-visible {

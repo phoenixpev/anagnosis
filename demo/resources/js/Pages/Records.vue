@@ -16,8 +16,9 @@ import type { DemoInvoiceRecord } from '@/types/demo'
 
 defineOptions({ layout: DemoLayout })
 
-const { records = [] } = defineProps<{
+const { records = [], selectedRecord = null } = defineProps<{
   records?: DemoInvoiceRecord[]
+  selectedRecord?: DemoInvoiceRecord | null
 }>()
 
 const selectedInvoice = shallowRef<DemoInvoiceRecord | null>(null)
@@ -27,11 +28,17 @@ const detailError = shallowRef<string | null>(null)
 const activeProvenanceField = shallowRef<string | null>(null)
 
 const confirmingDeleteId = shallowRef<string | number | null>(null)
+const confirmingDrawerDelete = shallowRef(false)
 const deletingId = shallowRef<string | number | null>(null)
 const pageError = shallowRef<string | null>(null)
 const statusMessage = shallowRef<string | null>(null)
 
+const pageHeadingRef = useTemplateRef<HTMLHeadingElement>('pageHeadingEl')
+const tableBodyRef = useTemplateRef<HTMLTableSectionElement>('tableBodyEl')
 const drawerRef = useTemplateRef<HTMLDivElement>('drawerEl')
+const drawerDeleteTriggerRef = useTemplateRef<HTMLButtonElement>('drawerDeleteTrigger')
+const drawerDeleteConfirmRef = useTemplateRef<HTMLButtonElement>('drawerDeleteConfirm')
+
 let lastTriggerEl: HTMLElement | null = null
 let detailAbortController: AbortController | null = null
 let previousBodyOverflow: string | null = null
@@ -208,17 +215,42 @@ function detachListeners(): void {
   restoreBodyScroll()
 }
 
+function restoreFocusAfterDelete(deletedIndex: number): void {
+  void nextTick(() => {
+    const remaining = tableBodyRef.value?.querySelectorAll<HTMLButtonElement>(
+      'button[data-record-inspect]',
+    )
+    if (remaining && remaining.length > 0) {
+      const targetIndex = Math.max(0, Math.min(deletedIndex, remaining.length - 1))
+      const targetButton = remaining.item(targetIndex)
+      if (targetButton) {
+        targetButton.focus()
+        return
+      }
+    }
+    pageHeadingRef.value?.focus()
+  })
+}
+
 function closeDrawer(restoreFocus = true): void {
   detailAbortController?.abort()
   detailAbortController = null
+  isLoadingDetail.value = false
+  confirmingDrawerDelete.value = false
   drawerOpen.value = false
   detachListeners()
-  if (restoreFocus && lastTriggerEl !== null) {
+  if (restoreFocus) {
     const trigger = lastTriggerEl
     lastTriggerEl = null
     void nextTick(() => {
-      trigger.focus()
+      if (trigger !== null && trigger.isConnected) {
+        trigger.focus()
+      } else {
+        pageHeadingRef.value?.focus()
+      }
     })
+  } else {
+    lastTriggerEl = null
   }
 }
 
@@ -230,6 +262,13 @@ function handleKeydown(event: KeyboardEvent): void {
   if (event.key === 'Escape') {
     event.preventDefault()
     event.stopPropagation()
+    if (confirmingDrawerDelete.value) {
+      confirmingDrawerDelete.value = false
+      void nextTick(() => {
+        drawerDeleteTriggerRef.value?.focus()
+      })
+      return
+    }
     closeDrawer(true)
     return
   }
@@ -265,6 +304,33 @@ function handleKeydown(event: KeyboardEvent): void {
   }
 }
 
+function openRecordFromProp(record: DemoInvoiceRecord): void {
+  detailAbortController?.abort()
+  detailAbortController = null
+  isLoadingDetail.value = false
+  lastTriggerEl = null
+  selectedInvoice.value = record
+  const initialFields = Object.keys(extractProvenanceFields(record.ocr_provenance))
+  activeProvenanceField.value = initialFields[0] ?? null
+  detailError.value = null
+  confirmingDrawerDelete.value = false
+  drawerOpen.value = true
+}
+
+function requestDrawerDelete(): void {
+  confirmingDrawerDelete.value = true
+  void nextTick(() => {
+    drawerDeleteConfirmRef.value?.focus()
+  })
+}
+
+function cancelDrawerDelete(): void {
+  confirmingDrawerDelete.value = false
+  void nextTick(() => {
+    drawerDeleteTriggerRef.value?.focus()
+  })
+}
+
 async function openInvoiceDrawer(invoice: DemoInvoiceRecord, event: Event): Promise<void> {
   if (event.currentTarget instanceof HTMLElement) {
     lastTriggerEl = event.currentTarget
@@ -278,6 +344,7 @@ async function openInvoiceDrawer(invoice: DemoInvoiceRecord, event: Event): Prom
   const initialFields = Object.keys(extractProvenanceFields(invoice.ocr_provenance))
   activeProvenanceField.value = initialFields[0] ?? null
   detailError.value = null
+  confirmingDrawerDelete.value = false
   isLoadingDetail.value = true
   drawerOpen.value = true
 
@@ -309,12 +376,13 @@ async function openInvoiceDrawer(invoice: DemoInvoiceRecord, event: Event): Prom
   } finally {
     if (detailAbortController === controller) {
       detailAbortController = null
+      isLoadingDetail.value = false
     }
-    isLoadingDetail.value = false
   }
 }
 
 function handleDeleteInvoice(invoice: DemoInvoiceRecord): void {
+  const deletedIndex = records.findIndex((row) => row.id === invoice.id)
   pageError.value = null
   deletingId.value = invoice.id
 
@@ -322,11 +390,13 @@ function handleDeleteInvoice(invoice: DemoInvoiceRecord): void {
     preserveScroll: true,
     onSuccess: () => {
       confirmingDeleteId.value = null
+      confirmingDrawerDelete.value = false
       statusMessage.value = `Deleted invoice ${invoice.invoice_number}.`
       if (selectedInvoice.value !== null && selectedInvoice.value.id === invoice.id) {
         closeDrawer(false)
         selectedInvoice.value = null
       }
+      restoreFocusAfterDelete(deletedIndex)
     },
     onError: (errors) => {
       const first = Object.values(errors)[0]
@@ -338,37 +408,51 @@ function handleDeleteInvoice(invoice: DemoInvoiceRecord): void {
   })
 }
 
-watch(drawerOpen, (isOpen) => {
-  if (typeof document === 'undefined') {
-    return
-  }
+watch(
+  drawerOpen,
+  (isOpen) => {
+    if (typeof document === 'undefined') {
+      return
+    }
 
-  if (isOpen) {
-    if (previousBodyOverflow === null) {
-      previousBodyOverflow = document.body.style.overflow
-      document.body.style.overflow = 'hidden'
-    }
-    if (!listenersAttached) {
-      document.addEventListener('keydown', handleKeydown, true)
-      listenersAttached = true
-    }
-    void nextTick(() => {
-      const drawer = drawerRef.value
-      if (drawer === null) {
-        return
+    if (isOpen) {
+      if (previousBodyOverflow === null) {
+        previousBodyOverflow = document.body.style.overflow
+        document.body.style.overflow = 'hidden'
       }
-      const focusables = getFocusableElements(drawer)
-      const first = focusables[0]
-      if (first) {
-        first.focus()
-      } else {
-        drawer.focus()
+      if (!listenersAttached) {
+        document.addEventListener('keydown', handleKeydown, true)
+        listenersAttached = true
       }
-    })
-  } else {
-    detachListeners()
-  }
-})
+      void nextTick(() => {
+        const drawer = drawerRef.value
+        if (drawer === null) {
+          return
+        }
+        const focusables = getFocusableElements(drawer)
+        const first = focusables[0]
+        if (first) {
+          first.focus()
+        } else {
+          drawer.focus()
+        }
+      })
+    } else {
+      detachListeners()
+    }
+  },
+  { immediate: true },
+)
+
+watch(
+  () => selectedRecord,
+  (record) => {
+    if (record !== null) {
+      openRecordFromProp(record)
+    }
+  },
+  { immediate: true },
+)
 
 onBeforeUnmount(() => {
   detailAbortController?.abort()
@@ -385,7 +469,11 @@ onBeforeUnmount(() => {
     <header class="flex flex-wrap items-start justify-between gap-4 border-b border-(--demo-border) pb-5">
       <div class="max-w-2xl">
         <div class="flex flex-wrap items-center gap-2.5">
-          <h1 class="text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-50">
+          <h1
+            ref="pageHeadingEl"
+            tabindex="-1"
+            class="text-2xl font-semibold tracking-tight text-slate-900 outline-none dark:text-slate-50"
+          >
             Committed records
           </h1>
           <span class="rounded-md border border-(--demo-border) bg-(--demo-surface-inset) px-2 py-0.5 text-xs font-medium text-slate-700 dark:text-slate-300">
@@ -446,7 +534,7 @@ onBeforeUnmount(() => {
               <th scope="col" class="px-5 py-3 text-right">Actions</th>
             </tr>
           </thead>
-          <tbody class="divide-y divide-(--demo-border)">
+          <tbody ref="tableBodyEl" class="divide-y divide-(--demo-border)">
             <tr v-if="records.length === 0">
               <td colspan="7" class="px-5 py-12 text-center">
                 <p class="text-sm font-semibold text-slate-900 dark:text-slate-100">
@@ -496,7 +584,9 @@ onBeforeUnmount(() => {
                 <div class="inline-flex items-center justify-end gap-2">
                   <button
                     type="button"
-                    class="ocr-focus-ring rounded-md border border-(--demo-border) bg-(--demo-surface) px-2.5 py-1 text-xs font-medium text-teal-800 hover:bg-teal-50 dark:text-teal-200 dark:hover:bg-teal-950/60"
+                    data-record-inspect
+                    :aria-label="`Inspect invoice ${invoice.invoice_number}`"
+                    class="ocr-focus-ring rounded-md border border-(--demo-control-border) bg-(--demo-surface) px-2.5 py-1 text-xs font-medium text-teal-800 hover:bg-teal-50 dark:text-teal-200 dark:hover:bg-teal-950/60"
                     @click="openInvoiceDrawer(invoice, $event)"
                   >
                     Inspect
@@ -506,6 +596,7 @@ onBeforeUnmount(() => {
                     <button
                       type="button"
                       :disabled="deletingId === invoice.id"
+                      :aria-label="`Confirm delete invoice ${invoice.invoice_number}`"
                       class="ocr-focus-ring rounded-md bg-red-700 px-2.5 py-1 text-xs font-semibold text-white hover:bg-red-800 disabled:opacity-60"
                       @click="handleDeleteInvoice(invoice)"
                     >
@@ -513,6 +604,7 @@ onBeforeUnmount(() => {
                     </button>
                     <button
                       type="button"
+                      :aria-label="`Cancel delete invoice ${invoice.invoice_number}`"
                       class="ocr-focus-ring rounded-md px-1.5 py-1 text-xs text-slate-600 hover:underline dark:text-slate-300"
                       @click="confirmingDeleteId = null"
                     >
@@ -522,6 +614,7 @@ onBeforeUnmount(() => {
                   <button
                     v-else
                     type="button"
+                    :aria-label="`Delete invoice ${invoice.invoice_number}`"
                     class="ocr-focus-ring rounded-md px-2 py-1 text-xs font-medium text-red-700 hover:bg-red-50 dark:text-red-300 dark:hover:bg-red-950/50"
                     @click="confirmingDeleteId = invoice.id"
                   >
@@ -575,7 +668,7 @@ onBeforeUnmount(() => {
             <button
               type="button"
               aria-label="Close detail drawer"
-              class="ocr-focus-ring inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-(--demo-border) bg-(--demo-surface) text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+              class="ocr-focus-ring inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-(--demo-control-border) bg-(--demo-surface) text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
               @click="closeDrawer(true)"
             >
               <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -585,7 +678,7 @@ onBeforeUnmount(() => {
             </button>
           </header>
 
-          <div class="flex-1 overflow-y-auto px-6 py-5">
+          <div class="flex-1 overflow-y-auto overscroll-contain px-6 py-5">
             <div v-if="isLoadingDetail" role="status" class="mb-4 text-xs font-medium text-slate-600 dark:text-slate-300">
               Refreshing invoice provenance details...
             </div>
@@ -744,17 +837,41 @@ onBeforeUnmount(() => {
           </div>
 
           <footer class="flex flex-wrap items-center justify-between gap-2 border-t border-(--demo-border) bg-(--demo-surface-inset) px-6 py-3">
+            <div class="flex flex-wrap items-center gap-2">
+              <template v-if="confirmingDrawerDelete">
+                <button
+                  ref="drawerDeleteConfirm"
+                  type="button"
+                  :disabled="deletingId === selectedInvoice.id"
+                  :aria-label="`Confirm delete invoice ${selectedInvoice.invoice_number}`"
+                  class="ocr-focus-ring rounded-lg bg-red-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-800 disabled:opacity-60"
+                  @click="handleDeleteInvoice(selectedInvoice)"
+                >
+                  {{ deletingId === selectedInvoice.id ? 'Deleting...' : 'Confirm delete' }}
+                </button>
+                <button
+                  type="button"
+                  :disabled="deletingId === selectedInvoice.id"
+                  class="ocr-focus-ring rounded-lg border border-(--demo-control-border) bg-(--demo-surface) px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-60 dark:text-slate-200 dark:hover:bg-slate-800"
+                  @click="cancelDrawerDelete"
+                >
+                  Cancel
+                </button>
+              </template>
+              <button
+                v-else
+                ref="drawerDeleteTrigger"
+                type="button"
+                :disabled="deletingId === selectedInvoice.id"
+                class="ocr-focus-ring rounded-lg border border-red-300 bg-white px-3 py-1.5 text-xs font-medium text-red-800 hover:bg-red-50 disabled:opacity-60 dark:border-red-800 dark:bg-red-950/60 dark:text-red-200"
+                @click="requestDrawerDelete"
+              >
+                Delete invoice
+              </button>
+            </div>
             <button
               type="button"
-              :disabled="deletingId === selectedInvoice.id"
-              class="ocr-focus-ring rounded-lg border border-red-300 bg-white px-3 py-1.5 text-xs font-medium text-red-800 hover:bg-red-50 disabled:opacity-60 dark:border-red-800 dark:bg-red-950/60 dark:text-red-200"
-              @click="handleDeleteInvoice(selectedInvoice)"
-            >
-              {{ deletingId === selectedInvoice.id ? 'Deleting...' : 'Delete invoice' }}
-            </button>
-            <button
-              type="button"
-              class="ocr-focus-ring rounded-lg border border-(--demo-border) bg-(--demo-surface) px-3.5 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800"
+              class="ocr-focus-ring rounded-lg border border-(--demo-control-border) bg-(--demo-surface) px-3.5 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800"
               @click="closeDrawer(true)"
             >
               Close
