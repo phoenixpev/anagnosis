@@ -390,7 +390,7 @@ it('exports valid escaped VCF, ICS, PDF/A-2b, hOCR, ALTO, PAGE XML, and Audit PD
         text: "Meeting on 2026-09-20\nReminder; urgent, check\nline2",
         id: 'ics-doc-1',
         extractedFields: [
-            'review_date' => '2026-09-20; notes, here\ninjected',
+            'review_date' => "2026-09-20; notes, here\ninjected",
         ],
     );
     $ics = (new IcsExporter)->export($icsResult);
@@ -492,8 +492,13 @@ it('rejects unsafe zip containers and safely extracts clean zip and eml containe
         // Path traversal
         $traversalZip = $tempDir.'/traversal.zip';
         makeV20Zip($traversalZip, [['name' => '../evil.txt', 'content' => 'nope']]);
-        expect(static fn () => $extractor->extract($traversalZip))
-            ->toThrow(SecurityViolationException::class);
+        try {
+            $extractor->extract($traversalZip);
+            test()->fail('Expected path traversal entry to be rejected.');
+        } catch (SecurityViolationException $e) {
+            expect($e->errorCode)->toBe('security_violation');
+            expect($e->reason)->toBe('container_path_traversal');
+        }
 
         // Absolute path
         $absZip = $tempDir.'/abs.zip';
@@ -502,7 +507,8 @@ it('rejects unsafe zip containers and safely extracts clean zip and eml containe
             $extractor->extract($absZip);
             test()->fail('Expected absolute path entry to be rejected.');
         } catch (SecurityViolationException $e) {
-            expect($e->errorCode)->toBe('container_path_traversal');
+            expect($e->errorCode)->toBe('security_violation');
+            expect($e->reason)->toBe('container_path_traversal');
         }
 
         // Encrypted entry
@@ -512,7 +518,8 @@ it('rejects unsafe zip containers and safely extracts clean zip and eml containe
             $extractor->extract($encryptedZip);
             test()->fail('Expected encrypted zip entry to be rejected.');
         } catch (SecurityViolationException $e) {
-            expect($e->errorCode)->toBe('container_encrypted_member');
+            expect($e->errorCode)->toBe('security_violation');
+            expect($e->reason)->toBe('container_encrypted_member');
         }
 
         // Excessive file count (> 25)
@@ -526,7 +533,8 @@ it('rejects unsafe zip containers and safely extracts clean zip and eml containe
             $extractor->extract($manyZip);
             test()->fail('Expected > 25 files to be rejected.');
         } catch (SecurityViolationException $e) {
-            expect($e->errorCode)->toBe('container_file_limit_exceeded');
+            expect($e->errorCode)->toBe('security_violation');
+            expect($e->reason)->toBe('container_file_limit_exceeded');
         }
 
         // Excessive uncompressed size
@@ -537,7 +545,8 @@ it('rejects unsafe zip containers and safely extracts clean zip and eml containe
             $smallLimitExtractor->extract($sizeZip);
             test()->fail('Expected uncompressed size limit breach to be rejected.');
         } catch (SecurityViolationException $e) {
-            expect($e->errorCode)->toBe('container_size_exceeded');
+            expect($e->errorCode)->toBe('security_violation');
+            expect($e->reason)->toBe('container_size_exceeded');
         }
 
         // Zip bomb compression ratio (> 100:1 on > 64KB payload)
@@ -547,7 +556,8 @@ it('rejects unsafe zip containers and safely extracts clean zip and eml containe
             $extractor->extract($bombZip);
             test()->fail('Expected zip bomb compression ratio to be rejected.');
         } catch (SecurityViolationException $e) {
-            expect($e->errorCode)->toBe('container_zip_bomb_detected');
+            expect($e->errorCode)->toBe('security_violation');
+            expect($e->reason)->toBe('container_zip_bomb_detected');
         }
 
         // Nested depth > 2 (outer 0 -> inner1 1 -> inner2 2 -> inner3 3)
@@ -563,7 +573,8 @@ it('rejects unsafe zip containers and safely extracts clean zip and eml containe
             $extractor->extract($l0);
             test()->fail('Expected nested depth > 2 to be rejected.');
         } catch (SecurityViolationException $e) {
-            expect($e->errorCode)->toBe('container_nesting_exceeded');
+            expect($e->errorCode)->toBe('security_violation');
+            expect($e->reason)->toBe('container_nesting_exceeded');
         }
 
         // Symlink entry (POSIX mode 0120777)
@@ -573,7 +584,8 @@ it('rejects unsafe zip containers and safely extracts clean zip and eml containe
             $extractor->extract($symlinkZip);
             test()->fail('Expected symlink entry to be rejected.');
         } catch (SecurityViolationException $e) {
-            expect($e->errorCode)->toBe('container_symlink_rejected');
+            expect($e->errorCode)->toBe('security_violation');
+            expect($e->reason)->toBe('container_symlink_rejected');
         }
 
         // Clean .zip extraction with automatic cleanup
@@ -839,6 +851,8 @@ it('enforces four-eyes dual control, self-approval 403, stale version_lock 409, 
     Route::middleware(['api', 'auth'])
         ->prefix('api/ocr')
         ->group(dirname(__DIR__, 2).'/routes/api.php');
+
+    app('router')->getRoutes()->refreshNameLookups();
 
     expect(Route::has('ocr.extractions.four_eyes.approve'))->toBeTrue();
     expect(Route::has('api.ocr.extractions.four_eyes.approve'))->toBeTrue();
