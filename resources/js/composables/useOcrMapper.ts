@@ -788,6 +788,10 @@ export function useOcrMapper(
 
   const reset = (): void => {
     abortAll();
+    isLoadingSchema.value = false;
+    isValidating.value = false;
+    isCommitting.value = false;
+    isUndoing.value = false;
     values.value = {};
     parsedValues.value = {};
     computedValues.value = {};

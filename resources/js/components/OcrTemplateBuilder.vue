@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, shallowRef, useId, useTemplateRef, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, shallowRef, useId, useTemplateRef, watch } from 'vue';
 import {
   checkRegexSafety,
   useOcrTemplateBuilder,
@@ -53,6 +53,8 @@ const emit = defineEmits<{
 
 const stageRef = useTemplateRef<HTMLElement>('stageEl');
 const packInputRef = useTemplateRef<HTMLInputElement>('packInputEl');
+const zoneHitRefs = new Map<string, HTMLButtonElement>();
+const zoneListSelectRefs = new Map<string, HTMLButtonElement>();
 
 const nameId = useId();
 const slugId = useId();
@@ -74,6 +76,10 @@ const zoneYId = useId();
 const zoneWId = useId();
 const zoneHId = useId();
 const packImportId = useId();
+const packImportDrawerId = useId();
+const regexErrorId = useId();
+const zoneHintId = useId();
+const resizeHintId = useId();
 
 const t = computed(() => resolveTranslations(translations));
 
@@ -260,6 +266,46 @@ const regexPreview = computed(() => {
 
   return builder.testFieldRegex(zone.id, activeWords.value);
 });
+
+const isRegexInvalid = computed<boolean>(
+  () =>
+    (regexSafety.value !== null && !regexSafety.value.safe) ||
+    Boolean(regexPreview.value?.error),
+);
+
+function setZoneHitRef(zoneId: string, el: unknown): void {
+  if (el instanceof HTMLButtonElement) {
+    zoneHitRefs.set(zoneId, el);
+  } else {
+    zoneHitRefs.delete(zoneId);
+  }
+}
+
+function setZoneListSelectRef(zoneId: string, el: unknown): void {
+  if (el instanceof HTMLButtonElement) {
+    zoneListSelectRefs.set(zoneId, el);
+  } else {
+    zoneListSelectRefs.delete(zoneId);
+  }
+}
+
+function removeZoneAndRestoreFocus(zoneId: string, source: 'canvas' | 'list'): void {
+  const ordered = source === 'canvas' ? visibleZones.value : builder.zones.value;
+  const idx = ordered.findIndex((item) => item.id === zoneId);
+  const nextId =
+    idx >= 0 ? (ordered[idx + 1]?.id ?? ordered[idx - 1]?.id ?? null) : null;
+  builder.removeZone(zoneId);
+  void nextTick(() => {
+    if (nextId !== null) {
+      const target = (source === 'canvas' ? zoneHitRefs : zoneListSelectRefs).get(nextId);
+      if (target !== undefined) {
+        target.focus();
+        return;
+      }
+    }
+    stageRef.value?.focus();
+  });
+}
 
 type DragState =
   | { kind: 'draw'; start: Point2D }
@@ -463,7 +509,7 @@ function onZoneKeydown(zone: { readonly id: string; readonly bbox: Readonly<Boun
 
   if (event.key === 'Delete' || event.key === 'Backspace') {
     event.preventDefault();
-    builder.removeZone(zone.id);
+    removeZoneAndRestoreFocus(zone.id, 'canvas');
     return;
   }
 
@@ -804,6 +850,8 @@ async function handleSave(): Promise<void> {
 }
 
 onBeforeUnmount(() => {
+  zoneHitRefs.clear();
+  zoneListSelectRefs.clear();
   stopPointerTracking();
   revokePendingDownloadUrl();
 });
@@ -892,6 +940,8 @@ onBeforeUnmount(() => {
         <button
           type="button"
           class="ocr-btn ocr-btn-sm ocr-focus-ring"
+          :aria-expanded="packImportOpen"
+          :aria-controls="packImportDrawerId"
           @click="packImportOpen = !packImportOpen"
         >
           Import JSON Pack
@@ -915,7 +965,7 @@ onBeforeUnmount(() => {
     </header>
 
     <!-- Import JSON Pack drawer -->
-    <div v-if="packImportOpen" class="ocr-panel-muted ocr-tb-import-box">
+    <div v-if="packImportOpen" :id="packImportDrawerId" class="ocr-panel-muted ocr-tb-import-box">
       <div class="ocr-tb-import-header">
         <label :for="packImportId" class="ocr-label ocr-tb-no-margin">Paste portable Template Pack JSON</label>
         <button
@@ -973,7 +1023,7 @@ onBeforeUnmount(() => {
             type="button"
             class="ocr-btn ocr-btn-ghost ocr-btn-sm ocr-focus-ring"
             :aria-label="`Delete zone ${item.zone.label}`"
-            @click="builder.removeZone(item.zone.id)"
+            @click="removeZoneAndRestoreFocus(item.zone.id, 'list')"
           >
             Delete zone
           </button>
@@ -1031,13 +1081,23 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <p :id="zoneHintId" class="ocr-sr-only">
+      Use arrow keys to move, Shift plus arrow keys for larger steps, Enter or Space to select, or Delete to remove.
+    </p>
+    <p :id="resizeHintId" class="ocr-sr-only">
+      Use arrow keys to resize width and height, or Shift plus arrow keys for larger steps.
+    </p>
+
     <!-- Main Workbench Grid -->
     <div class="ocr-tb-grid">
       <!-- Left: Interactive Zone Canvas -->
       <div class="ocr-canvas-stage ocr-tb-canvas-pane">
         <div
           ref="stageEl"
-          class="ocr-tb-stage"
+          role="group"
+          aria-label="Template zone canvas"
+          tabindex="-1"
+          class="ocr-tb-stage ocr-focus-ring"
           :style="stageAspectStyle"
           @pointerdown="onStagePointerDown"
         >
@@ -1065,10 +1125,12 @@ onBeforeUnmount(() => {
             :aria-label="`${zone.type} zone: ${zone.label}`"
           >
             <button
+              :ref="(el) => setZoneHitRef(zone.id, el)"
               type="button"
               class="ocr-tb-zone-hit ocr-focus-ring"
               :aria-label="`Select and move ${zone.type} zone: ${zone.label}`"
               :aria-pressed="builder.selectedZoneId.value === zone.id"
+              :aria-describedby="zoneHintId"
               @click="builder.selectZone(zone.id)"
               @pointerdown.stop="onZonePointerDown(zone, $event)"
               @keydown.stop="onZoneKeydown(zone, $event)"
@@ -1079,6 +1141,7 @@ onBeforeUnmount(() => {
               type="button"
               class="ocr-tb-resize-handle ocr-focus-ring"
               :aria-label="`Resize ${zone.label}`"
+              :aria-describedby="resizeHintId"
               @pointerdown.stop="onResizePointerDown(zone)"
               @keydown.stop="onResizeKeydown(zone, $event)"
             />
@@ -1108,6 +1171,7 @@ onBeforeUnmount(() => {
               :class="{ 'ocr-tb-zone-item-active': builder.selectedZoneId.value === zone.id }"
             >
               <button
+                :ref="(el) => setZoneListSelectRef(zone.id, el)"
                 type="button"
                 class="ocr-tb-zone-select ocr-focus-ring"
                 :aria-pressed="builder.selectedZoneId.value === zone.id"
@@ -1120,7 +1184,7 @@ onBeforeUnmount(() => {
                 type="button"
                 class="ocr-btn ocr-btn-ghost ocr-btn-sm ocr-focus-ring"
                 :aria-label="`Delete ${zone.label}`"
-                @click="builder.removeZone(zone.id)"
+                @click="removeZoneAndRestoreFocus(zone.id, 'list')"
               >
                 Delete
               </button>
@@ -1281,16 +1345,18 @@ onBeforeUnmount(() => {
                 :id="zoneRegexId"
                 type="text"
                 class="ocr-input ocr-mono ocr-focus-ring"
-                :class="{ 'ocr-input-error': regexSafety !== null && !regexSafety.safe }"
+                :class="{ 'ocr-input-error': isRegexInvalid }"
+                :aria-invalid="isRegexInvalid ? 'true' : undefined"
+                :aria-describedby="isRegexInvalid ? regexErrorId : undefined"
                 placeholder="e.g. ([A-Z]{2,4}-\d{4,})"
                 :value="selectedZone.pattern ?? ''"
                 @input="onTextValue($event, 'pattern')"
               />
-              <p v-if="regexSafety && !regexSafety.safe" class="ocr-tb-msg-error" role="alert">
+              <p v-if="regexSafety && !regexSafety.safe" :id="regexErrorId" class="ocr-tb-msg-error" role="alert">
                 {{ regexSafety.reason }}
               </p>
               <div v-else-if="regexPreview" class="ocr-tb-regex-preview">
-                <span v-if="regexPreview.error" class="ocr-tb-msg-error">{{ regexPreview.error }}</span>
+                <span v-if="regexPreview.error" :id="regexErrorId" class="ocr-tb-msg-error" role="alert">{{ regexPreview.error }}</span>
                 <template v-else-if="regexPreview.matches.length > 0">
                   <span class="ocr-subtle">Matches ({{ regexPreview.matches.length }}):</span>
                   <span

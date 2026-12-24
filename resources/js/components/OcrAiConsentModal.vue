@@ -189,7 +189,7 @@ function onKeydown(event: KeyboardEvent): void {
     const active = document.activeElement as HTMLElement | null;
 
     if (event.shiftKey) {
-      if (active === first || active === null || !dialogRef.value?.contains(active)) {
+      if (active === first || active === dialogRef.value || active === null || !dialogRef.value?.contains(active)) {
         event.preventDefault();
         last?.focus();
       }

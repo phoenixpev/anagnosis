@@ -235,6 +235,18 @@ const statusText = computed<string>(() => {
   }
 });
 
+const liveAnnouncementText = computed<string>(() => {
+  if (
+    ocr.isScanning.value ||
+    ocr.status.value === 'completed' ||
+    ocr.status.value === 'cancelled'
+  ) {
+    return statusText.value;
+  }
+
+  return '';
+});
+
 watch(
   () => ocr.requiresPassword.value,
   async (needed) => {
@@ -563,9 +575,7 @@ function handleRetry(): void {
     <!-- Progress + Cancel -->
     <div
       v-if="ocr.isScanning.value"
-      :id="statusLiveId"
       class="ocr-dropzone-progress"
-      aria-live="polite"
     >
       <div class="ocr-dropzone-progress-header">
         <span class="ocr-dropzone-status-text ocr-tabular">{{ statusText }}</span>
@@ -647,11 +657,12 @@ function handleRetry(): void {
     </div>
 
     <p
-      v-if="!ocr.isScanning.value && (ocr.status.value === 'completed' || ocr.status.value === 'cancelled')"
+      :id="statusLiveId"
       class="ocr-sr-only"
       aria-live="polite"
+      aria-atomic="true"
     >
-      {{ statusText }}
+      {{ liveAnnouncementText }}
     </p>
   </section>
 </template>
