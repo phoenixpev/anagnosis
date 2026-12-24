@@ -72,9 +72,46 @@ final class ExtractionCrudActions
             );
         }
 
+        $protectedStatuses = [ExtractionStatus::PendingApproval, ExtractionStatus::Committed];
+        $parsedStatus = null;
+        if (array_key_exists('status', $attributes) && is_string($attributes['status'])) {
+            $parsedStatus = ExtractionStatus::tryFrom($attributes['status']);
+        }
+
+        $hasPayloadEdit = array_key_exists('mapped_payload', $attributes);
+        $nextStatus = $parsedStatus !== null && $parsedStatus !== $extraction->status ? $parsedStatus : null;
+        $hasStatusChange = $nextStatus !== null;
+
+        if ($extraction->status === ExtractionStatus::PendingApproval && ($hasPayloadEdit || $hasStatusChange)) {
+            throw new OcrException(
+                message: 'Extractions pending dual-control approval cannot be modified or transitioned directly.',
+                errorCode: 'four_eyes_approval_required',
+                httpStatus: 409,
+                context: ['extraction_id' => $extraction->id, 'status' => $extraction->status->value],
+            );
+        }
+
+        if ($extraction->status === ExtractionStatus::Committed && ($hasPayloadEdit || $hasStatusChange)) {
+            throw new OcrException(
+                message: 'Committed extractions cannot be modified or transitioned directly.',
+                errorCode: 'invalid_extraction_state',
+                httpStatus: 409,
+                context: ['extraction_id' => $extraction->id, 'status' => $extraction->status->value],
+            );
+        }
+
+        if ($nextStatus !== null && in_array($nextStatus, $protectedStatuses, true)) {
+            throw new OcrException(
+                message: "Cannot transition extraction directly to '{$nextStatus->value}' via PATCH.",
+                errorCode: 'four_eyes_approval_required',
+                httpStatus: 409,
+                context: ['extraction_id' => $extraction->id, 'status' => $nextStatus->value],
+            );
+        }
+
         $changes = [];
 
-        if (array_key_exists('mapped_payload', $attributes)) {
+        if ($hasPayloadEdit) {
             $changes['mapped_payload'] = is_array($attributes['mapped_payload'])
                 ? json_encode($this->stringKeyedArray($attributes['mapped_payload']), JSON_THROW_ON_ERROR)
                 : null;
@@ -92,23 +129,46 @@ final class ExtractionCrudActions
                 : null;
         }
 
-        if (array_key_exists('status', $attributes) && is_string($attributes['status'])) {
-            $parsedStatus = ExtractionStatus::tryFrom($attributes['status']);
-            if ($parsedStatus !== null) {
-                $changes['status'] = $parsedStatus->value;
-            }
+        if ($nextStatus !== null) {
+            $changes['status'] = $nextStatus->value;
         }
 
         $changes['version_lock'] = $expectedVersion + 1;
         $changes['updated_at'] = now();
 
-        $affected = OcrExtraction::query()
+        $query = OcrExtraction::query()
             ->whereKey($extraction->id)
-            ->where('version_lock', $expectedVersion)
-            ->update($changes);
+            ->where('version_lock', $expectedVersion);
+
+        if ($hasPayloadEdit || $hasStatusChange) {
+            $query->whereNotIn('status', [
+                ExtractionStatus::PendingApproval->value,
+                ExtractionStatus::Committed->value,
+            ]);
+        }
+
+        $affected = $query->update($changes);
 
         if ($affected === 0) {
             $fresh = OcrExtraction::query()->find($extraction->id);
+            if (
+                ($hasPayloadEdit || $hasStatusChange)
+                && $fresh instanceof OcrExtraction
+                && $fresh->version_lock === $expectedVersion
+                && in_array($fresh->status, $protectedStatuses, true)
+            ) {
+                throw new OcrException(
+                    message: $fresh->status === ExtractionStatus::PendingApproval
+                        ? 'Extractions pending dual-control approval cannot be modified or transitioned directly.'
+                        : 'Committed extractions cannot be modified or transitioned directly.',
+                    errorCode: $fresh->status === ExtractionStatus::PendingApproval
+                        ? 'four_eyes_approval_required'
+                        : 'invalid_extraction_state',
+                    httpStatus: 409,
+                    context: ['extraction_id' => $fresh->id, 'status' => $fresh->status->value],
+                );
+            }
+
             throw new OptimisticLockConflictException(
                 message: (string) __('anagnosis::ocr.errors.optimistic_lock_conflict'),
                 lockedBy: $fresh?->locked_by_user_id !== null ? (string) $fresh->locked_by_user_id : null,
@@ -136,6 +196,16 @@ final class ExtractionCrudActions
     ): array {
         $owner = $this->requireOwner($user);
         $extraction = $this->findOwned($extractionId, $user);
+
+        if ($extraction->status === ExtractionStatus::PendingApproval) {
+            throw new OcrException(
+                message: 'Extractions pending dual-control approval must be approved through the four-eyes workflow.',
+                errorCode: 'four_eyes_approval_required',
+                httpStatus: 409,
+                context: ['extraction_id' => $extraction->id, 'status' => $extraction->status->value],
+            );
+        }
+
         $userId = $this->resolveUserId($user);
         $versionToCheck = $expectedVersion ?? $extraction->version_lock;
 
@@ -161,10 +231,20 @@ final class ExtractionCrudActions
         $affected = OcrExtraction::query()
             ->whereKey($extraction->id)
             ->where('version_lock', $versionToCheck)
+            ->where('status', '!=', ExtractionStatus::PendingApproval->value)
             ->update($updates);
 
         if ($affected === 0) {
             $fresh = OcrExtraction::query()->find($extraction->id);
+            if ($fresh instanceof OcrExtraction && $fresh->status === ExtractionStatus::PendingApproval) {
+                throw new OcrException(
+                    message: 'Extractions pending dual-control approval must be approved through the four-eyes workflow.',
+                    errorCode: 'four_eyes_approval_required',
+                    httpStatus: 409,
+                    context: ['extraction_id' => $fresh->id, 'status' => $fresh->status->value],
+                );
+            }
+
             throw new OptimisticLockConflictException(
                 message: (string) __('anagnosis::ocr.errors.optimistic_lock_conflict'),
                 lockedBy: $fresh?->locked_by_user_id !== null ? (string) $fresh->locked_by_user_id : null,

@@ -21,8 +21,13 @@ final class AiCompareController extends Controller
             $payload = $action->execute(
                 params: array_merge($request->validated(), ['scan_id' => $scan]),
                 user: $request->user(),
+                ipAddress: $request->ip(),
             );
         } catch (OcrException $e) {
+            if ($e->httpStatus >= 500) {
+                report($e);
+            }
+
             return response()->json($e->toArray(), $e->httpStatus);
         }
 
