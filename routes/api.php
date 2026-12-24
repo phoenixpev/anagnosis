@@ -211,6 +211,9 @@ Route::get('/extractions/{extraction}', [ExtractionController::class, 'show'])
 Route::patch('/extractions/{extraction}', [ExtractionController::class, 'update'])
     ->name('api.ocr.extractions.update');
 
+Route::delete('/extractions/{extraction}', [ExtractionController::class, 'destroy'])
+    ->name('api.ocr.extractions.destroy');
+
 Route::post('/extractions/{extraction}/approve', [ExtractionController::class, 'approve'])
     ->name('api.ocr.extractions.approve');
 

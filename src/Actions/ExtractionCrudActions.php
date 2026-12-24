@@ -187,14 +187,35 @@ final class ExtractionCrudActions
         ?Authenticatable $user = null,
     ): ?OcrExtraction {
         $extraction = $this->findOwned($extractionId, $user);
+        $versionToCheck = $expectedVersion ?? $extraction->version_lock;
 
         if ($delete) {
-            $extraction->delete();
+            $affected = OcrExtraction::query()
+                ->whereKey($extraction->id)
+                ->where('version_lock', $versionToCheck)
+                ->delete();
+
+            if ($affected === 0) {
+                $fresh = OcrExtraction::query()->find($extraction->id);
+                if (! $fresh instanceof OcrExtraction) {
+                    throw new OcrException(
+                        message: (string) __('anagnosis::ocr.errors.extraction_not_found'),
+                        errorCode: 'extraction_not_found',
+                        httpStatus: 404,
+                    );
+                }
+
+                throw new OptimisticLockConflictException(
+                    message: (string) __('anagnosis::ocr.errors.optimistic_lock_conflict'),
+                    lockedBy: $fresh->locked_by_user_id !== null ? (string) $fresh->locked_by_user_id : null,
+                    expectedVersion: $versionToCheck,
+                    currentVersion: $fresh->version_lock,
+                );
+            }
 
             return null;
         }
 
-        $versionToCheck = $expectedVersion ?? $extraction->version_lock;
         $notes = is_array($extraction->reviewer_notes) ? $extraction->reviewer_notes : [];
         if ($reason !== null && trim($reason) !== '') {
             $notes[] = [
@@ -260,7 +281,7 @@ final class ExtractionCrudActions
     /**
      * Acquire or renew a soft reviewer lock; throws HTTP 409 if held by another active reviewer.
      *
-     * @return array{extraction_id: string, locked_by_user_id: string|int|null, locked_at: string, expires_at: string}
+     * @return array{extraction_id: string, locked_by_user_id: string|int|null, locked_at: string, expires_at: string, version_lock: int}
      */
     public function lockHeartbeat(string $extractionId, ?Authenticatable $user = null): array
     {
@@ -297,6 +318,7 @@ final class ExtractionCrudActions
                 'locked_by_user_id' => $userId,
                 'locked_at' => $now->toIso8601String(),
                 'expires_at' => $now->addSeconds(self::LOCK_TTL_SECONDS)->toIso8601String(),
+                'version_lock' => (int) $locked->version_lock,
             ];
         });
     }

@@ -7,9 +7,11 @@ namespace Phoenixpev\Anagnosis\Http\Controllers;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Routing\Controller;
+use Illuminate\Validation\ValidationException;
 use Phoenixpev\Anagnosis\Actions\ExtractionCrudActions;
 use Phoenixpev\Anagnosis\Exceptions\OcrException;
 use Phoenixpev\Anagnosis\Http\Requests\UpdateExtractionRequest;
+use Phoenixpev\Anagnosis\Models\OcrExtraction;
 
 final class ExtractionController extends Controller
 {
@@ -55,6 +57,55 @@ final class ExtractionController extends Controller
         }
 
         return response()->json($updated->toArray());
+    }
+
+    public function destroy(Request $request, string $extraction, ExtractionCrudActions $actions): JsonResponse
+    {
+        $validated = $request->validate([
+            'version_lock' => ['nullable', 'integer', 'min:1'],
+            'reason' => ['nullable', 'string', 'max:4000'],
+            'delete' => ['nullable', 'boolean'],
+        ]);
+
+        $rawVersion = $validated['version_lock'] ?? $request->query('version_lock');
+        if ($rawVersion !== null && ! is_int($rawVersion) && (! is_string($rawVersion) || ! ctype_digit($rawVersion) || (int) $rawVersion < 1)) {
+            throw ValidationException::withMessages([
+                'version_lock' => ['The version lock field must be an integer of at least 1.'],
+            ]);
+        }
+
+        $expectedVersion = is_int($rawVersion)
+            ? $rawVersion
+            : (is_string($rawVersion) ? (int) $rawVersion : null);
+
+        $reason = is_string($validated['reason'] ?? null) ? $validated['reason'] : null;
+        $shouldDelete = is_bool($validated['delete'] ?? null)
+            ? $validated['delete']
+            : (($validated['delete'] ?? null) === null || $request->boolean('delete'));
+
+        try {
+            $result = $actions->rejectOrDelete(
+                extractionId: $extraction,
+                reason: $reason,
+                expectedVersion: $expectedVersion,
+                delete: $shouldDelete,
+                user: $request->user(),
+            );
+        } catch (OcrException $e) {
+            return response()->json($e->toArray(), $e->httpStatus);
+        }
+
+        if ($result instanceof OcrExtraction) {
+            return response()->json([
+                'deleted' => false,
+                'extraction' => $result->toArray(),
+            ]);
+        }
+
+        return response()->json([
+            'deleted' => true,
+            'extraction_id' => $extraction,
+        ]);
     }
 
     public function approve(Request $request, string $extraction, ExtractionCrudActions $actions): JsonResponse
