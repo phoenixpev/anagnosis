@@ -53,6 +53,9 @@ final class StoreScanRequest extends FormRequest
             'browser_result' => ['nullable'],
             'zero_server_image' => ['nullable', 'boolean'],
             'original_filename' => ['nullable', 'string', 'max:255'],
+            'ai_consent_confirmed' => ['nullable', 'boolean'],
+            'ai_consent_provider' => ['nullable', 'string', 'max:120'],
+            'ai_consent_policy_hash' => ['nullable', 'string', 'max:128'],
         ];
     }
 }
