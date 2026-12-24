@@ -2,7 +2,7 @@
  * Default English UI strings mirroring `resources/lang/en/ocr.php` plus merge helper.
  */
 
-import type { OcrTranslations } from '../types';
+import type { OcrTranslations, ResolvedOcrTranslations } from '../types';
 
 export type PartialOcrTranslations = {
   title?: string;
@@ -12,9 +12,16 @@ export type PartialOcrTranslations = {
   quality?: Partial<OcrTranslations['quality']>;
   validation?: Partial<OcrTranslations['validation']>;
   actions?: Partial<OcrTranslations['actions']>;
+  triage?: Partial<ResolvedOcrTranslations['triage']>;
+  batch?: Partial<ResolvedOcrTranslations['batch']>;
+  palette?: Partial<ResolvedOcrTranslations['palette']>;
+  templates?: Partial<ResolvedOcrTranslations['templates']>;
+  ai?: Partial<ResolvedOcrTranslations['ai']>;
+  viewer?: Partial<ResolvedOcrTranslations['viewer']>;
+  mapper?: Partial<ResolvedOcrTranslations['mapper']>;
 };
 
-export const DEFAULT_OCR_TRANSLATIONS: OcrTranslations = {
+export const DEFAULT_OCR_TRANSLATIONS: ResolvedOcrTranslations = {
   title: 'Anagnosis OCR',
   privacy: {
     browser: 'Browser Only',
@@ -108,6 +115,90 @@ export const DEFAULT_OCR_TRANSLATIONS: OcrTranslations = {
     unlock_pdf: 'Unlock PDF',
     clear_template: 'Clear Template',
   },
+  triage: {
+    title: 'Page Triage',
+    empty: 'No pages available for triage.',
+    collate_duplex: 'Collate duplex',
+    blank_badge: 'Blank candidate',
+    skip_page: 'Skip',
+    include_page: 'Include',
+    skipped: 'Skipped',
+    move_left: 'Move earlier',
+    move_right: 'Move later',
+    split_after: 'Split after',
+  },
+  batch: {
+    title: 'Batch Review Inbox',
+    empty: 'No items in this batch queue.',
+    loading: 'Loading batch queue…',
+    approve_and_next: 'Approve & Next',
+    delete_and_next: 'Delete & Next',
+    add_note: 'Add note',
+    note_field_label: 'Field',
+    note_text_label: 'Reviewer note',
+    notes_title: 'Reviewer notes',
+    no_notes: 'No reviewer notes yet.',
+    lock_active: 'Lock active',
+    conflict_title: 'Version conflict detected',
+    shortcuts_hint: 'Shortcuts: J next, K previous, A approve',
+    open_tabs_label: 'Open review tabs',
+    close_tab: 'Close tab',
+    completed_banner: 'All items in this batch have been reviewed.',
+  },
+  palette: {
+    title: 'Command palette',
+    placeholder: 'Search commands…',
+    empty: 'No matching commands found.',
+    close: 'Close',
+    matches_one: ':count command found.',
+    matches_many: ':count commands found.',
+  },
+  templates: {
+    variants_title: 'Variants',
+    variants_empty: 'No template variants defined yet.',
+    variant_label_placeholder: 'Variant label',
+    create_variant: 'Create variant',
+    delete_variant: 'Delete variant',
+    drift_heatmap: 'Drift heatmap',
+    update_zone: 'Update zone',
+    simulator_title: 'Impact simulator',
+    run_simulation: 'Run simulation',
+    simulating: 'Simulating…',
+    ai_draft: 'Draft with AI',
+    ai_drafting: 'Drafting…',
+  },
+  ai: {
+    diff_title: 'Suggested changes',
+    accept_hunk: 'Accept',
+    reject_hunk: 'Reject',
+    apply_accepted: 'Apply accepted',
+    saved_prompts: 'Saved prompts',
+    load_saved_prompts: 'Load saved prompts',
+    save_prompt: 'Save prompt',
+    delete_prompt: 'Delete prompt',
+    prompt_label_placeholder: 'Prompt label',
+    token_estimate: '~:tokens tokens',
+    cost_estimate: 'Est. $:cost',
+    unverified_badge: 'Unverified on page',
+  },
+  viewer: {
+    line_strips: 'Line strips',
+    font_label: 'Reading font',
+    font_default: 'Default',
+    font_mono: 'Monospace',
+    font_dyslexic: 'Readable spacing',
+    minimap: 'Minimap',
+    reocr_region: 'Re-OCR region',
+    reocr_active_word: 'Re-OCR selected word',
+    reocr_hint: 'Drag on the page to re-OCR a region, or select a word and press Re-OCR selected word.',
+  },
+  mapper: {
+    open_sheet: 'Open mapper',
+    close_sheet: 'Close mapper',
+    draft_available: 'An autosaved draft is available for this record.',
+    restore_draft: 'Restore draft',
+    discard_draft: 'Discard draft',
+  },
 };
 
 function mergeSection<T extends Record<string, string>>(
@@ -132,7 +223,7 @@ function mergeSection<T extends Record<string, string>>(
 
 export function resolveTranslations(
   overrides?: PartialOcrTranslations | null,
-): OcrTranslations {
+): ResolvedOcrTranslations {
   if (overrides === undefined || overrides === null) {
     return {
       title: DEFAULT_OCR_TRANSLATIONS.title,
@@ -142,6 +233,13 @@ export function resolveTranslations(
       quality: { ...DEFAULT_OCR_TRANSLATIONS.quality },
       validation: { ...DEFAULT_OCR_TRANSLATIONS.validation },
       actions: { ...DEFAULT_OCR_TRANSLATIONS.actions },
+      triage: { ...DEFAULT_OCR_TRANSLATIONS.triage },
+      batch: { ...DEFAULT_OCR_TRANSLATIONS.batch },
+      palette: { ...DEFAULT_OCR_TRANSLATIONS.palette },
+      templates: { ...DEFAULT_OCR_TRANSLATIONS.templates },
+      ai: { ...DEFAULT_OCR_TRANSLATIONS.ai },
+      viewer: { ...DEFAULT_OCR_TRANSLATIONS.viewer },
+      mapper: { ...DEFAULT_OCR_TRANSLATIONS.mapper },
     };
   }
 
@@ -153,6 +251,13 @@ export function resolveTranslations(
     quality: mergeSection(DEFAULT_OCR_TRANSLATIONS.quality, overrides.quality),
     validation: mergeSection(DEFAULT_OCR_TRANSLATIONS.validation, overrides.validation),
     actions: mergeSection(DEFAULT_OCR_TRANSLATIONS.actions, overrides.actions),
+    triage: mergeSection(DEFAULT_OCR_TRANSLATIONS.triage, overrides.triage),
+    batch: mergeSection(DEFAULT_OCR_TRANSLATIONS.batch, overrides.batch),
+    palette: mergeSection(DEFAULT_OCR_TRANSLATIONS.palette, overrides.palette),
+    templates: mergeSection(DEFAULT_OCR_TRANSLATIONS.templates, overrides.templates),
+    ai: mergeSection(DEFAULT_OCR_TRANSLATIONS.ai, overrides.ai),
+    viewer: mergeSection(DEFAULT_OCR_TRANSLATIONS.viewer, overrides.viewer),
+    mapper: mergeSection(DEFAULT_OCR_TRANSLATIONS.mapper, overrides.mapper),
   };
 }
 

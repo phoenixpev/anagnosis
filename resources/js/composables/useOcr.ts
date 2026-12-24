@@ -9,6 +9,7 @@ import type { ComputedRef, DeepReadonly, Ref } from 'vue';
 import type {
   BoundingBox,
   CapabilitiesPayload,
+  ChunkUploadProgress,
   OcrPageResult,
   OcrProfile,
   OcrResult,
@@ -19,6 +20,7 @@ import type {
   WorkerRequest,
   WorkerResponse,
 } from '../types';
+import { uploadFileInChunks } from '../utils/chunkUploader';
 import {
   DEFAULT_OCR_PREFIX,
   isAbortError,
@@ -79,6 +81,15 @@ export interface BrowserWasmScanOptions {
   zeroServerImage?: boolean;
 }
 
+export interface UploadChunkedOptions extends UploadScanOptions {
+  chunkSize?: number;
+  maxRetries?: number;
+  resumeUploadId?: string;
+  uploadedChunks?: readonly number[];
+  cleanupOnAbort?: boolean;
+  onProgress?: (progress: ChunkUploadProgress) => void;
+}
+
 export interface ReocrRegionResponse {
   page: number;
   bbox: BoundingBox;
@@ -93,12 +104,14 @@ export interface UseOcrReturn {
   scan: DeepReadonly<Ref<ScanResponse | null>>;
   status: Readonly<Ref<UseOcrStatus>>;
   progress: DeepReadonly<Ref<ScanProgress | null>>;
+  chunkProgress: DeepReadonly<Ref<ChunkUploadProgress | null>>;
   isScanning: ComputedRef<boolean>;
   error: Readonly<Ref<string | null>>;
   requiresPassword: Readonly<Ref<boolean>>;
   passwordRequiredScanId: Readonly<Ref<string | null>>;
   refreshCapabilities: () => Promise<CapabilitiesPayload | null>;
   upload: (files: File | File[], opts?: UploadScanOptions) => Promise<ScanResponse | null>;
+  uploadChunked: (file: File, opts?: UploadChunkedOptions) => Promise<ScanResponse | null>;
   submitPassword: (password: string) => Promise<ScanResponse | null>;
   cancel: () => void;
   reocrRegion: (
@@ -170,6 +183,7 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
   const scan = shallowRef<ScanResponse | null>(null);
   const status = shallowRef<UseOcrStatus>('idle');
   const progress = shallowRef<ScanProgress | null>(null);
+  const chunkProgress = shallowRef<ChunkUploadProgress | null>(null);
   const error = shallowRef<string | null>(null);
   const requiresPassword = shallowRef<boolean>(false);
   const passwordRequiredScanId = shallowRef<string | null>(null);
@@ -886,6 +900,7 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
     error.value = null;
     passwordRequiredScanId.value = null;
     requiresPassword.value = false;
+    chunkProgress.value = null;
     status.value = 'uploading';
     progress.value = { processed_pages: 0, total_pages: fileList.length, percent: 0 };
 
@@ -956,6 +971,132 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
 
       status.value = 'failed';
       error.value = cause instanceof Error ? cause.message : 'OCR upload failed.';
+      return null;
+    } finally {
+      if (activeController === controller) {
+        activeController = null;
+      }
+    }
+  };
+
+  const buildCompleteChunkPayload = (opts: UploadScanOptions): Record<string, unknown> => {
+    const payload: Record<string, unknown> = {};
+    const driver = opts.driver ?? options.driver;
+    const profile = opts.profile ?? options.profile;
+    const targetKey = opts.targetKey ?? options.targetKey;
+    const languages = opts.languages ?? options.languages;
+
+    if (driver !== undefined && driver !== '') payload['driver'] = driver;
+    if (profile !== undefined) payload['profile'] = profile;
+    if (targetKey !== undefined && targetKey !== '') payload['target_key'] = targetKey;
+    if (languages !== undefined) payload['languages'] = [...languages];
+    if (opts.pdfTextLayerMode !== undefined) payload['pdf_text_layer_mode'] = opts.pdfTextLayerMode;
+    if (opts.pdfPassword !== undefined && opts.pdfPassword.length > 0) payload['pdf_password'] = opts.pdfPassword;
+    if (opts.templateId !== undefined && opts.templateId !== '') payload['template_id'] = opts.templateId;
+    if (opts.deferred === true) payload['deferred'] = true;
+    if (opts.async === true) payload['async'] = true;
+    if (opts.fixtureKey !== undefined && opts.fixtureKey !== '') payload['fixture_key'] = opts.fixtureKey;
+    if (opts.preprocessOverrides !== undefined) payload['preprocess_overrides'] = opts.preprocessOverrides;
+
+    return payload;
+  };
+
+  const uploadChunked = async (
+    file: File,
+    opts: UploadChunkedOptions = {},
+  ): Promise<ScanResponse | null> => {
+    abortActiveRequest();
+    const seq = ++requestSeq;
+    const controller = new AbortController();
+    activeController = controller;
+
+    error.value = null;
+    passwordRequiredScanId.value = null;
+    requiresPassword.value = false;
+    chunkProgress.value = null;
+    status.value = 'uploading';
+    progress.value = { processed_pages: 0, total_pages: 1, percent: 0 };
+
+    try {
+      const { status: httpStatus, data } = await uploadFileInChunks(file, {
+        prefix,
+        chunkSize: opts.chunkSize,
+        maxRetries: opts.maxRetries,
+        resumeUploadId: opts.resumeUploadId,
+        uploadedChunks: opts.uploadedChunks,
+        cleanupOnAbort: opts.cleanupOnAbort,
+        signal: controller.signal,
+        completePayload: buildCompleteChunkPayload(opts),
+        onProgress: (nextProgress) => {
+          if (seq !== requestSeq) {
+            return;
+          }
+          chunkProgress.value = nextProgress;
+          progress.value = {
+            processed_pages: nextProgress.uploaded_chunks,
+            total_pages: nextProgress.total_chunks,
+            percent: nextProgress.percent,
+          };
+          opts.onProgress?.(nextProgress);
+        },
+      });
+
+      if (seq !== requestSeq) {
+        return null;
+      }
+
+      scan.value = data;
+      progress.value = data.progress;
+
+      if (data.requires_password) {
+        pendingPasswordFiles = [file];
+        pendingPasswordOptions = { ...opts, pdfPassword: undefined };
+        passwordRequiredScanId.value = data.scan_id;
+        requiresPassword.value = true;
+        status.value = 'password_required';
+        return data;
+      }
+
+      pendingPasswordFiles = null;
+      pendingPasswordOptions = undefined;
+      passwordRequiredScanId.value = null;
+
+      if (httpStatus === 202 || data.status === 'queued' || data.status === 'processing') {
+        status.value = data.status === 'queued' ? 'queued' : 'processing';
+        return await pollUntilComplete(data.scan_id, seq, controller.signal);
+      }
+
+      if (data.status === 'failed') {
+        status.value = 'failed';
+        error.value = extractScanFailureMessage(data);
+        return data;
+      }
+
+      status.value = 'completed';
+      return data;
+    } catch (cause) {
+      if (isAbortError(cause) || seq !== requestSeq) {
+        if (seq === requestSeq) {
+          status.value = 'cancelled';
+        }
+        return null;
+      }
+
+      if (cause instanceof OcrApiError && cause.code === 'pdf_password_required') {
+        pendingPasswordFiles = [file];
+        pendingPasswordOptions = { ...opts, pdfPassword: undefined };
+        passwordRequiredScanId.value =
+          typeof cause.payload?.scan_id === 'string' && cause.payload.scan_id.length > 0
+            ? cause.payload.scan_id
+            : null;
+        requiresPassword.value = true;
+        status.value = 'password_required';
+        error.value = cause.message;
+        return null;
+      }
+
+      status.value = 'failed';
+      error.value = cause instanceof Error ? cause.message : 'Chunked OCR upload failed.';
       return null;
     } finally {
       if (activeController === controller) {
@@ -1098,12 +1239,14 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
     scan: readonly(scan),
     status: readonly(status),
     progress: readonly(progress),
+    chunkProgress: readonly(chunkProgress),
     isScanning,
     error: readonly(error),
     requiresPassword: readonly(requiresPassword),
     passwordRequiredScanId: readonly(passwordRequiredScanId),
     refreshCapabilities,
     upload,
+    uploadChunked,
     submitPassword,
     cancel,
     reocrRegion,

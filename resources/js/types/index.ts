@@ -428,6 +428,12 @@ export interface AiDoneEventData {
   input_tokens: number | null;
   output_tokens: number | null;
   audit_log_id: string | null;
+  diff_hunks?: DiffHunk[];
+  estimated_cost_usd?: number | null;
+}
+
+export interface AiDiffEventData {
+  hunks: DiffHunk[];
 }
 
 export interface AiErrorEventData {
@@ -439,6 +445,7 @@ export type AiSseEvent =
   | { event: 'meta'; data: AiMetaEventData }
   | { event: 'delta'; data: AiDeltaEventData }
   | { event: 'grounding'; data: AiGroundingEventData }
+  | { event: 'diff'; data: AiDiffEventData }
   | { event: 'done'; data: AiDoneEventData }
   | { event: 'error'; data: AiErrorEventData };
 
@@ -450,6 +457,9 @@ export interface DiffHunk {
   proposed: string;
   status: 'pending' | 'accepted' | 'rejected';
   label?: string | null;
+  type?: 'equal' | 'insert' | 'delete' | 'replace';
+  original_lines?: string[];
+  proposed_lines?: string[];
 }
 
 export interface SavedPrompt {
@@ -790,6 +800,234 @@ export interface TemplateSimulationReport {
   regressed_count: number;
   unchanged_count: number;
   entries: TemplateSimulationEntry[];
+  template_slug?: string;
+  snapshot_count?: number;
+  passed_count?: number;
+  failed_count?: number;
+  pass_rate?: number;
+  counts?: ImpactSimulationCounts;
+  snapshots?: ImpactSimulationSnapshot[];
+}
+
+// ---------------------------------------------------------------------------
+// v1.1 Power Workflows contracts
+// ---------------------------------------------------------------------------
+
+export interface ChunkUploadInitRequest {
+  filename: string;
+  total_size: number;
+  total_chunks: number;
+  mime_type?: string | null;
+  chunk_size?: number | null;
+}
+
+export interface ChunkUploadInitResponse {
+  upload_id: string;
+  chunk_size: number;
+  total_chunks: number;
+  uploaded_chunks?: number[];
+  expires_at?: string | null;
+}
+
+export interface ChunkUploadPartResponse {
+  upload_id: string;
+  chunk_index: number;
+  received_bytes: number;
+  uploaded_chunks?: number[];
+  progress_percent?: number;
+}
+
+export interface ChunkUploadProgress {
+  upload_id: string | null;
+  uploaded_chunks: number;
+  total_chunks: number;
+  uploaded_bytes: number;
+  total_bytes: number;
+  percent: number;
+}
+
+export interface ReviewerNote {
+  id?: string;
+  field: string;
+  note: string;
+  author_id?: string | number | null;
+  author_name?: string | null;
+  created_at?: string | null;
+}
+
+export interface OcrBatchSummary {
+  id: string;
+  status: BatchStatus;
+  total_files: number;
+  processed_files: number;
+  failed_files: number;
+  target_key: string | null;
+  metadata: Record<string, unknown> | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface OcrExtractionItem {
+  id: string;
+  batch_id: string | null;
+  document_id: string;
+  template_id: string | null;
+  target_key: string | null;
+  status: ExtractionStatus;
+  mapped_payload: Record<string, unknown> | null;
+  validation_errors: Record<string, string[]> | null;
+  soft_warnings: Record<string, TargetSoftWarning[]> | null;
+  reviewer_notes: ReviewerNote[] | null;
+  locked_by_user_id: string | number | null;
+  locked_by_name?: string | null;
+  locked_at: string | null;
+  version_lock: number;
+  committed_by_user_id: string | number | null;
+  approved_by_user_id: string | number | null;
+  approved_at: string | null;
+  committed_model_type?: string | null;
+  committed_model_id?: string | number | null;
+  original_filename?: string | null;
+  average_confidence?: number | null;
+  scan?: ScanResponse | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface LockConflictInfo {
+  extraction_id: string;
+  message: string;
+  locked_by: string | null;
+  current_version_lock: number | null;
+  latest?: OcrExtractionItem | null;
+}
+
+export interface BatchHeartbeatResponse {
+  extraction_id: string;
+  locked_at: string;
+  locked_by_user_id: string | number | null;
+  version_lock: number;
+}
+
+export interface OcrTemplateVariantData {
+  id: string;
+  template_id: string;
+  label: string;
+  definition: OcrTemplateDefinition;
+  visual_hashes: TemplateVisualHashes | null;
+  regression_snapshots: Array<Record<string, unknown>> | null;
+  is_active: boolean;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface DriftSuggestedPatch {
+  zone_id: string;
+  page: number;
+  current_bbox: BoundingBox;
+  suggested_bbox: BoundingBox;
+  delta: {
+    dx: number;
+    dy: number;
+    dw: number;
+    dh: number;
+  };
+  correction_count: number;
+}
+
+export interface DriftZoneReport {
+  zone_id: string;
+  field_key: string;
+  page: number;
+  samples: number;
+  overrides: number;
+  override_rate: number;
+  drifted: boolean;
+  suggested_patch: DriftSuggestedPatch | null;
+}
+
+export interface DriftHeatmapEntry {
+  zone_id: string;
+  field_key: string;
+  page: number;
+  bbox: BoundingBox;
+  intensity: number;
+  override_rate: number;
+  drifted: boolean;
+}
+
+export interface TemplateDriftReport {
+  template_id: string | null;
+  template_slug: string;
+  threshold: number;
+  sample_count: number;
+  override_count: number;
+  overall_override_rate: number;
+  drift_detected: boolean;
+  drifted_fields: string[];
+  zones: DriftZoneReport[];
+  heatmap: DriftHeatmapEntry[];
+}
+
+export interface ImpactSimulationCounts {
+  unchanged: number;
+  improved: number;
+  regressed: number;
+  broken: number;
+}
+
+export type ImpactSimulationFieldStatus = 'unchanged' | 'improved' | 'regressed' | 'broken';
+
+export interface ImpactSimulationFieldDiff {
+  field: string;
+  status: ImpactSimulationFieldStatus;
+  baseline: unknown;
+  expected: unknown;
+  candidate: unknown;
+  baseline_confidence: number | null;
+  candidate_confidence: number | null;
+}
+
+export interface ImpactSimulationSnapshot {
+  id: string;
+  label: string;
+  passed: boolean;
+  fields: ImpactSimulationFieldDiff[];
+  warnings: OcrWarning[];
+}
+
+export interface TriagePageItem {
+  page_number: number;
+  label?: string | null;
+  preview_url?: string | null;
+  is_blank_candidate?: boolean;
+  skipped?: boolean;
+  average_confidence?: number | null;
+  ink_coverage_ratio?: number | null;
+  orientation_degrees?: number | null;
+}
+
+export interface OcrCommandItem {
+  id: string;
+  label: string;
+  description?: string | null;
+  category?: string | null;
+  shortcut?: string | null;
+  keywords?: string[];
+  disabled?: boolean;
+}
+
+export type OcrFontFamily = 'default' | 'mono' | 'dyslexic';
+
+export interface MapperDraftPayload {
+  key: string;
+  target_key: string;
+  scan_id: string | null;
+  values: Record<string, unknown>;
+  provenance: Record<string, ProvenanceEntry>;
+  field_confidences: Record<string, number>;
+  manually_verified_fields: string[];
+  updated_at: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -930,6 +1168,100 @@ export interface OcrTranslations {
     unlock_pdf: string;
     clear_template: string;
   };
+  triage?: {
+    title: string;
+    empty: string;
+    collate_duplex: string;
+    blank_badge: string;
+    skip_page: string;
+    include_page: string;
+    skipped: string;
+    move_left: string;
+    move_right: string;
+    split_after: string;
+  };
+  batch?: {
+    title: string;
+    empty: string;
+    loading: string;
+    approve_and_next: string;
+    delete_and_next: string;
+    add_note: string;
+    note_field_label: string;
+    note_text_label: string;
+    notes_title: string;
+    no_notes: string;
+    lock_active: string;
+    conflict_title: string;
+    shortcuts_hint: string;
+    open_tabs_label: string;
+    close_tab: string;
+    completed_banner: string;
+  };
+  palette?: {
+    title: string;
+    placeholder: string;
+    empty: string;
+    close: string;
+    matches_one: string;
+    matches_many: string;
+  };
+  templates?: {
+    variants_title: string;
+    variants_empty: string;
+    variant_label_placeholder: string;
+    create_variant: string;
+    delete_variant: string;
+    drift_heatmap: string;
+    update_zone: string;
+    simulator_title: string;
+    run_simulation: string;
+    simulating: string;
+    ai_draft: string;
+    ai_drafting: string;
+  };
+  ai?: {
+    diff_title: string;
+    accept_hunk: string;
+    reject_hunk: string;
+    apply_accepted: string;
+    saved_prompts: string;
+    load_saved_prompts: string;
+    save_prompt: string;
+    delete_prompt: string;
+    prompt_label_placeholder: string;
+    token_estimate: string;
+    cost_estimate: string;
+    unverified_badge: string;
+  };
+  viewer?: {
+    line_strips: string;
+    font_label: string;
+    font_default: string;
+    font_mono: string;
+    font_dyslexic: string;
+    minimap: string;
+    reocr_region: string;
+    reocr_active_word: string;
+    reocr_hint: string;
+  };
+  mapper?: {
+    open_sheet: string;
+    close_sheet: string;
+    draft_available: string;
+    restore_draft: string;
+    discard_draft: string;
+  };
+}
+
+export interface ResolvedOcrTranslations extends OcrTranslations {
+  triage: NonNullable<OcrTranslations['triage']>;
+  batch: NonNullable<OcrTranslations['batch']>;
+  palette: NonNullable<OcrTranslations['palette']>;
+  templates: NonNullable<OcrTranslations['templates']>;
+  ai: NonNullable<OcrTranslations['ai']>;
+  viewer: NonNullable<OcrTranslations['viewer']>;
+  mapper: NonNullable<OcrTranslations['mapper']>;
 }
 
 // ---------------------------------------------------------------------------
