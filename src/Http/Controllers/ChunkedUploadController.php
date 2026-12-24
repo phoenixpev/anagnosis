@@ -14,17 +14,39 @@ use Phoenixpev\Anagnosis\Http\Resources\ScanResource;
 
 final class ChunkedUploadController extends Controller
 {
+    private const int DEFAULT_CHUNK_SIZE_BYTES = 2 * 1024 * 1024;
+
     public function initiate(Request $request, ChunkedUploadAction $action): JsonResponse
     {
         $validated = $request->validate([
             'expected_total_bytes' => ['nullable', 'integer', 'min:1'],
-            'original_filename' => ['nullable', 'string', 'max:255'],
+            'total_size' => ['nullable', 'integer', 'min:0'],
+            'original_filename' => ['required_without:filename', 'nullable', 'string', 'max:255'],
+            'filename' => ['required_without:original_filename', 'nullable', 'string', 'max:255'],
+            'mime_type' => ['nullable', 'string', 'max:255'],
+            'chunk_size' => ['nullable', 'integer', 'min:1'],
+            'total_chunks' => ['nullable', 'integer', 'min:1'],
         ]);
 
-        $expectedBytes = is_int($validated['expected_total_bytes'] ?? null)
-            ? $validated['expected_total_bytes']
-            : (is_numeric($validated['expected_total_bytes'] ?? null) ? (int) $validated['expected_total_bytes'] : null);
-        $filename = is_string($validated['original_filename'] ?? null) ? $validated['original_filename'] : null;
+        $expectedBytes = $this->toNonNegativeInt($validated['expected_total_bytes'] ?? $validated['total_size'] ?? null);
+        $rawOriginalFilename = $validated['original_filename'] ?? null;
+        $rawFilenameAlias = $validated['filename'] ?? null;
+        $originalFilename = is_string($rawOriginalFilename) && trim($rawOriginalFilename) !== '' ? $rawOriginalFilename : null;
+        $filenameAlias = is_string($rawFilenameAlias) && trim($rawFilenameAlias) !== '' ? $rawFilenameAlias : null;
+        $filename = $originalFilename ?? $filenameAlias;
+
+        $parsedChunkSize = $this->toNonNegativeInt($validated['chunk_size'] ?? null);
+        $chunkSize = $parsedChunkSize !== null && $parsedChunkSize > 0
+            ? $parsedChunkSize
+            : self::DEFAULT_CHUNK_SIZE_BYTES;
+
+        $parsedTotalChunks = $this->toNonNegativeInt($validated['total_chunks'] ?? null);
+        $totalChunks = $parsedTotalChunks !== null && $parsedTotalChunks > 0
+            ? $parsedTotalChunks
+            : ($expectedBytes !== null && $expectedBytes > 0
+                ? max(1, (int) ceil($expectedBytes / $chunkSize))
+                : 1);
+
         $sessionId = $request->hasSession() ? $request->session()->getId() : null;
 
         try {
@@ -33,7 +55,12 @@ final class ChunkedUploadController extends Controller
             return response()->json($e->toArray(), $e->httpStatus);
         }
 
-        return response()->json($payload, 201);
+        return response()->json([
+            ...$payload,
+            'chunk_size' => $chunkSize,
+            'total_chunks' => $totalChunks,
+            'uploaded_chunks' => [],
+        ], 201);
     }
 
     public function append(Request $request, string $uploadId, ChunkedUploadAction $action): JsonResponse
@@ -89,7 +116,15 @@ final class ChunkedUploadController extends Controller
             'deferred' => ['nullable', 'boolean'],
             'fixture_key' => ['nullable', 'string', 'max:191'],
             'original_filename' => ['nullable', 'string', 'max:255'],
+            'filename' => ['nullable', 'string', 'max:255'],
         ]);
+
+        $rawOriginalFilename = $validated['original_filename'] ?? null;
+        $rawFilenameAlias = $validated['filename'] ?? null;
+        if ((! is_string($rawOriginalFilename) || trim($rawOriginalFilename) === '') && is_string($rawFilenameAlias) && trim($rawFilenameAlias) !== '') {
+            $validated['original_filename'] = $rawFilenameAlias;
+        }
+        unset($validated['filename']);
 
         $sessionId = $request->hasSession() ? $request->session()->getId() : null;
 
@@ -121,5 +156,18 @@ final class ChunkedUploadController extends Controller
         }
 
         return response()->json($payload);
+    }
+
+    private function toNonNegativeInt(mixed $value): ?int
+    {
+        if (is_int($value) && $value >= 0) {
+            return $value;
+        }
+
+        if (is_string($value) && ctype_digit($value)) {
+            return (int) $value;
+        }
+
+        return null;
     }
 }

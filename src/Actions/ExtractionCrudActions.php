@@ -252,22 +252,40 @@ final class ExtractionCrudActions
         return $extraction->refresh();
     }
 
-    public function addNote(string $extractionId, string $note, ?Authenticatable $user = null): OcrExtraction
-    {
+    public function addNote(
+        string $extractionId,
+        string $note,
+        ?Authenticatable $user = null,
+        string $field = 'general',
+        ?int $expectedVersion = null,
+    ): OcrExtraction {
         $extraction = $this->findOwned($extractionId, $user);
         $trimmed = trim($note);
         if ($trimmed === '') {
             throw new OcrException('Reviewer note must not be empty.', 'invalid_note', 422);
         }
 
+        $trimmedField = trim($field);
+        $normalizedField = $trimmedField !== '' ? $trimmedField : 'general';
         $userId = $this->resolveUserId($user);
 
-        return DB::connection(OcrSchema::connection())->transaction(function () use ($extraction, $trimmed, $userId): OcrExtraction {
+        return DB::connection(OcrSchema::connection())->transaction(function () use ($extraction, $trimmed, $normalizedField, $userId, $expectedVersion): OcrExtraction {
             $locked = OcrExtraction::query()->whereKey($extraction->id)->lockForUpdate()->firstOrFail();
+
+            if ($expectedVersion !== null && $locked->version_lock !== $expectedVersion) {
+                throw new OptimisticLockConflictException(
+                    message: (string) __('anagnosis::ocr.errors.optimistic_lock_conflict'),
+                    lockedBy: $locked->locked_by_user_id !== null ? (string) $locked->locked_by_user_id : null,
+                    expectedVersion: $expectedVersion,
+                    currentVersion: $locked->version_lock,
+                );
+            }
+
             $notes = is_array($locked->reviewer_notes) ? $locked->reviewer_notes : [];
             $notes[] = [
                 'id' => (string) Str::uuid(),
                 'user_id' => $userId,
+                'field' => $normalizedField,
                 'note' => $trimmed,
                 'created_at' => now()->toIso8601String(),
             ];
