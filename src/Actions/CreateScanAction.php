@@ -13,6 +13,7 @@ use Illuminate\Support\Str;
 use Phoenixpev\Anagnosis\Contracts\AuditLogger as AuditLoggerContract;
 use Phoenixpev\Anagnosis\Contracts\TemplateStore;
 use Phoenixpev\Anagnosis\Contracts\WorkspaceStore;
+use Phoenixpev\Anagnosis\Data\ExecutionTrace;
 use Phoenixpev\Anagnosis\Data\OcrDocumentInput;
 use Phoenixpev\Anagnosis\Data\OcrPageResult;
 use Phoenixpev\Anagnosis\Data\OcrResult;
@@ -31,6 +32,7 @@ use Phoenixpev\Anagnosis\Events\OcrPageProcessed;
 use Phoenixpev\Anagnosis\Events\OcrPagesProcessed;
 use Phoenixpev\Anagnosis\Events\OcrStarted;
 use Phoenixpev\Anagnosis\Events\OcrTemplateApplied;
+use Phoenixpev\Anagnosis\Events\OcrTemplateMatched;
 use Phoenixpev\Anagnosis\Exceptions\OcrException;
 use Phoenixpev\Anagnosis\Exceptions\PdfPasswordRequiredException;
 use Phoenixpev\Anagnosis\Jobs\ProcessOcrDocument;
@@ -39,6 +41,7 @@ use Phoenixpev\Anagnosis\Pdf\PurePhpPdfInspector;
 use Phoenixpev\Anagnosis\Storage\BinaryLocator;
 use Phoenixpev\Anagnosis\Storage\FileSecurityValidator;
 use Phoenixpev\Anagnosis\Storage\ScratchFileManager;
+use Phoenixpev\Anagnosis\Support\LogRedactor;
 use Phoenixpev\Anagnosis\Support\PiiDetector;
 use Phoenixpev\Anagnosis\Targets\OcrTargetRegistry;
 use Phoenixpev\Anagnosis\Templates\TemplateExtractor;
@@ -83,6 +86,18 @@ final class CreateScanAction
         $driverName = is_string($params['driver'] ?? null) && trim($params['driver']) !== ''
             ? trim($params['driver'])
             : $this->ocrManager->defaultDriver();
+
+        try {
+            $this->ocrManager->resolveDriver($driverName);
+        } catch (\InvalidArgumentException $e) {
+            throw new OcrException(
+                message: $e->getMessage(),
+                errorCode: 'invalid_driver',
+                httpStatus: 422,
+                context: ['driver' => $driverName],
+                previous: $e,
+            );
+        }
         $profileValue = is_string($params['profile'] ?? null) && trim($params['profile']) !== ''
             ? trim($params['profile'])
             : $this->ocrManager->defaultProfile()->value;
@@ -144,6 +159,30 @@ final class CreateScanAction
                 message: 'Please provide a file, files[], or browser_result payload.',
                 errorCode: 'missing_document',
                 httpStatus: 422,
+            );
+        }
+
+        $maxChunkTotalKb = $this->intConfig('ocr.limits.max_chunk_total_kb', 102400);
+        $totalSizeBytes = 0;
+        foreach ($files as $uploadedFile) {
+            $filePath = $uploadedFile->getRealPath();
+            if (! is_string($filePath) || $filePath === '') {
+                throw new OcrException('Uploaded file could not be read.', 'upload_path_invalid', 422);
+            }
+            $size = @filesize($filePath);
+            if ($size !== false && $size > 0) {
+                $totalSizeBytes += $size;
+            }
+        }
+        if ($totalSizeBytes > $maxChunkTotalKb * 1024) {
+            throw new OcrException(
+                message: "Combined upload size exceeds the maximum allowed limit of {$maxChunkTotalKb} KB.",
+                errorCode: 'chunk_size_exceeded',
+                httpStatus: 422,
+                context: [
+                    'max_chunk_total_kb' => $maxChunkTotalKb,
+                    'actual_total_bytes' => $totalSizeBytes,
+                ],
             );
         }
 
@@ -342,7 +381,7 @@ final class CreateScanAction
         OcrProfile $profile,
         array $languages,
         PdfTextLayerMode $pdfTextLayerMode,
-        ?string $pdfPassword,
+        #[\SensitiveParameter] ?string $pdfPassword,
         ?string $targetKey,
         ?string $templateId,
         ?string $fixtureKey,
@@ -407,7 +446,7 @@ final class CreateScanAction
         }
 
         $diskName = is_string($meta['disk'] ?? null) && $meta['disk'] !== '' ? $meta['disk'] : $this->defaultTempDisk();
-        $firstPreviewLocalPath = $this->generateAndStorePreviews($scanId, $diskName, $localFiles, $result);
+        $firstPreviewLocalPath = $this->generateAndStorePreviews($scanId, $diskName, $localFiles, $result, $pdfPassword);
 
         [$result, $templateMeta] = $this->applyTemplates(
             scanId: $scanId,
@@ -496,7 +535,15 @@ final class CreateScanAction
 
         OcrStarted::dispatch($scanId, 'browser_wasm', $profile, DataLocality::Browser, $userId, $input->fileHash);
 
-        $result = $pending->scan($input);
+        try {
+            $result = $pending->scan($input);
+        } catch (\Throwable $e) {
+            $errorCode = $e instanceof OcrException ? $e->errorCode : 'browser_wasm_failed';
+            $redactedMessage = (new LogRedactor)->redactString($e->getMessage());
+            OcrFailed::dispatch($scanId, 'browser_wasm', $errorCode, $redactedMessage, $userId);
+
+            throw $e;
+        }
 
         [$result, $templateMeta] = $this->applyTemplates(
             scanId: $scanId,
@@ -565,8 +612,13 @@ final class CreateScanAction
     /**
      * @param  list<array{path: string, originalFilename: string}>  $localFiles
      */
-    private function generateAndStorePreviews(string $scanId, string $diskName, array $localFiles, OcrResult $result): ?string
-    {
+    private function generateAndStorePreviews(
+        string $scanId,
+        string $diskName,
+        array $localFiles,
+        OcrResult $result,
+        #[\SensitiveParameter] ?string $pdfPassword = null,
+    ): ?string {
         $disk = Storage::disk($diskName);
         $pageNumber = 1;
         $firstLocalPath = null;
@@ -619,6 +671,7 @@ final class CreateScanAction
                         pdftoppm: $pdftoppm,
                         startPageNumber: $pageNumber,
                         maxPages: max(1, count($result->pages)),
+                        pdfPassword: $pdfPassword,
                     );
                 } else {
                     $pageNumber += max(1, count($result->pages));
@@ -642,12 +695,19 @@ final class CreateScanAction
             return null;
         }
 
+        $info = @getimagesize($path);
+        $maxMp = $this->intConfig('ocr.limits.max_image_megapixels', 50);
+        if (is_array($info) && $info[0] > 0 && $info[1] > 0 && (($info[0] * $info[1]) / 1_000_000.0) > $maxMp) {
+            return null;
+        }
+
         $bytes = @file_get_contents($path);
         if (! is_string($bytes) || $bytes === '') {
             return null;
         }
 
         $image = @imagecreatefromstring($bytes);
+        unset($bytes);
         if (! $image instanceof \GdImage) {
             return null;
         }
@@ -675,9 +735,14 @@ final class CreateScanAction
         string $pdftoppm,
         int $startPageNumber,
         int $maxPages,
+        #[\SensitiveParameter] ?string $pdfPassword = null,
     ): int {
         $disk = Storage::disk($diskName);
         $nextPage = $startPageNumber;
+        $effectiveMaxPages = max(1, min($maxPages, $this->intConfig('ocr.limits.max_pdf_pages', 50)));
+        $configuredMaxMp = $this->intConfig('ocr.limits.max_image_megapixels', 50);
+        $maxSide = max(1, (int) floor(sqrt($configuredMaxMp * 1_000_000.0)));
+        $scaleTo = min($maxSide, 1650);
 
         $this->scratchFiles->withWorkspace(function (string $workspace) use (
             $scanId,
@@ -685,20 +750,32 @@ final class CreateScanAction
             $disk,
             $pdfPath,
             $pdftoppm,
-            $maxPages,
+            $effectiveMaxPages,
+            $scaleTo,
+            $pdfPassword,
             &$nextPage,
         ): void {
             $outPrefix = $workspace.DIRECTORY_SEPARATOR.'page';
             $timeout = $this->intConfig('ocr.limits.process_timeout_seconds', 60);
 
-            $process = new Process([
+            $args = [
                 $pdftoppm,
                 '-png',
                 '-r', '150',
-                '-l', (string) $maxPages,
-                $pdfPath,
-                $outPrefix,
-            ]);
+                '-scale-to', (string) $scaleTo,
+                '-f', '1',
+                '-l', (string) $effectiveMaxPages,
+            ];
+
+            if ($pdfPassword !== null && $pdfPassword !== '') {
+                $args[] = '-upw';
+                $args[] = $pdfPassword;
+            }
+
+            $args[] = $pdfPath;
+            $args[] = $outPrefix;
+
+            $process = new Process($args);
             $process->setTimeout($timeout);
             $process->run();
 
@@ -753,13 +830,6 @@ final class CreateScanAction
             return [$result, $emptyMeta];
         }
 
-        try {
-            $templates = $this->templateStore->activeFor($owner);
-        } catch (\Throwable) {
-            // Tier 1 apps run without ocr_templates table migrated.
-            return [$result, $emptyMeta];
-        }
-
         $selectedTemplate = null;
         $matchResult = null;
 
@@ -783,6 +853,13 @@ final class CreateScanAction
                 shift: $shift,
             );
         } else {
+            try {
+                $templates = $this->templateStore->activeFor($owner);
+            } catch (\Throwable) {
+                // Tier 1 apps run without ocr_templates table migrated.
+                return [$result, $emptyMeta];
+            }
+
             if ($templates->isEmpty()) {
                 return [$result, $emptyMeta];
             }
@@ -791,7 +868,7 @@ final class CreateScanAction
                 result: $result,
                 templates: $templates,
                 documentImagePath: $documentImagePath,
-                dispatchEvents: true,
+                dispatchEvents: false,
                 userId: $userId,
             );
 
@@ -803,13 +880,27 @@ final class CreateScanAction
         }
 
         if (! $selectedTemplate instanceof OcrTemplateData) {
+            if ($matchResult->decision !== 'none') {
+                OcrTemplateMatched::dispatch($scanId, $matchResult, $userId);
+            }
+
             return [$result->withTemplateMatch($matchResult), $emptyMeta];
         }
 
         $knownPaths = $this->knownTargetFieldPaths($targetKey ?? $selectedTemplate->targetKey);
         $extracted = $this->templateExtractor->extract($result, $selectedTemplate, $matchResult->shift, $knownPaths);
 
-        if ($matchResult->decision === 'manual') {
+        if ($matchResult->decision === 'auto_applied') {
+            OcrTemplateMatched::dispatch($scanId, $matchResult, $userId);
+            OcrTemplateApplied::dispatch(
+                $scanId,
+                $selectedTemplate->id ?? $selectedTemplate->slug,
+                $selectedTemplate->version,
+                'auto_applied',
+                $extracted['fields'],
+                $userId,
+            );
+        } elseif ($matchResult->decision === 'manual') {
             OcrTemplateApplied::dispatch(
                 $scanId,
                 $selectedTemplate->id ?? $selectedTemplate->slug,
@@ -929,6 +1020,9 @@ final class CreateScanAction
         $markdowns = [];
         $warnings = [];
         $confidenceSum = 0.0;
+        $stageTimings = [];
+        $allCacheHit = true;
+        $retryCount = 0;
 
         foreach ($results as $subResult) {
             $texts[] = $subResult->text;
@@ -938,6 +1032,11 @@ final class CreateScanAction
             foreach ($subResult->warnings as $warning) {
                 $warnings[] = $warning;
             }
+            foreach ($subResult->trace->stageTimingsMs as $stage => $ms) {
+                $stageTimings[$stage] = round(($stageTimings[$stage] ?? 0.0) + $ms, 2);
+            }
+            $allCacheHit = $allCacheHit && $subResult->trace->cacheHit;
+            $retryCount += $subResult->trace->retryCount;
             foreach ($subResult->pages as $page) {
                 $pages[] = new OcrPageResult(
                     pageNumber: $pageNumber++,
@@ -971,7 +1070,14 @@ final class CreateScanAction
             figures: $first->figures,
             templateMatch: null,
             extractedFields: [],
-            trace: $first->trace,
+            trace: new ExecutionTrace(
+                engine: $first->trace->engine,
+                driver: $first->trace->driver,
+                dataLocality: $first->trace->dataLocality,
+                stageTimingsMs: $stageTimings,
+                cacheHit: $allCacheHit,
+                retryCount: $retryCount,
+            ),
             duplicateOf: $first->duplicateOf,
             warnings: $warnings,
         );

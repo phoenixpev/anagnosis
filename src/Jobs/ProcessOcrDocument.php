@@ -4,12 +4,15 @@ declare(strict_types=1);
 
 namespace Phoenixpev\Anagnosis\Jobs;
 
+use Illuminate\Container\Container;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\Relation;
 use Illuminate\Foundation\Queue\Queueable;
 use Illuminate\Queue\Middleware\RateLimited;
 use Illuminate\Queue\Middleware\WithoutOverlapping;
 use Illuminate\Support\Facades\Crypt;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
 use Phoenixpev\Anagnosis\Actions\CreateScanAction;
 use Phoenixpev\Anagnosis\Contracts\WorkspaceStore;
@@ -27,7 +30,9 @@ final class ProcessOcrDocument implements ShouldQueue
 {
     use Queueable;
 
-    public int $tries = 3;
+    public int $maxExceptions = 3;
+
+    public int $timeout = 180;
 
     public int $backoff = 30;
 
@@ -47,6 +52,7 @@ final class ProcessOcrDocument implements ShouldQueue
         public readonly array $preprocessOverrides = [],
         public readonly ?string $userId = null,
         private readonly ?string $encryptedPdfPassword = null,
+        public readonly ?string $batchId = null,
     ) {
         $queueName = config('ocr.queues.queue', 'ocr');
         $this->onQueue(is_string($queueName) && $queueName !== '' ? $queueName : 'ocr');
@@ -68,6 +74,11 @@ final class ProcessOcrDocument implements ShouldQueue
         ];
     }
 
+    public function retryUntil(): \DateTimeInterface
+    {
+        return now()->addMinutes(15);
+    }
+
     /**
      * @return list<string>
      */
@@ -76,7 +87,6 @@ final class ProcessOcrDocument implements ShouldQueue
         $tags = [
             'ocr',
             "driver:{$this->driver}",
-            "scan:{$this->scanId}",
         ];
 
         if ($this->targetKey !== null && $this->targetKey !== '') {
@@ -93,6 +103,16 @@ final class ProcessOcrDocument implements ShouldQueue
     ): void {
         $meta = $workspaceStore->getMeta($this->scanId);
         if ($meta === null) {
+            Log::warning('OCR queued scan metadata missing; skipping job.', [
+                'scan_id' => $this->scanId,
+                'driver' => $this->driver,
+                'batch_id' => $this->batchId,
+            ]);
+
+            return;
+        }
+
+        if (($meta['status'] ?? null) === 'completed') {
             return;
         }
 
@@ -120,7 +140,14 @@ final class ProcessOcrDocument implements ShouldQueue
 
         if ($storagePaths === []) {
             $meta['status'] = 'failed';
+            $meta['lastError'] = 'No source file paths were recorded for this scan.';
             $workspaceStore->putScan($this->scanId, $meta);
+
+            Log::warning('OCR queued scan has no stored source file paths.', [
+                'scan_id' => $this->scanId,
+                'driver' => $this->driver,
+                'batch_id' => $this->batchId,
+            ]);
 
             return;
         }
@@ -137,26 +164,59 @@ final class ProcessOcrDocument implements ShouldQueue
             $createScanAction,
         ): void {
             $localFiles = [];
+            $missingCount = 0;
 
             foreach ($storagePaths as $index => $storagePath) {
                 if (! $disk->exists($storagePath)) {
+                    $missingCount++;
+
                     continue;
                 }
 
-                $bytes = $disk->get($storagePath);
-                if (! is_string($bytes) || $bytes === '') {
+                $readStream = $disk->readStream($storagePath);
+                if (! is_resource($readStream)) {
+                    $missingCount++;
+
                     continue;
                 }
 
                 $ext = pathinfo($storagePath, PATHINFO_EXTENSION);
                 $safeExt = $ext !== '' ? $ext : 'bin';
                 $localPath = $workspace.DIRECTORY_SEPARATOR.'input-'.($index + 1).".{$safeExt}";
-                if (@file_put_contents($localPath, $bytes, LOCK_EX) !== false) {
-                    $localFiles[] = [
-                        'path' => $localPath,
-                        'originalFilename' => $index === 0 ? $originalFilename : basename($storagePath),
-                    ];
+                $writeStream = @fopen($localPath, 'wb');
+                if ($writeStream === false) {
+                    fclose($readStream);
+
+                    throw new \RuntimeException('Unable to open temporary scratch file for OCR processing.');
                 }
+
+                try {
+                    $copied = @stream_copy_to_stream($readStream, $writeStream);
+                } finally {
+                    fclose($writeStream);
+                    fclose($readStream);
+                }
+
+                if ($copied === false || $copied <= 0) {
+                    $missingCount++;
+                    @unlink($localPath);
+
+                    continue;
+                }
+
+                $localFiles[] = [
+                    'path' => $localPath,
+                    'originalFilename' => $index === 0 ? $originalFilename : basename($storagePath),
+                ];
+            }
+
+            if ($missingCount > 0) {
+                Log::warning('One or more stored OCR source files were missing or unreadable.', [
+                    'scan_id' => $this->scanId,
+                    'driver' => $this->driver,
+                    'missing_count' => $missingCount,
+                    'batch_id' => $this->batchId,
+                ]);
             }
 
             if ($localFiles === []) {
@@ -197,6 +257,7 @@ final class ProcessOcrDocument implements ShouldQueue
     {
         return [
             'scanId' => $this->scanId,
+            'batchId' => $this->batchId,
             'driver' => $this->driver,
             'profile' => $this->profile,
             'targetKey' => $this->targetKey,
@@ -207,7 +268,27 @@ final class ProcessOcrDocument implements ShouldQueue
 
     public function failed(\Throwable $e): void
     {
-        OcrFailed::dispatch($this->scanId, $this->driver, 'job_failed', $e->getMessage(), $this->userId);
+        $redactedMessage = (new LogRedactor)->redactString($e->getMessage());
+        $alreadyFailed = false;
+
+        try {
+            $workspaceStore = Container::getInstance()->make(WorkspaceStore::class);
+            if ($workspaceStore instanceof WorkspaceStore) {
+                $meta = $workspaceStore->getMeta($this->scanId);
+                if ($meta !== null) {
+                    $alreadyFailed = ($meta['status'] ?? null) === 'failed';
+                    $meta['status'] = 'failed';
+                    $meta['lastError'] = $redactedMessage;
+                    $workspaceStore->putScan($this->scanId, $meta);
+                }
+            }
+        } catch (\Throwable) {
+            // Preserve the original failure flow if the workspace store is unavailable.
+        }
+
+        if (! $alreadyFailed) {
+            OcrFailed::dispatch($this->scanId, $this->driver, 'job_failed', $redactedMessage, $this->userId);
+        }
     }
 
     /**
@@ -222,11 +303,13 @@ final class ProcessOcrDocument implements ShouldQueue
             return null;
         }
 
-        if (! class_exists($ownerType) || ! is_subclass_of($ownerType, Model::class)) {
+        $resolvedClass = Relation::getMorphedModel($ownerType) ?? $ownerType;
+
+        if (! class_exists($resolvedClass) || ! is_subclass_of($resolvedClass, Model::class)) {
             return null;
         }
 
-        $model = $ownerType::query()->find($ownerId);
+        $model = $resolvedClass::query()->find($ownerId);
 
         return $model instanceof Model ? $model : null;
     }

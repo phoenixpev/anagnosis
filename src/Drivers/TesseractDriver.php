@@ -30,10 +30,12 @@ use Phoenixpev\Anagnosis\Exceptions\PdfPasswordRequiredException;
 use Phoenixpev\Anagnosis\Pdf\PurePhpPdfInspector;
 use Phoenixpev\Anagnosis\Pipeline\PostProcessPipeline;
 use Phoenixpev\Anagnosis\Pipeline\PreProcessPipeline;
+use Phoenixpev\Anagnosis\Pipeline\PreProcessors\MegapixelLimitStage;
 use Phoenixpev\Anagnosis\Pipeline\Profiles\ProfileRegistry;
 use Phoenixpev\Anagnosis\Pipeline\QualityAdvisor;
 use Phoenixpev\Anagnosis\Storage\BinaryLocator;
 use Phoenixpev\Anagnosis\Storage\ScratchFileManager;
+use Phoenixpev\Anagnosis\Support\LogRedactor;
 use Symfony\Component\Process\Exception\ProcessFailedException;
 use Symfony\Component\Process\Exception\ProcessTimedOutException;
 use Symfony\Component\Process\Process;
@@ -193,7 +195,7 @@ final class TesseractDriver implements OcrDriver
 
         /** @var array<string, list<OcrWord>> $lineWordsMap */
         $lineWordsMap = [];
-        /** @var array<int, list<string>> $blockLinesMap */
+        /** @var array<int, array<string, true>> $blockLinesMap */
         $blockLinesMap = [];
         /** @var list<OcrWord> $allWords */
         $allWords = [];
@@ -253,9 +255,7 @@ final class TesseractDriver implements OcrDriver
             $lineWordsMap[$lineKey][] = $word;
             $allWords[] = $word;
 
-            if (! isset($blockLinesMap[$blockNum]) || ! in_array($lineKey, $blockLinesMap[$blockNum], true)) {
-                $blockLinesMap[$blockNum][] = $lineKey;
-            }
+            $blockLinesMap[$blockNum][$lineKey] = true;
         }
 
         $linesByKey = [];
@@ -277,9 +277,9 @@ final class TesseractDriver implements OcrDriver
         }
 
         $blocks = [];
-        foreach ($blockLinesMap as $lineKeys) {
+        foreach ($blockLinesMap as $lineKeySet) {
             $blockLines = [];
-            foreach ($lineKeys as $key) {
+            foreach (array_keys($lineKeySet) as $key) {
                 if (isset($linesByKey[$key])) {
                     $blockLines[] = $linesByKey[$key];
                 }
@@ -366,11 +366,19 @@ final class TesseractDriver implements OcrDriver
             $page = $this->scratchFiles->withWorkspace(
                 function (string $workspaceDir) use ($pdftoppm, $binary, $input, $options, $pageNumber, $dpi, &$warnings, &$qualityReport): OcrPageResult {
                     $prefix = $workspaceDir.DIRECTORY_SEPARATOR.'page';
+                    $safeDpi = max(72, min(600, $dpi));
+                    $configuredMaxMp = max(1, $this->intConfig('ocr.limits.max_image_megapixels', 50));
+                    $maxMp = max(1, min($configuredMaxMp, $options->maxMegapixels ?? $configuredMaxMp));
+                    $maxSide = max(1, (int) floor(sqrt($maxMp * 1_000_000.0)));
+                    $scaleTo = min($maxSide, max(1000, (int) round(($safeDpi / 72.0) * 792.0)));
+
                     $args = [
                         $pdftoppm,
                         '-png',
                         '-r',
-                        (string) max(72, min(600, $dpi)),
+                        (string) $safeDpi,
+                        '-scale-to',
+                        (string) $scaleTo,
                         '-f',
                         (string) $pageNumber,
                         '-l',
@@ -390,8 +398,31 @@ final class TesseractDriver implements OcrDriver
 
                     try {
                         $process->mustRun();
-                    } catch (ProcessFailedException|ProcessTimedOutException) {
-                        throw new OcrException("Failed to rasterize PDF page {$pageNumber}.", 'pdf_rasterize_failed', 500);
+                    } catch (ProcessTimedOutException $exception) {
+                        throw new OcrException(
+                            "Rasterizing PDF page {$pageNumber} timed out.",
+                            'pdf_rasterize_timeout',
+                            504,
+                            ['page' => $pageNumber],
+                            $exception,
+                        );
+                    } catch (ProcessFailedException $exception) {
+                        $stderr = mb_substr(trim($exception->getProcess()->getErrorOutput()), 0, 1000, 'UTF-8');
+                        $context = [
+                            'page' => $pageNumber,
+                            'exit_code' => $exception->getProcess()->getExitCode(),
+                        ];
+                        if ($stderr !== '') {
+                            $context['stderr'] = (new LogRedactor)->redactString($stderr);
+                        }
+
+                        throw new OcrException(
+                            "Failed to rasterize PDF page {$pageNumber}.",
+                            'pdf_rasterize_failed',
+                            500,
+                            $context,
+                            $exception,
+                        );
                     }
 
                     $matches = glob($prefix.'*.png');
@@ -453,19 +484,37 @@ final class TesseractDriver implements OcrDriver
                 $widthPx = is_array($info) ? $info[0] : 1;
                 $heightPx = is_array($info) ? $info[1] : 1;
 
-                if ($qualityReport === null) {
-                    $qualityReport = $this->qualityAdvisor->analyze($workingPath);
-                }
-
                 $profileConfig = $this->profiles->get($options->profile);
                 $dpi = $options->dpi ?? $profileConfig['dpi'];
 
+                $preCapContext = (new MegapixelLimitStage)->handle(
+                    new PageImageContext(
+                        pageNumber: $pageNumber,
+                        imagePath: $workingPath,
+                        mimeType: $mimeType,
+                        widthPx: $widthPx,
+                        heightPx: $heightPx,
+                        profile: $options->profile,
+                        dpi: $dpi,
+                        overrides: $options->preprocessOverrides,
+                    ),
+                    static fn (PageImageContext $ctx): PageImageContext => $ctx,
+                );
+                foreach ($preCapContext->warnings as $warning) {
+                    $warnings[] = $warning;
+                }
+
+                $pageQualityReport = $this->qualityAdvisor->analyze($preCapContext->imagePath);
+                if ($qualityReport === null) {
+                    $qualityReport = $pageQualityReport;
+                }
+
                 $context = new PageImageContext(
                     pageNumber: $pageNumber,
-                    imagePath: $workingPath,
+                    imagePath: $preCapContext->imagePath,
                     mimeType: $mimeType,
-                    widthPx: $widthPx,
-                    heightPx: $heightPx,
+                    widthPx: $preCapContext->widthPx,
+                    heightPx: $preCapContext->heightPx,
                     profile: $options->profile,
                     dpi: $dpi,
                     overrides: $options->preprocessOverrides,
@@ -492,7 +541,7 @@ final class TesseractDriver implements OcrDriver
                 $tsv = $this->runTesseractTsv($binary, $ocrPath, $options, $profileConfig['oem'], $profileConfig['psm'], $dpi);
                 $parsed = $this->parseTsv($tsv, $ocrW, $ocrH, $pageNumber, $options->region);
 
-                $isBlank = $parsed->words === [] && ($qualityReport->inkCoverageRatio < 0.005);
+                $isBlank = $parsed->words === [] && ($pageQualityReport->inkCoverageRatio < 0.005);
 
                 $page = new OcrPageResult(
                     pageNumber: $parsed->pageNumber,
@@ -500,7 +549,7 @@ final class TesseractDriver implements OcrDriver
                     heightPx: $parsed->heightPx,
                     sourceType: PageSourceType::OcrImage,
                     isBlankCandidate: $isBlank,
-                    inkCoverageRatio: $qualityReport->inkCoverageRatio,
+                    inkCoverageRatio: $pageQualityReport->inkCoverageRatio,
                     orientationDegrees: $processed->rotationDegrees,
                     averageConfidence: $parsed->averageConfidence,
                     blocks: $parsed->blocks,
@@ -586,14 +635,21 @@ final class TesseractDriver implements OcrDriver
 
         try {
             $process->mustRun();
-        } catch (ProcessTimedOutException) {
-            throw new OcrException('Tesseract OCR execution timed out.', 'tesseract_timeout', 504);
+        } catch (ProcessTimedOutException $exception) {
+            throw new OcrException('Tesseract OCR execution timed out.', 'tesseract_timeout', 504, previous: $exception);
         } catch (ProcessFailedException $exception) {
+            $stderr = mb_substr(trim($exception->getProcess()->getErrorOutput()), 0, 1000, 'UTF-8');
+            $context = ['exit_code' => $exception->getProcess()->getExitCode()];
+            if ($stderr !== '') {
+                $context['stderr'] = (new LogRedactor)->redactString($stderr);
+            }
+
             throw new OcrException(
                 'Tesseract OCR process failed.',
                 'tesseract_failed',
                 500,
-                ['exit_code' => $exception->getProcess()->getExitCode()],
+                $context,
+                $exception,
             );
         }
 

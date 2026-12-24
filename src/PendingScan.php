@@ -114,7 +114,7 @@ final readonly class PendingScan
         ));
     }
 
-    public function withPassword(?string $password): self
+    public function withPassword(#[\SensitiveParameter] ?string $password): self
     {
         return new self(
             driver: $this->driver,

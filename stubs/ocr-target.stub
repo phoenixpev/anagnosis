@@ -16,7 +16,7 @@ final class {{ class }} extends OcrTarget
             // ->model(\App\Models\Record::class)
             ->summaryColumn('reference')
             ->fields([
-                OcrField::make('reference', 'string')->label('Reference')->required(),
+                OcrField::make('reference')->type('string')->label('Reference')->required(),
             ]);
     }
 }
