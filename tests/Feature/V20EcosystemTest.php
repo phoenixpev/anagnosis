@@ -145,8 +145,8 @@ function makeV20TempDir(string $prefix = 'anagnosis-v20-'): string
 function makeV20SolidPngBytes(int $width, int $height, int $r, int $g, int $b): string
 {
     $image = imagecreatetruecolor($width, $height);
-    if (! $image instanceof \GdImage) {
-        throw new \RuntimeException('Failed to create GD canvas.');
+    if (! $image instanceof GdImage) {
+        throw new RuntimeException('Failed to create GD canvas.');
     }
 
     try {
@@ -224,7 +224,7 @@ function makeV20Zip(string $zipPath, array $entries): void
     $zip = new ZipArchive;
     $opened = $zip->open($zipPath, ZipArchive::CREATE | ZipArchive::OVERWRITE);
     if ($opened !== true) {
-        throw new \RuntimeException('Failed to create test zip archive.');
+        throw new RuntimeException('Failed to create test zip archive.');
     }
 
     foreach ($entries as $index => $entry) {
@@ -1114,8 +1114,8 @@ it('scaffolds allowlisted OcrTarget from model attributes and respects explicit 
     $restricted = $scaffolder->fromModel(TestV20ScaffoldRecord::class, only: ['title', 'amount']);
     expect($restricted->allowedFieldKeys())->toBe(['title', 'amount']);
 
-    expect(static fn () => $scaffolder->fromModel(\stdClass::class))
-        ->toThrow(\InvalidArgumentException::class);
+    expect(static fn () => $scaffolder->fromModel(stdClass::class))
+        ->toThrow(InvalidArgumentException::class);
 });
 
 it('learns deterministic template updates without AI and rejects PII anchors', function (): void {
