@@ -61,6 +61,7 @@ final class TemplateCrudActions
     {
         $owner = $this->resolveOwner($user);
         $data = $this->buildTemplateData($attributes, existing: null);
+        $this->assertValidTemplate($data);
         $warnings = $this->piiAnchorGuard->warnings($data, $sampleTexts);
 
         $saved = $this->templateStore->save($data, $owner);
@@ -82,7 +83,7 @@ final class TemplateCrudActions
         $owner = $this->resolveOwner($user);
         $existing = $this->show($idOrSlug, $user);
 
-        if ($existing->ownerScopeKey !== 'global' && ! $this->ownsTemplate($existing, $owner)) {
+        if (! $this->canMutateTemplate($existing, $owner)) {
             throw new OcrException(
                 message: (string) __('anagnosis::ocr.errors.forbidden'),
                 errorCode: 'forbidden',
@@ -91,6 +92,7 @@ final class TemplateCrudActions
         }
 
         $data = $this->buildTemplateData($attributes, existing: $existing);
+        $this->assertValidTemplate($data);
         $warnings = $this->piiAnchorGuard->warnings($data, $sampleTexts);
 
         $saved = $this->templateStore->save($data, $owner);
@@ -107,7 +109,7 @@ final class TemplateCrudActions
         $owner = $this->resolveOwner($user);
         $existing = $this->show($idOrSlug, $user);
 
-        if ($existing->ownerScopeKey !== 'global' && ! $this->ownsTemplate($existing, $owner)) {
+        if (! $this->canMutateTemplate($existing, $owner)) {
             throw new OcrException(
                 message: (string) __('anagnosis::ocr.errors.forbidden'),
                 errorCode: 'forbidden',
@@ -286,6 +288,28 @@ final class TemplateCrudActions
             ownerType: $existing?->ownerType,
             ownerId: $existing?->ownerId,
         );
+    }
+
+    private function assertValidTemplate(OcrTemplateData $data): void
+    {
+        $validationErrors = $this->packValidator->validateTemplate($data->toPackTemplateArray());
+        if ($validationErrors !== []) {
+            throw new OcrException(
+                message: 'Invalid template definition: '.implode('; ', $validationErrors),
+                errorCode: 'invalid_template',
+                httpStatus: 422,
+                context: ['error_count' => count($validationErrors)],
+            );
+        }
+    }
+
+    private function canMutateTemplate(OcrTemplateData $template, ?Model $owner): bool
+    {
+        if ($owner === null) {
+            return $template->ownerScopeKey === 'global';
+        }
+
+        return $this->ownsTemplate($template, $owner);
     }
 
     private function ownsTemplate(OcrTemplateData $template, ?Model $owner): bool

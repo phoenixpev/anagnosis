@@ -31,7 +31,7 @@ final class StoreTemplateRequest extends FormRequest
             'mode' => ['nullable', 'string', Rule::enum(TemplateMode::class)],
             'schema_version' => ['nullable', 'integer', 'min:1'],
             'definition' => ['required', 'array'],
-            'definition.zones' => ['required', 'array', 'max:500'],
+            'definition.zones' => ['present', 'array', 'max:500'],
             'filename_pattern' => ['nullable', 'string', 'max:255'],
             'auto_tags' => ['nullable', 'array', 'max:50'],
             'auto_tags.*' => ['string', 'max:64'],

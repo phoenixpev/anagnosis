@@ -174,7 +174,7 @@ final class PiiDetector
      */
     private function collectIbans(string $text, int $page, array &$findings, array &$occupied, array &$rejectedIbanSpans): void
     {
-        $pattern = '/\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]{4}){2,7}(?:[ ]?[A-Z0-9]{1,4})?\b/';
+        $pattern = '/\b[A-Z]{2}\d{2}(?:[ -]?[A-Z0-9]{4}){2,7}(?:[ -]?[A-Z0-9]{1,4})?\b/i';
 
         foreach ($this->matchAll($pattern, $text) as [$match, $start, $end]) {
             if ($this->overlaps($start, $end, $occupied)) {
@@ -341,12 +341,21 @@ final class PiiDetector
         }
 
         $items = [];
+        $prevByteOffset = 0;
+        $prevCharOffset = 0;
 
         foreach ($matches[0] as $entry) {
             $match = $entry[0];
             $byteOffset = $entry[1];
-            $charStart = mb_strlen(substr($text, 0, $byteOffset), 'UTF-8');
+
+            if ($byteOffset > $prevByteOffset) {
+                $prevCharOffset += mb_strlen(substr($text, $prevByteOffset, $byteOffset - $prevByteOffset), 'UTF-8');
+            }
+
+            $charStart = $prevCharOffset;
             $charEnd = $charStart + mb_strlen($match, 'UTF-8');
+            $prevByteOffset = $byteOffset + strlen($match);
+            $prevCharOffset = $charEnd;
             $items[] = [$match, $charStart, $charEnd];
         }
 
