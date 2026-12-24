@@ -134,7 +134,7 @@ test.describe('v2.0 Ecosystem Workflows', () => {
         await expect(targetSection).toBeVisible()
 
         const invoiceTargetBtn = targetSection.getByRole('button', { name: 'invoice', exact: true })
-        const contactTargetBtn = targetSection.getByRole('button', { name: 'contact_quick_fill', exact: true })
+        const contactTargetBtn = targetSection.getByRole('button', { name: 'contact', exact: true })
         await expect(invoiceTargetBtn).toHaveAttribute('aria-pressed', 'true')
         await expect(targetSection.getByRole('table')).toContainText('invoice_number')
 

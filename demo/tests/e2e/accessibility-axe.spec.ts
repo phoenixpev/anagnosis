@@ -386,8 +386,8 @@ test.describe('Accessibility (axe-core WCAG 2.2 AA)', () => {
     async function expandPlaygroundV20Panels(page: Page): Promise<void> {
         const inspector = page.getByRole('region', { name: 'Pipeline Inspector' })
         await expect(inspector).toBeVisible()
-        await inspector.getByRole('button', { name: 'Show details', exact: true }).first().click()
-        await expect(inspector.getByRole('button', { name: 'Hide details', exact: true }).first()).toBeVisible()
+        await inspector.getByRole('button', { name: /^Show details/i }).first().click()
+        await expect(inspector.getByRole('button', { name: /^Hide details/i }).first()).toBeVisible()
 
         const shareSection = page.getByRole('region', {
             name: 'QR Mobile Handoff & Guest Drop Links',
