@@ -101,9 +101,7 @@ final class CompareAiProvidersAction
             [$scanMeta, $ocrResult] = $this->loadOwnedScan($scanId, $user);
         }
 
-        $documentText = is_string($params['document_text'] ?? null)
-            ? $params['document_text']
-            : $ocrResult?->text;
+        $documentText = $this->resolveDocumentText($params, $scope, $ocrResult);
 
         $targetKey = is_string($params['target_key'] ?? null) && trim($params['target_key']) !== ''
             ? trim($params['target_key'])
@@ -190,6 +188,61 @@ final class CompareAiProvidersAction
     }
 
     /**
+     * @param  array<string, mixed>  $params
+     */
+    private function resolveDocumentText(array $params, ContextScope $scope, ?OcrResult $ocrResult): ?string
+    {
+        $selectedText = $params['selected_text'] ?? null;
+        if ($scope === ContextScope::SelectedExcerpt && is_string($selectedText) && trim($selectedText) !== '') {
+            return $selectedText;
+        }
+
+        $documentText = $params['document_text'] ?? null;
+        if (is_string($documentText)) {
+            return $documentText;
+        }
+
+        if ($ocrResult === null) {
+            return null;
+        }
+
+        $pageNumbers = $this->normalizePageNumbers($params['page_numbers'] ?? null);
+        if ($pageNumbers === [] || $ocrResult->pages === []) {
+            return $ocrResult->text;
+        }
+
+        $chunks = [];
+        foreach ($ocrResult->pages as $page) {
+            if (in_array($page->pageNumber, $pageNumbers, true)) {
+                $chunks[] = $page->text();
+            }
+        }
+
+        return $chunks !== [] ? implode("\n\n", $chunks) : $ocrResult->text;
+    }
+
+    /**
+     * @return list<int>
+     */
+    private function normalizePageNumbers(mixed $raw): array
+    {
+        if (! is_array($raw)) {
+            return [];
+        }
+
+        $pages = [];
+        foreach ($raw as $page) {
+            if (is_int($page) && $page > 0) {
+                $pages[] = $page;
+            } elseif (is_string($page) && ctype_digit($page) && (int) $page > 0) {
+                $pages[] = (int) $page;
+            }
+        }
+
+        return array_values(array_unique($pages));
+    }
+
+    /**
      * @return array{0: array<string, mixed>, 1: ?OcrResult}
      */
     private function loadOwnedScan(string $scanId, ?Authenticatable $user): array
@@ -211,7 +264,7 @@ final class CompareAiProvidersAction
             );
         }
 
-        return [$meta, $this->workspaceStore?->getResult($scanId)];
+        return [$meta, $this->workspaceStore->getResult($scanId)];
     }
 
     /**
