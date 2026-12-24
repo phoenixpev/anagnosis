@@ -215,6 +215,25 @@ export {
 export type { FlattenRedactionOptions, RedactionImageSource } from './utils/canvasRedactor';
 
 export {
+  autoDewarpBookPage,
+  dewarpImageFromUrl,
+  estimateBookCurvatureField,
+  isIdentityQuad,
+  warpImagePerspective,
+} from './utils/dewarp';
+export type {
+  AutoDewarpOptions,
+  AutoDewarpResult,
+  BookCurvatureBand,
+  BookCurvatureField,
+  BookCurvatureFieldOptions,
+  DewarpFromUrlOptions,
+  DewarpFromUrlResult,
+  PerspectiveWarpOptions,
+  PerspectiveWarpResult,
+} from './utils/dewarp';
+
+export {
   renderPdfToPreviewUrls,
   revokePreviewUrls,
 } from './utils/pdfPreview';

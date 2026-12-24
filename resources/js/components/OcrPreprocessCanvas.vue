@@ -10,8 +10,9 @@ import type {
   QuadPoints,
   RedactionBox,
 } from '../types';
+import { autoDewarpBookPage, isIdentityQuad, warpImagePerspective } from '../utils/dewarp';
 import { clamp, clampBbox, defaultQuadForRect } from '../utils/geometry';
-import { DEFAULT_OCR_PREFIX, isAbortError, joinOcrUrl, ocrFetchJson } from '../utils/http';
+import { DEFAULT_OCR_PREFIX, OcrApiError, isAbortError, joinOcrUrl, ocrFetchJson } from '../utils/http';
 import { resolveTranslations } from '../utils/i18n';
 import type { PartialOcrTranslations } from '../utils/i18n';
 
@@ -624,7 +625,62 @@ function boxStyle(bbox: BoundingBox): Record<string, string> {
   };
 }
 
+function isPreviewNotFoundError(cause: unknown): boolean {
+  return (
+    cause instanceof OcrApiError &&
+    (cause.status === 404 || cause.code === 'preview_not_found')
+  );
+}
+
+async function applyLocalDewarp(
+  mode: 'auto_book' | 'perspective',
+  signal: AbortSignal,
+): Promise<string | null> {
+  const canvas = canvasRef.value;
+  if (canvas === null || canvas.width <= 0 || canvas.height <= 0) {
+    imageError.value = 'Document preview canvas is not ready for local dewarping.';
+    return null;
+  }
+
+  if (mode === 'auto_book') {
+    const result = await autoDewarpBookPage(canvas, { mimeType: 'image/png' });
+    if (signal.aborted) {
+      URL.revokeObjectURL(result.previewUrl);
+      return null;
+    }
+    revokeCreatedUrl();
+    createdObjectUrl = result.previewUrl;
+    previewUrl.value = result.previewUrl;
+    confidenceDelta.value = null;
+    statusMessage.value = result.applied
+      ? 'Book page curve flattened locally.'
+      : 'Page already appears flat; no vertical warp needed.';
+    return result.previewUrl;
+  }
+
+  const result = await warpImagePerspective(canvas, quadPoints.value, { mimeType: 'image/png' });
+  if (signal.aborted) {
+    URL.revokeObjectURL(result.previewUrl);
+    return null;
+  }
+  revokeCreatedUrl();
+  createdObjectUrl = result.previewUrl;
+  previewUrl.value = result.previewUrl;
+  confidenceDelta.value = null;
+  statusMessage.value = 'Perspective warp applied locally.';
+  return result.previewUrl;
+}
+
+async function handleAutoDewarpBook(): Promise<void> {
+  selectedProfile.value = 'book_page';
+  await runApply('auto_book');
+}
+
 async function handleApply(): Promise<void> {
+  await runApply(null);
+}
+
+async function runApply(requestedDewarpMode: 'auto_book' | null): Promise<void> {
   isApplying.value = true;
   imageError.value = null;
   statusMessage.value = null;
@@ -635,6 +691,10 @@ async function handleApply(): Promise<void> {
 
   let nextPreviewUrl = previewUrl.value;
   let nextDelta: number | null = confidenceDelta.value;
+  const localDewarpMode: 'auto_book' | 'perspective' | null =
+    activeTool.value === 'dewarp'
+      ? (requestedDewarpMode ?? (isIdentityQuad(quadPoints.value) ? null : 'perspective'))
+      : null;
 
   if (scanId !== null && scanId !== '') {
     try {
@@ -682,6 +742,9 @@ async function handleApply(): Promise<void> {
         nextDelta = data.confidence_after - before;
       }
 
+      if (nextPreviewUrl !== createdObjectUrl) {
+        revokeCreatedUrl();
+      }
       previewUrl.value = nextPreviewUrl;
       confidenceDelta.value = nextDelta;
       statusMessage.value = 'Pre-processing preview updated.';
@@ -689,8 +752,54 @@ async function handleApply(): Promise<void> {
       if (isAbortError(cause)) {
         return;
       }
+      if (localDewarpMode !== null && isPreviewNotFoundError(cause)) {
+        try {
+          const localUrl = await applyLocalDewarp(localDewarpMode, controller.signal);
+          if (localUrl === null) {
+            if (!controller.signal.aborted) {
+              isApplying.value = false;
+            }
+            return;
+          }
+          nextPreviewUrl = localUrl;
+          nextDelta = null;
+        } catch (localCause) {
+          if (controller.signal.aborted) {
+            return;
+          }
+          imageError.value =
+            localCause instanceof Error ? localCause.message : 'Failed to dewarp image locally.';
+          isApplying.value = false;
+          return;
+        }
+      } else {
+        imageError.value =
+          cause instanceof Error ? cause.message : 'Failed to generate pre-processing preview.';
+        isApplying.value = false;
+        return;
+      }
+    } finally {
+      if (previewController === controller) {
+        previewController = null;
+      }
+    }
+  } else if (localDewarpMode !== null) {
+    try {
+      const localUrl = await applyLocalDewarp(localDewarpMode, controller.signal);
+      if (localUrl === null) {
+        if (!controller.signal.aborted) {
+          isApplying.value = false;
+        }
+        return;
+      }
+      nextPreviewUrl = localUrl;
+      nextDelta = null;
+    } catch (localCause) {
+      if (controller.signal.aborted) {
+        return;
+      }
       imageError.value =
-        cause instanceof Error ? cause.message : 'Failed to generate pre-processing preview.';
+        localCause instanceof Error ? localCause.message : 'Failed to dewarp image locally.';
       isApplying.value = false;
       return;
     } finally {
@@ -700,6 +809,9 @@ async function handleApply(): Promise<void> {
     }
   } else {
     statusMessage.value = 'Pre-processing settings applied locally.';
+    if (previewController === controller) {
+      previewController = null;
+    }
   }
 
   isApplying.value = false;
@@ -905,6 +1017,16 @@ onBeforeUnmount(() => {
           @click="resetDewarp"
         >
           Reset corners
+        </button>
+
+        <button
+          v-if="activeTool === 'dewarp'"
+          type="button"
+          class="ocr-btn ocr-btn-sm ocr-focus-ring"
+          :disabled="isApplying"
+          @click="handleAutoDewarpBook"
+        >
+          Auto-dewarp (book curve)
         </button>
 
         <button
