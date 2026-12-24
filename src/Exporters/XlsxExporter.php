@@ -55,6 +55,7 @@ final class XlsxExporter implements OcrExporter
                 throw new OcrException('Unable to create temporary XLSX archive.', 'xlsx_archive_failed', 500);
             }
 
+            $closed = false;
             try {
                 $zip->addFromString('[Content_Types].xml', $this->buildContentTypesXml());
                 $zip->addFromString('_rels/.rels', $this->buildRootRelsXml());
@@ -62,8 +63,16 @@ final class XlsxExporter implements OcrExporter
                 $zip->addFromString('xl/_rels/workbook.xml.rels', $this->buildWorkbookRelsXml());
                 $zip->addFromString('xl/styles.xml', $this->buildStylesXml());
                 $zip->addFromString('xl/worksheets/sheet1.xml', $this->buildWorksheetXml($rows));
+
+                $closeOk = $zip->close();
+                $closed = true;
+                if ($closeOk !== true) {
+                    throw new OcrException('Failed to finalize temporary XLSX archive.', 'xlsx_archive_failed', 500);
+                }
             } finally {
-                $zip->close();
+                if (! $closed) {
+                    $zip->close();
+                }
             }
 
             $bytes = @file_get_contents($tempPath);
@@ -281,8 +290,9 @@ final class XlsxExporter implements OcrExporter
                     continue;
                 }
 
-                // Always neutralize formula prefixes and store as inlineStr text.
-                $safeText = $this->stripInvalidXmlChars((string) CsvExporter::neutralizeFormula($cell));
+                // Strip illegal XML 1.0 control chars before neutralizing formulas so leading bytes cannot mask a formula prefix.
+                $cleaned = $this->stripInvalidXmlChars((string) $cell);
+                $safeText = (string) CsvExporter::neutralizeFormula($cleaned);
                 $xml->startElement('c');
                 $xml->writeAttribute('r', $ref);
                 $xml->writeAttribute('t', 'inlineStr');

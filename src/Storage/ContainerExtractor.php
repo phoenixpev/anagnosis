@@ -47,6 +47,10 @@ final class ContainerExtractor
 
     private const int STREAM_CHUNK_BYTES = 8192;
 
+    private const int EML_DECODE_CHUNK_BYTES = 65536;
+
+    private const int MAX_EMPTY_STREAM_READS = 3;
+
     private const int RATIO_MIN_BYTES = 65536;
 
     private readonly ScratchFileManager $scratchFiles;
@@ -279,6 +283,15 @@ final class ContainerExtractor
                 return;
             }
 
+            $maxArchiveEntries = max(1000, $limits['max_files'] * 20);
+            if ($entryCount > $maxArchiveEntries) {
+                throw new SecurityViolationException(
+                    "Container archive entry count exceeds the maximum allowed limit of {$maxArchiveEntries}.",
+                    'container_file_limit_exceeded',
+                    ['max_entries' => $maxArchiveEntries],
+                );
+            }
+
             for ($i = 0; $i < $entryCount; $i++) {
                 $stat = $zip->statIndex($i);
                 if (! is_array($stat)) {
@@ -354,6 +367,7 @@ final class ContainerExtractor
 
                 $fileCount++;
                 $destPath = $this->allocateMemberPath($targetDir, $fileCount, $basename);
+                $createdFiles[] = $destPath;
                 $writtenBytes = 0;
 
                 try {
@@ -362,7 +376,6 @@ final class ContainerExtractor
                     fclose($stream);
                 }
 
-                $createdFiles[] = $destPath;
                 $this->verifyExtractedPathInside($destPath, $targetDir);
 
                 $memberMime = $this->securityValidator->detectMagicMimeType($destPath);
@@ -465,20 +478,37 @@ final class ContainerExtractor
         $disposition = $headers['content-disposition'] ?? '';
         $encoding = strtolower(trim($headers['content-transfer-encoding'] ?? '7bit'));
 
-        if (preg_match('/boundary\s*=\s*(?:"([^"]+)"|([^;\s]+))/i', $contentType, $boundaryMatch) === 1) {
-            $boundary = $boundaryMatch[1] !== '' ? $boundaryMatch[1] : $boundaryMatch[2];
-            if (strlen($boundary) > 200) {
+        if (
+            stripos($contentType, 'multipart/') === 0
+            && preg_match('/boundary\s*=\s*(?:"([^"]*)"|([^;\s"]+))/i', $contentType, $boundaryMatch) === 1
+        ) {
+            $boundary = $boundaryMatch[1] !== '' ? $boundaryMatch[1] : ($boundaryMatch[2] ?? '');
+            if (
+                $boundary === ''
+                || trim($boundary) === ''
+                || preg_match('/\s$/', $boundary) === 1
+                || strlen($boundary) > 70
+            ) {
                 throw new SecurityViolationException('Invalid MIME multipart boundary.', 'container_corrupt');
             }
 
             $delimiter = '--'.$boundary;
-            $parts = explode($delimiter, $body);
+            $maxParts = max(100, $limits['max_files'] * 10);
+            $parts = explode($delimiter, $body, $maxParts + 2);
             // Skip preamble (index 0) and stop at closing delimiter (--).
             $partCount = count($parts);
             for ($i = 1; $i < $partCount; $i++) {
                 $part = $parts[$i];
                 if (str_starts_with($part, '--')) {
                     break;
+                }
+
+                if ($i > $maxParts) {
+                    throw new SecurityViolationException(
+                        "Email container exceeds the maximum allowed MIME part count of {$maxParts}.",
+                        'container_file_limit_exceeded',
+                        ['max_parts' => $maxParts],
+                    );
                 }
 
                 $part = (string) preg_replace('/^\r?\n/', '', $part);
@@ -518,17 +548,15 @@ final class ContainerExtractor
             );
         }
 
-        $decoded = match ($encoding) {
-            'base64' => $this->decodeBase64Strict($body),
-            'quoted-printable' => quoted_printable_decode($body),
-            default => $body,
-        };
-
-        $decodedSize = strlen($decoded);
-        if (($totalBytes + $decodedSize) > $limits['max_uncompressed_bytes']) {
+        $remaining = $limits['max_uncompressed_bytes'] - $totalBytes;
+        if ($remaining <= 0) {
             throw new SecurityViolationException('Container uncompressed size exceeds the maximum allowed limit.', 'container_size_exceeded');
         }
-        $totalBytes += $decodedSize;
+
+        $estimatedMinSize = $this->estimateMinDecodedSize($body, $encoding);
+        if ($estimatedMinSize > $remaining) {
+            throw new SecurityViolationException('Container uncompressed size exceeds the maximum allowed limit.', 'container_size_exceeded');
+        }
 
         $sourceName = $filename ?? (stripos($contentType, 'message/rfc822') !== false ? "message_{$fileCount}.eml" : "attachment_{$fileCount}.bin");
         $this->assertSafeEntryName($sourceName);
@@ -537,16 +565,9 @@ final class ContainerExtractor
 
         $fileCount++;
         $destPath = $this->allocateMemberPath($targetDir, $fileCount, $safeBase);
-        if (@file_put_contents($destPath, $decoded, LOCK_EX) === false) {
-            throw new SecurityViolationException('Failed to write extracted email attachment.', 'container_write_failed');
-        }
-        unset($decoded);
-
-        if (PHP_OS_FAMILY !== 'Windows') {
-            @chmod($destPath, 0600);
-        }
-
         $createdFiles[] = $destPath;
+        $decodedSize = $this->writeEmlAttachmentWithGuard($body, $encoding, $destPath, $limits['max_uncompressed_bytes'], $totalBytes);
+
         $this->verifyExtractedPathInside($destPath, $targetDir);
 
         $memberMime = $this->securityValidator->detectMagicMimeType($destPath);
@@ -648,6 +669,8 @@ final class ContainerExtractor
         }
 
         $written = 0;
+        $emptyReads = 0;
+        $failed = true;
 
         try {
             while (! feof($stream)) {
@@ -656,8 +679,14 @@ final class ContainerExtractor
                     throw new SecurityViolationException('Failed reading compressed container member stream.', 'container_stream_failed');
                 }
                 if ($chunk === '') {
+                    $emptyReads++;
+                    if ($emptyReads >= self::MAX_EMPTY_STREAM_READS) {
+                        throw new SecurityViolationException('Container member stream stalled.', 'container_stream_failed');
+                    }
+
                     continue;
                 }
+                $emptyReads = 0;
 
                 $chunkLen = strlen($chunk);
                 $written += $chunkLen;
@@ -690,8 +719,13 @@ final class ContainerExtractor
                     throw new SecurityViolationException('Short write while extracting container member.', 'container_write_failed');
                 }
             }
+
+            $failed = false;
         } finally {
             fclose($out);
+            if ($failed && (is_file($destPath) || is_link($destPath))) {
+                @unlink($destPath);
+            }
         }
 
         if (PHP_OS_FAMILY !== 'Windows' && is_file($destPath)) {
@@ -711,14 +745,21 @@ final class ContainerExtractor
         int &$totalBytes,
     ): void {
         $seen = 0;
+        $emptyReads = 0;
         while (! feof($stream)) {
             $chunk = fread($stream, self::STREAM_CHUNK_BYTES);
             if ($chunk === false) {
                 throw new SecurityViolationException('Failed reading container metadata stream.', 'container_stream_failed');
             }
             if ($chunk === '') {
+                $emptyReads++;
+                if ($emptyReads >= self::MAX_EMPTY_STREAM_READS) {
+                    throw new SecurityViolationException('Container metadata stream stalled.', 'container_stream_failed');
+                }
+
                 continue;
             }
+            $emptyReads = 0;
 
             $chunkLen = strlen($chunk);
             $seen += $chunkLen;
@@ -730,6 +771,13 @@ final class ContainerExtractor
 
             if ($seen > self::RATIO_MIN_BYTES && $this->exceedsCompressionRatio($seen, $compressedSize)) {
                 throw new SecurityViolationException('Container metadata compression ratio exceeded safe limits.', 'container_zip_bomb_detected');
+            }
+
+            if ($compressedSize === 0 && $seen > 1024) {
+                throw new SecurityViolationException(
+                    'Container metadata entry declared zero compressed size with non-trivial payload.',
+                    'container_zip_bomb_detected',
+                );
             }
         }
     }
@@ -839,15 +887,212 @@ final class ContainerExtractor
         return null;
     }
 
-    private function decodeBase64Strict(string $payload): string
+    /**
+     * Compute a zero-allocation lower bound on decoded attachment bytes.
+     */
+    private function estimateMinDecodedSize(string $body, string $encoding): int
     {
-        $compact = (string) preg_replace('/\s+/', '', $payload);
-        $decoded = base64_decode($compact, true);
-        if (! is_string($decoded)) {
-            throw new SecurityViolationException('Email attachment contains invalid base64 content.', 'container_corrupt');
+        if ($encoding === 'base64') {
+            $nonWsLen = strlen($body)
+                - substr_count($body, "\r")
+                - substr_count($body, "\n")
+                - substr_count($body, ' ')
+                - substr_count($body, "\t")
+                - substr_count($body, "\v")
+                - substr_count($body, "\f");
+
+            return max(0, (intdiv(max(0, $nonWsLen), 4) * 3) - 2);
         }
 
-        return $decoded;
+        if ($encoding === 'quoted-printable') {
+            return max(0, strlen($body) - (3 * substr_count($body, '=')));
+        }
+
+        return strlen($body);
+    }
+
+    private function writeEmlAttachmentWithGuard(
+        string $body,
+        string $encoding,
+        string $destPath,
+        int $maxTotalBytes,
+        int &$totalBytes,
+    ): int {
+        $out = @fopen($destPath, 'wb');
+        if ($out === false) {
+            throw new SecurityViolationException('Failed to write extracted email attachment.', 'container_write_failed');
+        }
+
+        $written = 0;
+        $failed = true;
+
+        try {
+            if ($encoding === 'base64') {
+                $written = $this->streamBase64ToHandle($body, $out, $maxTotalBytes, $totalBytes);
+            } elseif ($encoding === 'quoted-printable') {
+                $written = $this->streamQuotedPrintableToHandle($body, $out, $maxTotalBytes, $totalBytes);
+            } else {
+                $written = strlen($body);
+                if (($totalBytes + $written) > $maxTotalBytes) {
+                    throw new SecurityViolationException('Container uncompressed size exceeds the maximum allowed limit.', 'container_size_exceeded');
+                }
+                $totalBytes += $written;
+                $this->writeBytesToHandle($out, $body);
+            }
+
+            $failed = false;
+        } finally {
+            fclose($out);
+            if ($failed && (is_file($destPath) || is_link($destPath))) {
+                @unlink($destPath);
+            }
+        }
+
+        if (PHP_OS_FAMILY !== 'Windows' && is_file($destPath)) {
+            @chmod($destPath, 0600);
+        }
+
+        return $written;
+    }
+
+    /**
+     * @param  resource  $out
+     */
+    private function streamBase64ToHandle(
+        string $body,
+        $out,
+        int $maxTotalBytes,
+        int &$totalBytes,
+    ): int {
+        $bodyLen = strlen($body);
+        $offset = 0;
+        $carry = '';
+        $seenPadding = false;
+        $written = 0;
+
+        while ($offset < $bodyLen) {
+            $slice = substr($body, $offset, self::EML_DECODE_CHUNK_BYTES);
+            $offset += strlen($slice);
+            $compact = (string) preg_replace('/\s+/', '', $slice);
+            if ($compact === '') {
+                continue;
+            }
+
+            if ($seenPadding) {
+                throw new SecurityViolationException('Email attachment contains invalid base64 content.', 'container_corrupt');
+            }
+
+            $combined = $carry.$compact;
+            $usableLen = strlen($combined) - (strlen($combined) % 4);
+            if ($usableLen === 0) {
+                $carry = $combined;
+
+                continue;
+            }
+
+            $toDecode = substr($combined, 0, $usableLen);
+            $carry = substr($combined, $usableLen);
+
+            if (str_contains($toDecode, '=')) {
+                $seenPadding = true;
+                if ($carry !== '') {
+                    throw new SecurityViolationException('Email attachment contains invalid base64 content.', 'container_corrupt');
+                }
+            }
+
+            $decoded = base64_decode($toDecode, true);
+            if (! is_string($decoded)) {
+                throw new SecurityViolationException('Email attachment contains invalid base64 content.', 'container_corrupt');
+            }
+
+            $chunkLen = strlen($decoded);
+            if (($totalBytes + $chunkLen) > $maxTotalBytes) {
+                throw new SecurityViolationException('Container uncompressed size exceeds the maximum allowed limit.', 'container_size_exceeded');
+            }
+            $totalBytes += $chunkLen;
+            $written += $chunkLen;
+            $this->writeBytesToHandle($out, $decoded);
+        }
+
+        if ($carry !== '') {
+            if ($seenPadding) {
+                throw new SecurityViolationException('Email attachment contains invalid base64 content.', 'container_corrupt');
+            }
+            $decoded = base64_decode($carry, true);
+            if (! is_string($decoded)) {
+                throw new SecurityViolationException('Email attachment contains invalid base64 content.', 'container_corrupt');
+            }
+            $chunkLen = strlen($decoded);
+            if (($totalBytes + $chunkLen) > $maxTotalBytes) {
+                throw new SecurityViolationException('Container uncompressed size exceeds the maximum allowed limit.', 'container_size_exceeded');
+            }
+            $totalBytes += $chunkLen;
+            $written += $chunkLen;
+            $this->writeBytesToHandle($out, $decoded);
+        }
+
+        return $written;
+    }
+
+    /**
+     * @param  resource  $out
+     */
+    private function streamQuotedPrintableToHandle(
+        string $body,
+        $out,
+        int $maxTotalBytes,
+        int &$totalBytes,
+    ): int {
+        $bodyLen = strlen($body);
+        $offset = 0;
+        $written = 0;
+
+        while ($offset < $bodyLen) {
+            $slice = substr($body, $offset, self::EML_DECODE_CHUNK_BYTES);
+            $nextOffset = $offset + strlen($slice);
+
+            // Avoid splitting a quoted-printable escape (=XX, =\r\n, or =\n) across chunk boundaries.
+            if ($nextOffset < $bodyLen) {
+                $len = strlen($slice);
+                if ($len >= 1 && $slice[$len - 1] === '=') {
+                    $slice = substr($slice, 0, -1);
+                    $nextOffset--;
+                } elseif ($len >= 2 && $slice[$len - 2] === '=') {
+                    $slice = substr($slice, 0, -2);
+                    $nextOffset -= 2;
+                }
+            }
+
+            $offset = $nextOffset;
+            $decoded = quoted_printable_decode($slice);
+            $chunkLen = strlen($decoded);
+            if (($totalBytes + $chunkLen) > $maxTotalBytes) {
+                throw new SecurityViolationException('Container uncompressed size exceeds the maximum allowed limit.', 'container_size_exceeded');
+            }
+            $totalBytes += $chunkLen;
+            $written += $chunkLen;
+            $this->writeBytesToHandle($out, $decoded);
+        }
+
+        return $written;
+    }
+
+    /**
+     * @param  resource  $out
+     */
+    private function writeBytesToHandle($out, string $bytes): void
+    {
+        $len = strlen($bytes);
+        $offset = 0;
+
+        while ($offset < $len) {
+            $chunk = $offset === 0 ? $bytes : substr($bytes, $offset);
+            $bytesWritten = fwrite($out, $chunk);
+            if ($bytesWritten === false || $bytesWritten === 0) {
+                throw new SecurityViolationException('Failed to write extracted email attachment.', 'container_write_failed');
+            }
+            $offset += $bytesWritten;
+        }
     }
 
     private function sanitizeBasename(string $name): string

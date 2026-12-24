@@ -209,7 +209,8 @@ final class PdfaExporter implements OcrExporter
 
     private function buildXmpPacket(string $title): string
     {
-        $safeTitle = htmlspecialchars($title, ENT_XML1 | ENT_QUOTES, 'UTF-8');
+        $cleanTitle = (string) preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/', '', $title);
+        $safeTitle = htmlspecialchars($cleanTitle, ENT_XML1 | ENT_QUOTES, 'UTF-8');
         $isoNow = gmdate('Y-m-d\TH:i:s\Z');
 
         return <<<XML

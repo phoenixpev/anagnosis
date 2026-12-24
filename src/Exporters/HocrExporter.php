@@ -5,10 +5,10 @@ declare(strict_types=1);
 namespace Phoenixpev\Anagnosis\Exporters;
 
 use Phoenixpev\Anagnosis\Contracts\OcrExporter;
+use Phoenixpev\Anagnosis\Data\BoundingBox;
 use Phoenixpev\Anagnosis\Data\ExportArtifact;
 use Phoenixpev\Anagnosis\Data\OcrBlock;
 use Phoenixpev\Anagnosis\Data\OcrLine;
-use Phoenixpev\Anagnosis\Data\OcrPageResult;
 use Phoenixpev\Anagnosis\Data\OcrResult;
 use Phoenixpev\Anagnosis\Data\OcrWord;
 use Phoenixpev\Anagnosis\Enums\ExportFormat;
@@ -50,7 +50,7 @@ final class HocrExporter implements OcrExporter
         $xml->writeAttribute('lang', 'en');
 
         $xml->startElement('head');
-        $xml->writeElement('title', $result->id !== '' ? $result->id : 'OCR Export');
+        $xml->writeElement('title', $this->stripInvalidXmlChars($result->id !== '' ? $result->id : 'OCR Export'));
         $this->writeMeta($xml, 'Content-Type', 'text/html; charset=utf-8', true);
         $this->writeMeta($xml, 'ocr-system', 'phoenixpev/anagnosis');
         $this->writeMeta($xml, 'ocr-capabilities', 'ocr_page ocr_carea ocr_line ocrx_word');
@@ -76,15 +76,15 @@ final class HocrExporter implements OcrExporter
                     $this->writeBlock($xml, $block, $pageW, $pageH, $blockSeq, $lineSeq, $wordSeq);
                 }
             } elseif ($page->lines !== []) {
-                $this->writeSyntheticBlock($xml, $page, $page->lines, $pageW, $pageH, $blockSeq, $lineSeq, $wordSeq);
+                $this->writeSyntheticBlock($xml, $page->lines, $pageW, $pageH, $blockSeq, $lineSeq, $wordSeq);
             } elseif ($page->words !== []) {
                 $line = new OcrLine(
                     text: implode(' ', array_map(static fn (OcrWord $w): string => $w->text, $page->words)),
                     confidence: $page->averageConfidence,
-                    bbox: $page->words[0]->bbox,
+                    bbox: $this->unionBboxes(array_map(static fn (OcrWord $w): BoundingBox => $w->bbox, $page->words)),
                     words: $page->words,
                 );
-                $this->writeSyntheticBlock($xml, $page, [$line], $pageW, $pageH, $blockSeq, $lineSeq, $wordSeq);
+                $this->writeSyntheticBlock($xml, [$line], $pageW, $pageH, $blockSeq, $lineSeq, $wordSeq);
             }
 
             $xml->endElement(); // ocr_page
@@ -137,7 +137,6 @@ final class HocrExporter implements OcrExporter
      */
     private function writeSyntheticBlock(
         \XMLWriter $xml,
-        OcrPageResult $page,
         array $lines,
         int $pageW,
         int $pageH,
@@ -145,10 +144,17 @@ final class HocrExporter implements OcrExporter
         int &$lineSeq,
         int &$wordSeq,
     ): void {
+        if ($lines !== []) {
+            $blockBbox = $this->unionBboxes(array_map(static fn (OcrLine $l): BoundingBox => $l->bbox, $lines));
+            [$x0, $y0, $x1, $y1] = $this->toPixelCoords($blockBbox->toPixels($pageW, $pageH), $pageW, $pageH);
+        } else {
+            [$x0, $y0, $x1, $y1] = [0, 0, $pageW, $pageH];
+        }
+
         $xml->startElement('div');
         $xml->writeAttribute('class', 'ocr_carea');
         $xml->writeAttribute('id', 'block_'.$blockSeq++);
-        $xml->writeAttribute('title', "bbox 0 0 {$pageW} {$pageH}");
+        $xml->writeAttribute('title', "bbox {$x0} {$y0} {$x1} {$y1}");
 
         foreach ($lines as $line) {
             $this->writeLine($xml, $line, $pageW, $pageH, $lineSeq, $wordSeq);
@@ -182,7 +188,7 @@ final class HocrExporter implements OcrExporter
             $xml->writeAttribute('class', 'ocrx_word');
             $xml->writeAttribute('id', 'word_'.$wordSeq++);
             $xml->writeAttribute('title', "bbox {$x0} {$y0} {$x1} {$y1}; x_wconf {$conf}");
-            $xml->text($line->text);
+            $xml->text($this->stripInvalidXmlChars($line->text));
             $xml->endElement();
         }
 
@@ -203,16 +209,39 @@ final class HocrExporter implements OcrExporter
         $xml->writeAttribute('class', 'ocrx_word');
         $xml->writeAttribute('id', 'word_'.$wordSeq++);
         $xml->writeAttribute('title', "bbox {$x0} {$y0} {$x1} {$y1}; x_wconf {$conf}");
-        $xml->text($word->text);
+        $xml->text($this->stripInvalidXmlChars($word->text));
         $xml->endElement();
     }
 
     private function writeMeta(\XMLWriter $xml, string $name, string $content, bool $httpEquiv = false): void
     {
         $xml->startElement('meta');
-        $xml->writeAttribute($httpEquiv ? 'http-equiv' : 'name', $name);
-        $xml->writeAttribute('content', $content);
+        $xml->writeAttribute($httpEquiv ? 'http-equiv' : 'name', $this->stripInvalidXmlChars($name));
+        $xml->writeAttribute('content', $this->stripInvalidXmlChars($content));
         $xml->endElement();
+    }
+
+    /**
+     * @param  list<BoundingBox>  $bboxes
+     */
+    private function unionBboxes(array $bboxes): BoundingBox
+    {
+        if ($bboxes === []) {
+            return new BoundingBox(0.0, 0.0, 0.0, 0.0);
+        }
+
+        $result = $bboxes[0];
+        $count = count($bboxes);
+        for ($i = 1; $i < $count; $i++) {
+            $result = $result->union($bboxes[$i]);
+        }
+
+        return $result->clamp();
+    }
+
+    private function stripInvalidXmlChars(string $value): string
+    {
+        return (string) preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/', '', $value);
     }
 
     /**

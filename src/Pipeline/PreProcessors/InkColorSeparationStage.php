@@ -35,6 +35,11 @@ final class InkColorSeparationStage implements PreProcessStage
             return $next($context->withStage('ink_color_separation', ['skipped' => true, 'reason' => 'gd_unavailable']));
         }
 
+        $info = @getimagesize($context->imagePath);
+        if (is_array($info) && $info[0] > 0 && $info[1] > 0 && ($info[0] * $info[1]) > $this->maxPixels) {
+            return $next($context->withStage('ink_color_separation', ['applied' => false, 'reason' => 'exceeds_pixel_budget']));
+        }
+
         $bytes = @file_get_contents($context->imagePath);
         if (! is_string($bytes) || $bytes === '') {
             return $next($context->withStage('ink_color_separation', ['applied' => false, 'reason' => 'unreadable']));
@@ -64,6 +69,8 @@ final class InkColorSeparationStage implements PreProcessStage
                 return $next($context->withStage('ink_color_separation', ['applied' => false, 'reason' => 'exceeds_pixel_budget']));
             }
 
+            imagepalettetotruecolor($src);
+
             $blackMask = null;
             $blueMask = null;
             $redMask = null;
@@ -72,10 +79,6 @@ final class InkColorSeparationStage implements PreProcessStage
                 $blackMask = $this->createWhiteCanvas($width, $height);
                 $blueMask = $this->createWhiteCanvas($width, $height);
                 $redMask = $this->createWhiteCanvas($width, $height);
-            }
-
-            if ($keepValid !== null) {
-                imagepalettetotruecolor($src);
             }
 
             $white = imagecolorallocate($src, 255, 255, 255);

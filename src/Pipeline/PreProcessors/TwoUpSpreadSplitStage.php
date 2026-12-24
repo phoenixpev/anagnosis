@@ -16,6 +16,8 @@ use Phoenixpev\Anagnosis\Data\PageImageContext;
  */
 final class TwoUpSpreadSplitStage implements PreProcessStage
 {
+    private const int MAX_PIXELS = 50_000_000;
+
     public function __construct(
         private readonly float $centerSearchMin = 0.40,
         private readonly float $centerSearchMax = 0.60,
@@ -34,6 +36,11 @@ final class TwoUpSpreadSplitStage implements PreProcessStage
 
         if (! extension_loaded('gd')) {
             return $next($context->withStage('two_up_spread_split', ['skipped' => true, 'reason' => 'gd_unavailable']));
+        }
+
+        $info = @getimagesize($context->imagePath);
+        if (is_array($info) && $info[0] > 0 && $info[1] > 0 && ($info[0] * $info[1]) > self::MAX_PIXELS) {
+            return $next($context->withStage('two_up_spread_split', ['split_detected' => false, 'reason' => 'exceeds_pixel_budget']));
         }
 
         $bytes = @file_get_contents($context->imagePath);
@@ -56,6 +63,10 @@ final class TwoUpSpreadSplitStage implements PreProcessStage
             $height = imagesy($src);
             $force = ($context->overrides['two_up_force'] ?? false) === true;
 
+            if (($width * $height) > self::MAX_PIXELS) {
+                return $next($context->withStage('two_up_spread_split', ['split_detected' => false, 'reason' => 'exceeds_pixel_budget']));
+            }
+
             if ($width < 60 || $height < 40) {
                 return $next($context->withStage('two_up_spread_split', ['split_detected' => false, 'reason' => 'too_small']));
             }
@@ -63,6 +74,8 @@ final class TwoUpSpreadSplitStage implements PreProcessStage
             if (! $force && ($width / $height) < $this->minSpreadAspectRatio) {
                 return $next($context->withStage('two_up_spread_split', ['split_detected' => false, 'reason' => 'not_landscape_spread']));
             }
+
+            imagepalettetotruecolor($src);
 
             $gutter = $this->detectGutterColumn($src, $width, $height);
             if ($gutter === null) {

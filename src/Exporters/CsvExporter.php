@@ -75,10 +75,7 @@ final class CsvExporter implements OcrExporter
             return '';
         }
 
-        if ($string !== '' && (
-            preg_match('/^[=+\-@\t\r]/', $string) === 1
-            || preg_match('/^[ \t\r\n]+[=+\-@]/', $string) === 1
-        )) {
+        if ($string !== '' && preg_match('/^[\x00-\x20]*[=+\-@]|^[\t\r]/', $string) === 1) {
             return "'".$string;
         }
 
