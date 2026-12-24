@@ -7,6 +7,8 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Route;
+use Illuminate\Support\Facades\Storage;
+use Phoenixpev\Anagnosis\Actions\RedactScanAction;
 use Phoenixpev\Anagnosis\Actions\RunAiAssistAction;
 use Phoenixpev\Anagnosis\Ai\OcrAiManager;
 use Phoenixpev\Anagnosis\Ai\Privacy\AuditLogger;
@@ -521,4 +523,85 @@ it('pseudonymizes PII consistently in SensitivePayloadStripper for external and 
     expect($selfHostedPseudo['pseudonymized_count'])->toBe(2);
     expect($selfHostedPseudo['request']->documentText)->toBe('Doc [EMAIL_1]');
     expect($selfHostedPseudo['request']->prompt)->toBe('Check [EMAIL_1]');
+});
+
+it('fails closed with 422 redaction_preview_required when redaction zones are not covered by the flattened preview hash', function (): void {
+    Storage::fake('local');
+    config()->set('ocr.ai.default', 'fake');
+    config()->set('ocr.ai.allow_image_context', true);
+
+    $user = makeAuthUser(88);
+    $image = imagecreatetruecolor(120, 120);
+    expect($image)->toBeInstanceOf(GdImage::class);
+    $white = imagecolorallocate($image, 255, 255, 255);
+    imagefilledrectangle($image, 0, 0, 120, 120, (int) $white);
+    ob_start();
+    imagepng($image, null, 6);
+    $pngBytes = (string) ob_get_clean();
+    unset($image);
+
+    try {
+        $result = OcrResult::mock(text: 'Redaction coverage check', id: 'scan-redact-hash-1');
+        $scanId = seedWorkspaceScan($user, $result);
+        $previewPath = "anagnosis/scans/{$scanId}/previews/page-1.png";
+        Storage::disk('local')->put($previewPath, $pngBytes);
+
+        $workspaceStore = app(WorkspaceStore::class);
+        $workspaceStore->putPagePreview($scanId, 1, 'local', $previewPath, 'image/png', 120, 120);
+
+        $initialZone = [
+            'page' => 1,
+            'bbox' => ['x' => 0.1, 'y' => 0.1, 'w' => 0.2, 'h' => 0.2],
+            'fill_color' => '#000000',
+        ];
+        app(RedactScanAction::class)->execute($scanId, [$initialZone], $user);
+
+        $profile = new PrivacyProfile('Mock External AI (Sandbox)', DataLocality::External, true, 'Local Mock Sandbox');
+        $policyHash = ConsentPolicyHasher::forProvider('fake', $profile);
+        $baseParams = [
+            'provider' => 'fake',
+            'action_key' => 'summarize',
+            'scope' => ContextScope::ImageAndText->value,
+            'page_numbers' => [1],
+            'stream' => false,
+            'ai_consent_confirmed' => true,
+            'ai_consent_provider' => 'fake',
+            'ai_consent_policy_hash' => $policyHash,
+        ];
+
+        $action = app(RunAiAssistAction::class);
+
+        // 1. Caller sends ad-hoc redaction_zones not covered by the flattened preview hash -> 422.
+        try {
+            $action->execute($scanId, [
+                ...$baseParams,
+                'redaction_zones' => [
+                    ['page' => 1, 'bbox' => ['x' => 0.6, 'y' => 0.6, 'w' => 0.2, 'h' => 0.2]],
+                ],
+            ], $user);
+            test()->fail('Expected RunAiAssistAction to reject uncovered ad-hoc redaction_zones.');
+        } catch (OcrException $e) {
+            expect($e->httpStatus)->toBe(422);
+            expect($e->errorCode)->toBe('redaction_preview_required');
+        }
+
+        // 2. Scan metadata gains a new zone after flattening -> 422.
+        $meta = $workspaceStore->getMeta($scanId);
+        expect($meta)->not->toBeNull();
+        $meta['redactionZones'] = [
+            ...($meta['redactionZones'] ?? []),
+            ['page' => 1, 'bbox' => ['x' => 0.5, 'y' => 0.5, 'w' => 0.2, 'h' => 0.2]],
+        ];
+        $workspaceStore->putScan($scanId, $meta);
+
+        try {
+            $action->execute($scanId, $baseParams, $user);
+            test()->fail('Expected RunAiAssistAction to reject stale flattened preview after new metadata zone.');
+        } catch (OcrException $e) {
+            expect($e->httpStatus)->toBe(422);
+            expect($e->errorCode)->toBe('redaction_preview_required');
+        }
+    } finally {
+        config()->set('ocr.ai.allow_image_context', false);
+    }
 });

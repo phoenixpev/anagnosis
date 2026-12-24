@@ -13,22 +13,27 @@ const ROUTES: ReadonlyArray<{ path: string; label: string }> = [
 ]
 
 async function ensureDarkMode(page: Page): Promise<void> {
+    const toggle = page.getByRole('button', { name: 'Dark theme', exact: true })
     const hasDarkClass = await page.evaluate(() =>
         document.documentElement.classList.contains('dark'),
     )
     if (!hasDarkClass) {
-        await page.getByRole('button', { name: /Switch to dark theme/i }).click()
+        await toggle.click()
     }
     await expect(page.locator('html')).toHaveClass(/\bdark\b/)
+    await expect(toggle).toHaveAttribute('aria-pressed', 'true')
 }
 
-async function assertNoCriticalOrSeriousViolations(page: Page, contextLabel: string): Promise<void> {
+async function assertNoBlockingViolations(page: Page, contextLabel: string): Promise<void> {
     const results = await new AxeBuilder({ page })
         .withTags([...WCAG_TAGS])
         .analyze()
 
     const blocking = results.violations.filter(
-        (violation) => violation.impact === 'critical' || violation.impact === 'serious',
+        (violation) =>
+            violation.impact === 'critical' ||
+            violation.impact === 'serious' ||
+            violation.impact === 'moderate',
     )
 
     const summary = blocking.map((violation) => ({
@@ -45,23 +50,23 @@ async function assertNoCriticalOrSeriousViolations(page: Page, contextLabel: str
 
     expect(
         blocking,
-        `WCAG 2.2 AA critical/serious violations on ${contextLabel}:\n${JSON.stringify(summary, null, 2)}`,
+        `WCAG 2.2 AA critical/serious/moderate violations on ${contextLabel}:\n${JSON.stringify(summary, null, 2)}`,
     ).toEqual([])
 }
 
 test.describe('Accessibility (axe-core WCAG 2.2 AA)', () => {
     for (const route of ROUTES) {
-        test(`${route.label} (${route.path}) has 0 critical/serious violations in light mode`, async ({ page }) => {
+        test(`${route.label} (${route.path}) has 0 critical/serious/moderate violations in light mode`, async ({ page }) => {
             await page.emulateMedia({ colorScheme: 'light' })
             await page.goto(route.path)
             await page.waitForLoadState('networkidle')
             await expect(page.getByRole('heading', { level: 1 })).toBeVisible()
 
-            await assertNoCriticalOrSeriousViolations(page, `${route.path} (light)`)
+            await assertNoBlockingViolations(page, `${route.path} (light)`)
         })
     }
 
-    test('Quick scan Word sync tab has 0 critical/serious violations', async ({ page }) => {
+    test('Quick scan Word sync tab has 0 critical/serious/moderate violations', async ({ page }) => {
         await page.emulateMedia({ colorScheme: 'light' })
         await page.goto('/quick-scan')
         await page.waitForLoadState('networkidle')
@@ -78,10 +83,10 @@ test.describe('Accessibility (axe-core WCAG 2.2 AA)', () => {
         await resultPane.getByRole('tab', { name: /Word sync/i }).click()
         await expect(resultPane.getByRole('tabpanel', { name: /Word sync/i })).toBeVisible()
 
-        await assertNoCriticalOrSeriousViolations(page, 'Quick scan Word sync tab (light)')
+        await assertNoBlockingViolations(page, 'Quick scan Word sync tab (light)')
     })
 
-    test('Vault import JSON pack panel has 0 critical/serious violations', async ({ page }) => {
+    test('Vault import JSON pack panel has 0 critical/serious/moderate violations', async ({ page }) => {
         await page.emulateMedia({ colorScheme: 'light' })
         await page.goto('/vault')
         await page.waitForLoadState('networkidle')
@@ -89,10 +94,10 @@ test.describe('Accessibility (axe-core WCAG 2.2 AA)', () => {
         await page.getByRole('button', { name: 'Import JSON pack', exact: true }).click()
         await expect(page.getByLabel(/Import portable Template Pack/i)).toBeVisible()
 
-        await assertNoCriticalOrSeriousViolations(page, 'Vault import JSON pack panel (light)')
+        await assertNoBlockingViolations(page, 'Vault import JSON pack panel (light)')
     })
 
-    test('Records detail drawer has 0 critical/serious violations', async ({ page }) => {
+    test('Records detail drawer has 0 critical/serious/moderate violations', async ({ page }) => {
         await page.emulateMedia({ colorScheme: 'light' })
         await page.goto('/records')
         await page.waitForLoadState('networkidle')
@@ -106,10 +111,10 @@ test.describe('Accessibility (axe-core WCAG 2.2 AA)', () => {
         await detailPromise
 
         await expect(page.getByRole('dialog')).toBeVisible()
-        await assertNoCriticalOrSeriousViolations(page, 'Records detail drawer (light)')
+        await assertNoBlockingViolations(page, 'Records detail drawer (light)')
     })
 
-    test('GuidedTour modal has 0 critical/serious violations', async ({ page }) => {
+    test('GuidedTour modal has 0 critical/serious/moderate violations', async ({ page }) => {
         await page.emulateMedia({ colorScheme: 'light' })
         await page.goto('/quick-scan')
         await page.waitForLoadState('networkidle')
@@ -117,10 +122,10 @@ test.describe('Accessibility (axe-core WCAG 2.2 AA)', () => {
         await page.getByRole('button', { name: 'Guided tour' }).click()
         await expect(page.getByRole('dialog', { name: 'Local-first OCR' })).toBeVisible()
 
-        await assertNoCriticalOrSeriousViolations(page, 'GuidedTour modal (light)')
+        await assertNoBlockingViolations(page, 'GuidedTour modal (light)')
     })
 
-    test('OcrQuickFillButton dialog has 0 critical/serious violations', async ({ page }) => {
+    test('OcrQuickFillButton dialog has 0 critical/serious/moderate violations', async ({ page }) => {
         await page.emulateMedia({ colorScheme: 'light' })
         await page.goto('/quick-scan')
         await page.waitForLoadState('networkidle')
@@ -134,10 +139,10 @@ test.describe('Accessibility (axe-core WCAG 2.2 AA)', () => {
         await schemaPromise
 
         await expect(page.getByRole('dialog', { name: 'Scan to fill contact' })).toBeVisible()
-        await assertNoCriticalOrSeriousViolations(page, 'OcrQuickFillButton dialog (light)')
+        await assertNoBlockingViolations(page, 'OcrQuickFillButton dialog (light)')
     })
 
-    test('mobile navigation drawer has 0 critical/serious violations', async ({ page }) => {
+    test('mobile navigation drawer has 0 critical/serious/moderate violations', async ({ page }) => {
         await page.setViewportSize({ width: 390, height: 844 })
         await page.emulateMedia({ colorScheme: 'light' })
         await page.goto('/quick-scan')
@@ -146,10 +151,10 @@ test.describe('Accessibility (axe-core WCAG 2.2 AA)', () => {
         await page.getByRole('button', { name: 'Open workspace navigation' }).click()
         await expect(page.getByRole('dialog', { name: 'Workspace navigation' })).toBeVisible()
 
-        await assertNoCriticalOrSeriousViolations(page, 'Mobile navigation drawer (light)')
+        await assertNoBlockingViolations(page, 'Mobile navigation drawer (light)')
     })
 
-    test('open <OcrAiConsentModal> has 0 critical/serious violations', async ({ page }) => {
+    test('open <OcrAiConsentModal> has 0 critical/serious/moderate violations', async ({ page }) => {
         await page.emulateMedia({ colorScheme: 'light' })
         await page.goto('/quick-scan')
 
@@ -187,11 +192,11 @@ test.describe('Accessibility (axe-core WCAG 2.2 AA)', () => {
         const dialog = page.getByRole('dialog', { name: /External AI Processing Consent/i })
         await expect(dialog).toBeVisible()
 
-        await assertNoCriticalOrSeriousViolations(page, 'open <OcrAiConsentModal> (light)')
+        await assertNoBlockingViolations(page, 'open <OcrAiConsentModal> (light)')
     })
 
     for (const route of ROUTES) {
-        test(`${route.label} (${route.path}) has 0 critical/serious violations in dark mode`, async ({ page }) => {
+        test(`${route.label} (${route.path}) has 0 critical/serious/moderate violations in dark mode`, async ({ page }) => {
             await page.emulateMedia({ colorScheme: 'dark' })
             await page.goto(route.path)
             await page.waitForLoadState('networkidle')
@@ -199,11 +204,11 @@ test.describe('Accessibility (axe-core WCAG 2.2 AA)', () => {
 
             await ensureDarkMode(page)
 
-            await assertNoCriticalOrSeriousViolations(page, `${route.path} (dark)`)
+            await assertNoBlockingViolations(page, `${route.path} (dark)`)
         })
     }
 
-    test('expanded <OcrTemplateMatchBanner> has 0 critical/serious violations in dark mode', async ({ page }) => {
+    test('expanded <OcrTemplateMatchBanner> has 0 critical/serious/moderate violations in dark mode', async ({ page }) => {
         await page.emulateMedia({ colorScheme: 'dark' })
         await page.goto('/vault')
         await page.waitForLoadState('networkidle')
@@ -227,6 +232,110 @@ test.describe('Accessibility (axe-core WCAG 2.2 AA)', () => {
         await scoreDetailsBtn.click()
         await expect(scoreDetailsBtn).toHaveAttribute('aria-expanded', 'true')
 
-        await assertNoCriticalOrSeriousViolations(page, 'expanded <OcrTemplateMatchBanner> (dark)')
+        await assertNoBlockingViolations(page, 'expanded <OcrTemplateMatchBanner> (dark)')
+    })
+
+    test('OcrQuickFillButton dialog has 0 critical/serious/moderate violations in dark mode', async ({ page }) => {
+        await page.emulateMedia({ colorScheme: 'dark' })
+        await page.goto('/quick-scan')
+        await page.waitForLoadState('networkidle')
+        await expect(page.getByRole('heading', { level: 1 })).toBeVisible()
+
+        await ensureDarkMode(page)
+
+        const schemaPromise = page.waitForResponse(
+            (response) =>
+                response.url().includes('/ocr/targets/contact/schema') &&
+                response.request().method() === 'GET',
+        )
+        await page.getByRole('button', { name: 'Scan to fill contact' }).click()
+        await schemaPromise
+
+        await expect(page.getByRole('dialog', { name: 'Scan to fill contact' })).toBeVisible()
+        await assertNoBlockingViolations(page, 'OcrQuickFillButton dialog (dark)')
+    })
+
+    test('Records detail drawer has 0 critical/serious/moderate violations in dark mode', async ({ page }) => {
+        await page.emulateMedia({ colorScheme: 'dark' })
+        await page.goto('/records')
+        await page.waitForLoadState('networkidle')
+        await expect(page.getByRole('heading', { level: 1 })).toBeVisible()
+
+        await ensureDarkMode(page)
+
+        const detailPromise = page.waitForResponse(
+            (response) =>
+                response.url().includes('/records/') &&
+                response.request().method() === 'GET',
+        )
+        await page.getByRole('button', { name: /^Inspect invoice/i }).first().click()
+        await detailPromise
+
+        await expect(page.getByRole('dialog')).toBeVisible()
+        await assertNoBlockingViolations(page, 'Records detail drawer (dark)')
+    })
+
+    test('OcrQuickFillButton traps Shift+Tab on open and restores focus on Escape', async ({ page }) => {
+        await page.emulateMedia({ colorScheme: 'light' })
+        await page.goto('/quick-scan')
+        await page.waitForLoadState('networkidle')
+
+        const trigger = page.getByRole('button', { name: 'Scan to fill contact' })
+        const schemaPromise = page.waitForResponse(
+            (response) =>
+                response.url().includes('/ocr/targets/contact/schema') &&
+                response.request().method() === 'GET',
+        )
+        await trigger.click()
+        await schemaPromise
+
+        const dialog = page.getByRole('dialog', { name: 'Scan to fill contact' })
+        await expect(dialog).toBeVisible()
+        await expect(dialog).toBeFocused()
+
+        await page.keyboard.press('Shift+Tab')
+        await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeFocused()
+
+        await page.keyboard.press('Escape')
+        await expect(dialog).not.toBeVisible()
+        await expect(trigger).toBeFocused()
+    })
+
+    test('Records detail drawer closes on Escape and restores focus', async ({ page }) => {
+        await page.emulateMedia({ colorScheme: 'light' })
+        await page.goto('/records')
+        await page.waitForLoadState('networkidle')
+
+        const inspectButton = page.getByRole('button', { name: /^Inspect invoice/i }).first()
+        const detailPromise = page.waitForResponse(
+            (response) =>
+                response.url().includes('/records/') &&
+                response.request().method() === 'GET',
+        )
+        await inspectButton.click()
+        await detailPromise
+
+        const dialog = page.getByRole('dialog')
+        await expect(dialog).toBeVisible()
+
+        await page.keyboard.press('Escape')
+        await expect(dialog).not.toBeVisible()
+        await expect(inspectButton).toBeFocused()
+    })
+
+    test('GuidedTour modal closes cleanly on Escape and restores focus', async ({ page }) => {
+        await page.emulateMedia({ colorScheme: 'light' })
+        await page.goto('/quick-scan')
+        await page.waitForLoadState('networkidle')
+
+        const tourTrigger = page.getByRole('button', { name: 'Guided tour' })
+        await tourTrigger.click()
+
+        const dialog = page.getByRole('dialog', { name: 'Local-first OCR' })
+        await expect(dialog).toBeVisible()
+
+        await page.keyboard.press('Escape')
+        await expect(dialog).not.toBeVisible()
+        await expect(tourTrigger).toBeFocused()
     })
 })
