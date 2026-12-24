@@ -101,7 +101,7 @@ it('enforces repository hygiene and zero domain-leakage invariants', function ()
     $forbiddenPattern = '/\b(Invoice|InvoiceItem|Receipt|Vendor|Recipe|Address)\b/';
     $violations = [];
 
-    foreach (['src', 'config', 'routes', 'resources'] as $directory) {
+    foreach (['src', 'config', 'routes', 'resources', 'database', 'stubs'] as $directory) {
         $dirPath = $root.DIRECTORY_SEPARATOR.$directory;
 
         if (! is_dir($dirPath)) {

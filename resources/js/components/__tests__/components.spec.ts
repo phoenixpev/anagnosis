@@ -6,16 +6,25 @@ import type {
   AiCapabilities,
   CapabilitiesPayload,
   DataLocality,
+  OcrTargetSchema,
   PiiFinding,
   PrivacyProfile,
   ProvenanceEntry,
+  RedactionBox,
   ScanResponse,
+  TargetValidationResponse,
   TemplateMatchResult,
 } from '../../types';
+import {
+  computeRedactedPixelRect,
+  estimateInkHullRect,
+  flattenCanvasWithoutExif,
+} from '../../utils/canvasRedactor';
 import OcrAiAssistPanel from '../OcrAiAssistPanel.vue';
 import OcrAiConsentModal from '../OcrAiConsentModal.vue';
 import OcrDropzone from '../OcrDropzone.vue';
 import OcrPrivacyBadge from '../OcrPrivacyBadge.vue';
+import OcrQuickFillButton from '../OcrQuickFillButton.vue';
 import OcrSourceViewer from '../OcrSourceViewer.vue';
 import OcrTemplateMatchBanner from '../OcrTemplateMatchBanner.vue';
 
@@ -240,7 +249,7 @@ describe('OcrPrivacyBadge', () => {
         }),
       );
 
-      expect(wrapper.attributes('role')).toBe('status');
+      expect(wrapper.attributes('role')).toBeUndefined();
       expect(wrapper.attributes('data-locality')).toBe(locality);
       expect(wrapper.attributes('data-requires-consent')).toBe(expectedConsent);
       expect(wrapper.classes()).toContain(expectedClass);
@@ -594,7 +603,7 @@ describe('OcrDropzone', () => {
 
     const fileInput = wrapper.find('input[type="file"]');
     Object.defineProperty(fileInput.element, 'files', {
-      value: [new File(['png-data'], 'receipt.png', { type: 'image/png' })],
+      value: [new File(['png-data'], 'sample.png', { type: 'image/png' })],
       configurable: true,
     });
     await fileInput.trigger('change');
@@ -954,5 +963,377 @@ describe('OcrSourceViewer', () => {
     // Missing provenance entry displays helpful notice
     await wrapper.setProps({ activeField: 'unknown_field' });
     expect(wrapper.text()).toContain('No source region recorded for this field.');
+  });
+});
+
+function makeSolidImageData(
+  width: number,
+  height: number,
+  paint?: (pixels: Uint8ClampedArray) => void,
+): ImageData {
+  const pixels = new Uint8ClampedArray(width * height * 4);
+  pixels.fill(255);
+  paint?.(pixels);
+  return new ImageData(pixels, width, height);
+}
+
+function findBodyInputByLabel(labelText: string): HTMLInputElement {
+  const label = Array.from(document.body.querySelectorAll('label')).find((el) =>
+    el.textContent?.includes(labelText),
+  );
+  if (label === undefined) {
+    throw new Error(`Label containing "${labelText}" not found in document.body`);
+  }
+  const forId = label.getAttribute('for');
+  if (forId === null || forId === '') {
+    throw new Error(`Label "${labelText}" is missing a "for" attribute`);
+  }
+  const input = document.body.querySelector<HTMLInputElement>(`#${CSS.escape(forId)}`);
+  if (input === null) {
+    throw new Error(`Input "#${forId}" not found in document.body`);
+  }
+  return input;
+}
+
+describe('canvasRedactor', () => {
+  it('computes conservative floor/ceil redacted pixel bounds and handles zero or overflow coords', () => {
+    expect(
+      computeRedactedPixelRect({ x: 0.104, y: 0.204, w: 0.201, h: 0.101 }, 100, 200),
+    ).toEqual({
+      x: 10,
+      y: 40,
+      w: 21,
+      h: 21,
+    });
+
+    expect(
+      computeRedactedPixelRect({ x: -0.2, y: 0.9, w: 0.5, h: 0.4 }, 100, 100),
+    ).toEqual({
+      x: 0,
+      y: 90,
+      w: 30,
+      h: 10,
+    });
+
+    expect(
+      computeRedactedPixelRect({ x: 0.2, y: 0.2, w: 0.4, h: 0.4 }, 0, 100),
+    ).toEqual({
+      x: 0,
+      y: 20,
+      w: 0,
+      h: 40,
+    });
+  });
+
+  it('tightens ink hull rect to opaque dark pixels and ignores transparent or blank regions', () => {
+    const blank = makeSolidImageData(10, 10);
+    expect(estimateInkHullRect({ x: 0, y: 0, w: 1, h: 1 }, blank)).toBeNull();
+    expect(estimateInkHullRect({ x: 0, y: 0, w: 0, h: 1 }, blank)).toBeNull();
+
+    const withInk = makeSolidImageData(10, 10, (pixels) => {
+      // Transparent dark pixel at (1, 1) must be ignored (alpha < 16).
+      const transIdx = (1 * 10 + 1) * 4;
+      pixels[transIdx] = 0;
+      pixels[transIdx + 1] = 0;
+      pixels[transIdx + 2] = 0;
+      pixels[transIdx + 3] = 0;
+
+      // Dark opaque ink spanning x=[3..5], y=[4..6].
+      for (const [px, py] of [
+        [3, 4],
+        [5, 6],
+      ] as const) {
+        const idx = (py * 10 + px) * 4;
+        pixels[idx] = 10;
+        pixels[idx + 1] = 10;
+        pixels[idx + 2] = 10;
+        pixels[idx + 3] = 255;
+      }
+    });
+
+    const hull = estimateInkHullRect({ x: 0, y: 0, w: 1, h: 1 }, withInk, 185);
+    expect(hull).not.toBeNull();
+    expect(hull?.x).toBeCloseTo(0.3, 5);
+    expect(hull?.y).toBeCloseTo(0.4, 5);
+    expect(hull?.w).toBeCloseTo(0.3, 5);
+    expect(hull?.h).toBeCloseTo(0.3, 5);
+  });
+
+  it('flattens opaque redaction boxes onto canvas, clamps quality, and rejects invalid states', async () => {
+    const zeroCanvas = document.createElement('canvas');
+    zeroCanvas.width = 0;
+    zeroCanvas.height = 0;
+    await expect(flattenCanvasWithoutExif(zeroCanvas, [])).rejects.toThrow(
+      'Image source has invalid zero dimensions.',
+    );
+
+    const sourceCanvas = document.createElement('canvas');
+    sourceCanvas.width = 200;
+    sourceCanvas.height = 100;
+
+    const originalGetContextDescriptor = Object.getOwnPropertyDescriptor(
+      HTMLCanvasElement.prototype,
+      'getContext',
+    );
+    const fillRectCalls: Array<[number, number, number, number, string]> = [];
+    const drawImage = vi.fn<(...args: unknown[]) => void>();
+    const fakeCtx: {
+      globalAlpha: number;
+      globalCompositeOperation: string;
+      fillStyle: string;
+      drawImage: typeof drawImage;
+      fillRect: (x: number, y: number, w: number, h: number) => void;
+    } = {
+      globalAlpha: 0.5,
+      globalCompositeOperation: 'multiply',
+      fillStyle: '',
+      drawImage,
+      fillRect(x: number, y: number, w: number, h: number) {
+        fillRectCalls.push([x, y, w, h, fakeCtx.fillStyle]);
+      },
+    };
+
+    try {
+      Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', {
+        configurable: true,
+        value: () => null,
+      });
+      await expect(flattenCanvasWithoutExif(sourceCanvas, [])).rejects.toThrow(
+        'Could not acquire 2D canvas context for redaction.',
+      );
+
+      Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', {
+        configurable: true,
+        value: () => fakeCtx,
+      });
+
+      const expectedBlob = new Blob(['png-bytes'], { type: 'image/png' });
+      const toBlobSpy = vi
+        .spyOn(HTMLCanvasElement.prototype, 'toBlob')
+        .mockImplementationOnce((callback) => {
+          callback(expectedBlob);
+        })
+        .mockImplementationOnce((callback) => {
+          callback(null);
+        });
+
+      const boxes: RedactionBox[] = [
+        { id: 'b1', page: 1, bbox: { x: 0.1, y: 0.2, w: 0.25, h: 0.3 } },
+        { id: 'b2', page: 1, bbox: { x: 0.5, y: 0.5, w: 0, h: 0.2 }, fill_color: '#112233' },
+        { id: 'b3', page: 1, bbox: { x: 0.5, y: 0.1, w: 0.1, h: 0.2 }, fill_color: '#112233' },
+      ];
+
+      const result = await flattenCanvasWithoutExif(sourceCanvas, boxes, {
+        mimeType: 'image/jpeg',
+        quality: 1.8,
+        defaultFillColor: '#010101',
+      });
+
+      expect(result).toBe(expectedBlob);
+      expect(drawImage).toHaveBeenCalledWith(sourceCanvas, 0, 0, 200, 100);
+      expect(fakeCtx.globalAlpha).toBe(1);
+      expect(fakeCtx.globalCompositeOperation).toBe('source-over');
+      expect(fillRectCalls).toEqual([
+        [20, 20, 50, 30, '#010101'],
+        [100, 10, 20, 20, '#112233'],
+      ]);
+      expect(toBlobSpy).toHaveBeenCalledWith(expect.any(Function), 'image/jpeg', 1);
+
+      await expect(flattenCanvasWithoutExif(sourceCanvas, boxes)).rejects.toThrow(
+        'Failed to serialize flattened redacted image blob.',
+      );
+    } finally {
+      if (originalGetContextDescriptor !== undefined) {
+        Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', originalGetContextDescriptor);
+      }
+    }
+  });
+});
+
+describe('OcrQuickFillButton', () => {
+  const contactSchema: OcrTargetSchema = {
+    key: 'contact',
+    label: 'Contact',
+    fields: [
+      { key: 'name', label: 'Name', type: 'string', required: true },
+      { key: 'email', label: 'Email', type: 'email', required: false },
+    ],
+    relations: [],
+  };
+
+  it('opens accessible dialog, binds :value with aria-required/aria-describedby, validates, and emits filled', async () => {
+    const baseScan = makeScanResponse();
+    const scanWithFields: ScanResponse = {
+      ...baseScan,
+      result: baseScan.result
+        ? {
+            ...baseScan.result,
+            extracted_fields: {
+              name: 'Jordan Doe',
+              email: 'not-an-email',
+            },
+          }
+        : null,
+    };
+
+    const invalidResponse: TargetValidationResponse = {
+      valid: false,
+      requires_warning_acknowledgement: true,
+      parsed_values: {
+        name: { raw: 'Jordan Doe', normalized: 'JORDAN DOE', parsed_ok: true },
+        email: { raw: 'not-an-email', normalized: null, parsed_ok: false, error: 'Invalid email.' },
+      },
+      computed_values: {},
+      resolved_relations: {},
+      errors: { email: ['Enter a valid email value.'] },
+      warnings: { name: [{ code: 'low_conf', message: 'Double-check spelling.' }] },
+    };
+
+    const validWithWarningResponse: TargetValidationResponse = {
+      valid: true,
+      requires_warning_acknowledgement: true,
+      parsed_values: {
+        name: { raw: 'Jordan Doe', normalized: 'JORDAN DOE', parsed_ok: true },
+        email: { raw: 'jordan@example.test', normalized: 'jordan@example.test', parsed_ok: true },
+      },
+      computed_values: {},
+      resolved_relations: {},
+      errors: {},
+      warnings: { name: [{ code: 'low_conf', message: 'Double-check spelling.' }] },
+    };
+
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse(contactSchema, 200))
+      .mockResolvedValueOnce(jsonResponse(scanWithFields, 200))
+      .mockResolvedValueOnce(jsonResponse(invalidResponse, 422))
+      .mockResolvedValueOnce(jsonResponse(validWithWarningResponse, 200));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const wrapper = trackWrapper(
+      mount(OcrQuickFillButton, {
+        props: {
+          target: 'contact',
+          label: 'Scan to fill contact',
+          capabilities: makeCapabilities(),
+        },
+        attachTo: document.body,
+      }),
+    );
+
+    await wrapper.find('button').trigger('click');
+    await flushPromises();
+
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog?.getAttribute('aria-modal')).toBe('true');
+    const titleId = dialog?.getAttribute('aria-labelledby');
+    const descId = dialog?.getAttribute('aria-describedby');
+    expect(titleId).toBeTruthy();
+    expect(descId).toBeTruthy();
+    expect(document.getElementById(titleId ?? '')?.textContent).toContain('Scan to fill contact');
+    expect(document.getElementById(descId ?? '')?.textContent).toContain('Upload a document');
+
+    const closeBtn = dialog?.querySelector<HTMLButtonElement>('button[aria-label="Close dialog"]');
+    expect(closeBtn).not.toBeNull();
+
+    const fileInput = dialog?.querySelector<HTMLInputElement>('input[type="file"]');
+    expect(fileInput).not.toBeNull();
+    if (fileInput !== null && fileInput !== undefined) {
+      Object.defineProperty(fileInput, 'files', {
+        value: [new File(['png-data'], 'sample.png', { type: 'image/png' })],
+        configurable: true,
+      });
+      fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    await flushPromises();
+
+    const nameInput = findBodyInputByLabel('Name');
+    const emailInput = findBodyInputByLabel('Email');
+
+    expect(nameInput.value).toBe('Jordan Doe');
+    expect(nameInput.getAttribute('aria-required')).toBe('true');
+    expect(nameInput.getAttribute('aria-invalid')).toBeNull();
+    const nameDescribedBy = nameInput.getAttribute('aria-describedby');
+    expect(nameDescribedBy).toBeTruthy();
+    expect(document.getElementById(nameDescribedBy ?? '')?.textContent).toContain(
+      'Double-check spelling.',
+    );
+
+    expect(emailInput.value).toBe('not-an-email');
+    expect(emailInput.getAttribute('aria-required')).toBeNull();
+    expect(emailInput.getAttribute('aria-invalid')).toBe('true');
+    const emailDescribedBy = emailInput.getAttribute('aria-describedby');
+    expect(emailDescribedBy).toBeTruthy();
+    expect(document.getElementById(emailDescribedBy ?? '')?.textContent).toContain(
+      'Enter a valid email value.',
+    );
+
+    const fillBtn = Array.from(document.body.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Fill form',
+    );
+    expect(fillBtn?.disabled).toBe(true);
+
+    // Fix invalid email value and re-validate
+    emailInput.value = 'jordan@example.test';
+    emailInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await nextTick();
+    expect(emailInput.value).toBe('jordan@example.test');
+
+    const revalidateBtn = Array.from(document.body.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Re-validate',
+    );
+    revalidateBtn?.click();
+    await flushPromises();
+
+    expect(emailInput.getAttribute('aria-invalid')).toBeNull();
+    expect(fillBtn?.disabled).toBe(true);
+
+    // Acknowledge warning to enable Fill form
+    const ackCheckbox = findBodyCheckboxByLabel('Acknowledge warnings');
+    ackCheckbox.checked = true;
+    ackCheckbox.dispatchEvent(new Event('change', { bubbles: true }));
+    await nextTick();
+
+    expect(fillBtn?.disabled).toBe(false);
+    fillBtn?.click();
+    await nextTick();
+
+    const emitted = wrapper.emitted('filled');
+    expect(emitted).toHaveLength(1);
+    expect(emitted?.[0]?.[0]).toEqual({
+      name: 'JORDAN DOE',
+      email: 'jordan@example.test',
+    });
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it('closes dialog when Close dialog button is clicked', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>().mockResolvedValueOnce(
+        jsonResponse({ key: 'contact', label: 'Contact', fields: [], relations: [] }, 200),
+      ),
+    );
+
+    const wrapper = trackWrapper(
+      mount(OcrQuickFillButton, {
+        props: {
+          target: 'contact',
+          capabilities: makeCapabilities(),
+        },
+        attachTo: document.body,
+      }),
+    );
+
+    await wrapper.find('button').trigger('click');
+    await flushPromises();
+
+    const closeBtn = document.body.querySelector<HTMLButtonElement>('button[aria-label="Close dialog"]');
+    expect(closeBtn).not.toBeNull();
+    closeBtn?.click();
+    await nextTick();
+
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
   });
 });

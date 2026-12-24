@@ -6,14 +6,17 @@ use Illuminate\Foundation\Auth\User;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Facades\URL;
 use Phoenixpev\Anagnosis\Contracts\AntivirusScanner;
 use Phoenixpev\Anagnosis\Data\OcrDocumentInput;
 use Phoenixpev\Anagnosis\Data\OcrOptions;
 use Phoenixpev\Anagnosis\Data\OcrResult;
+use Phoenixpev\Anagnosis\Data\OcrTemplateData;
 use Phoenixpev\Anagnosis\Data\TemplateMatchResult;
 use Phoenixpev\Anagnosis\Exceptions\SecurityViolationException;
 use Phoenixpev\Anagnosis\OcrManager;
 use Phoenixpev\Anagnosis\Pdf\PurePhpPdfInspector;
+use Phoenixpev\Anagnosis\Templates\DatabaseTemplateStore;
 use Phoenixpev\Anagnosis\Testing\OcrFake;
 use Phoenixpev\Anagnosis\Testing\OcrTestDocument;
 
@@ -405,4 +408,103 @@ it('runs ocr:install --components with import rewriting, ocr:doctor, ocr:prune, 
 
         File::deleteDirectory($tempRoot);
     }
+});
+
+it('returns 404 when PreviewController variant=redacted or preprocessed is missing instead of falling back to original', function (): void {
+    Storage::fake('local');
+    $owner = makeSecurityUser(21);
+    $doc = OcrTestDocument::make(320, 240)->heading('PREVIEW VARIANT CHECK');
+
+    try {
+        $scanResponse = $this->actingAs($owner)
+            ->post('/ocr/scans', ['file' => $doc->toUploadedFile('variant-check.png', 'png'), 'driver' => 'fixture'], ['Accept' => 'application/json'])
+            ->assertOk();
+
+        $scanId = (string) $scanResponse->json('scan_id');
+        $originalUrl = (string) $scanResponse->json('preview_urls.1');
+
+        // Confirm original preview exists and serves 200.
+        $this->actingAs($owner)->get($originalUrl)->assertOk();
+
+        // Missing redacted variant must return 404 redaction_not_found, never the original image.
+        $missingRedactedUrl = URL::temporarySignedRoute(
+            'ocr.scans.page.preview',
+            now()->addMinutes(15),
+            ['scan' => $scanId, 'page' => 1, 'variant' => 'redacted'],
+        );
+        $this->actingAs($owner)
+            ->get($missingRedactedUrl)
+            ->assertNotFound()
+            ->assertJsonPath('code', 'redaction_not_found');
+
+        // Missing preprocessed variant must return 404 preview_not_found.
+        $missingPreprocessedUrl = URL::temporarySignedRoute(
+            'ocr.scans.page.preview',
+            now()->addMinutes(15),
+            ['scan' => $scanId, 'page' => 1, 'variant' => 'preprocessed'],
+        );
+        $this->actingAs($owner)
+            ->get($missingPreprocessedUrl)
+            ->assertNotFound()
+            ->assertJsonPath('code', 'preview_not_found');
+
+        // Unknown variant must also return 404 preview_not_found.
+        $unknownVariantUrl = URL::temporarySignedRoute(
+            'ocr.scans.page.preview',
+            now()->addMinutes(15),
+            ['scan' => $scanId, 'page' => 1, 'variant' => 'thumbnail'],
+        );
+        $this->actingAs($owner)
+            ->get($unknownVariantUrl)
+            ->assertNotFound()
+            ->assertJsonPath('code', 'preview_not_found');
+    } finally {
+        $doc->cleanup();
+    }
+});
+
+it('forbids authenticated users from mutating or deleting global templates (HTTP 403)', function (): void {
+    $migration = require dirname(__DIR__, 2).'/database/migrations/2026_01_01_000001_create_ocr_templates_table.php';
+    $migration->up();
+
+    config()->set('ocr.templates.store', 'database');
+
+    $store = app(DatabaseTemplateStore::class);
+    $global = $store->save(new OcrTemplateData(
+        id: null,
+        slug: 'global-shared-layout',
+        name: 'Global Shared Layout',
+        definition: ['zones' => []],
+    ), null);
+
+    expect($global->ownerScopeKey)->toBe('global');
+
+    $user = makeSecurityUser(33);
+
+    // Read-only fallback access succeeds.
+    $this->actingAs($user)
+        ->getJson('/ocr/templates/global-shared-layout')
+        ->assertOk()
+        ->assertJsonPath('slug', 'global-shared-layout');
+
+    // Update attempt returns 403 forbidden.
+    $this->actingAs($user)
+        ->putJson('/ocr/templates/global-shared-layout', [
+            'name' => 'Tampered Global Layout',
+            'definition' => ['zones' => []],
+        ])
+        ->assertForbidden()
+        ->assertJsonPath('code', 'forbidden');
+
+    // Delete attempt returns 403 forbidden.
+    $this->actingAs($user)
+        ->deleteJson('/ocr/templates/global-shared-layout')
+        ->assertForbidden()
+        ->assertJsonPath('code', 'forbidden');
+
+    // Global template remains unchanged and active.
+    $reloaded = $store->find('global-shared-layout', null);
+    expect($reloaded)->not->toBeNull();
+    expect($reloaded?->name)->toBe('Global Shared Layout');
+    expect($reloaded?->version)->toBe($global->version);
 });

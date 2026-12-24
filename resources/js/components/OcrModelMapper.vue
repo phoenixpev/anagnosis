@@ -296,12 +296,12 @@ function isRelationCandidateSelected(
   kind: string,
   candidateId: string | number,
 ): boolean {
-  const raw = mapper.values.value[relKey];
+  const raw: unknown = mapper.values.value[relKey];
   if (kind === 'belongs_to') {
     if (typeof raw === 'object' && raw !== null && !Array.isArray(raw)) {
       return (raw as { id?: unknown }).id === candidateId;
     }
-    return raw === candidateId;
+    return (typeof raw === 'string' || typeof raw === 'number') && raw === candidateId;
   }
 
   if (kind === 'belongs_to_many' && Array.isArray(raw)) {
