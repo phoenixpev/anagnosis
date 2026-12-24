@@ -14,7 +14,7 @@ services:
     environment:
       APP_NAME: "${APP_NAME:-Anagnosis}"
       APP_ENV: "${APP_ENV:-local}"
-      APP_DEBUG: "${APP_DEBUG:-true}"
+      APP_DEBUG: "${APP_DEBUG:-false}"
       APP_KEY: "${APP_KEY:-}"
       APP_URL: "${APP_URL:-http://127.0.0.1:8000}"
       DB_CONNECTION: "${DB_CONNECTION:-sqlite}"
@@ -54,7 +54,7 @@ services:
     environment:
       APP_NAME: "${APP_NAME:-Anagnosis}"
       APP_ENV: "${APP_ENV:-local}"
-      APP_DEBUG: "${APP_DEBUG:-true}"
+      APP_DEBUG: "${APP_DEBUG:-false}"
       APP_KEY: "${APP_KEY:-}"
       DB_CONNECTION: "${DB_CONNECTION:-sqlite}"
       DB_DATABASE: "${DB_DATABASE:-/var/www/html/demo/database/database.sqlite}"
@@ -93,6 +93,8 @@ services:
       - "127.0.0.1:11434:11434"
     volumes:
       - ollama-data:/root/.ollama
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
     restart: unless-stopped

@@ -55,6 +55,17 @@ export default defineConfig({
         }),
         emitPackageCss(),
     ],
+    worker: {
+        format: 'es',
+        rollupOptions: {
+            external: [
+                /^tesseract\.js($|\/)/,
+                /^pdfjs-dist($|\/)/,
+                /^@inertiajs\//,
+                /^vue($|\/)/,
+            ],
+        },
+    },
     build: {
         outDir: 'dist',
         emptyOutDir: true,
