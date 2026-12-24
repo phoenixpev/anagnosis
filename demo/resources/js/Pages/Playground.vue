@@ -95,7 +95,7 @@ interface CapturedCameraSummary {
   selectedFrameIndex: number
 }
 
-const DEFAULT_TARGET_KEYS: readonly string[] = ['invoice', 'contact']
+const DEFAULT_TARGET_KEYS: readonly string[] = ['invoice', 'contact_quick_fill']
 
 function pickDefaultSampleId(): string {
   const list = demoState.value.samples
