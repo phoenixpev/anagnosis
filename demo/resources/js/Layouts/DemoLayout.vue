@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { Link, router, usePage } from '@inertiajs/vue3'
-import { OcrPrivacyBadge } from '@phoenixpev/anagnosis/components'
-import type { PrivacyProfile } from '@phoenixpev/anagnosis'
+import { OcrCommandPalette, OcrPrivacyBadge } from '@phoenixpev/anagnosis/components'
+import type { OcrCommandItem, PrivacyProfile } from '@phoenixpev/anagnosis'
 import {
   computed,
   nextTick,
@@ -93,6 +93,8 @@ const flash = computed(() => page.props.flash)
 const isDark = shallowRef(false)
 const mobileNavOpen = shallowRef(false)
 const tourOpen = shallowRef(false)
+const paletteOpen = shallowRef(false)
+const pendingTourOpen = shallowRef(false)
 const isUpdatingSettings = shallowRef(false)
 const confirmingReset = shallowRef(false)
 const isResetting = shallowRef(false)
@@ -177,6 +179,118 @@ const themeButtonClasses = computed(() =>
     ? 'border-teal-700 bg-teal-50 text-teal-950 hover:bg-teal-100 dark:border-teal-400 dark:bg-teal-950/70 dark:text-teal-100 dark:hover:bg-teal-900/70'
     : 'border-(--demo-control-border) bg-(--demo-surface) text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800',
 )
+
+const COMMAND_ROUTES: Readonly<Record<string, string>> = {
+  'nav-quick-scan': '/',
+  'nav-vault': '/vault',
+  'nav-importer': '/importer',
+  'nav-records': '/records',
+  'nav-batch': '/batch',
+  'nav-playground': '/playground',
+  'nav-audit-logs': '/audit-logs',
+}
+
+const commandItems = computed<OcrCommandItem[]>(() => [
+  {
+    id: 'nav-quick-scan',
+    label: 'Go to Quick scan',
+    description: 'Zero-DB scans & notes (/)',
+    category: 'Navigation',
+    keywords: ['home', 'quick', 'scan', 'receipt', '/'],
+  },
+  {
+    id: 'nav-vault',
+    label: 'Go to Vault',
+    description: 'Templates, packs & redaction (/vault)',
+    category: 'Navigation',
+    keywords: ['vault', 'templates', 'redaction', 'pdf'],
+  },
+  {
+    id: 'nav-importer',
+    label: 'Go to Importer',
+    description: 'Model mapping, triage & checks (/importer)',
+    category: 'Navigation',
+    keywords: ['importer', 'invoice', 'mapper', 'triage'],
+  },
+  {
+    id: 'nav-records',
+    label: 'Go to Records',
+    description: 'Committed provenance (/records)',
+    category: 'Navigation',
+    keywords: ['records', 'invoices', 'provenance'],
+  },
+  {
+    id: 'nav-batch',
+    label: 'Go to Batch',
+    description: 'Multi-file review queue (/batch)',
+    category: 'Navigation',
+    keywords: ['batch', 'queue', 'inbox', 'review'],
+  },
+  {
+    id: 'nav-playground',
+    label: 'Go to Playground',
+    description: 'Template match debugger & capabilities (/playground)',
+    category: 'Navigation',
+    keywords: ['playground', 'debugger', 'match', 'pipeline'],
+  },
+  {
+    id: 'nav-audit-logs',
+    label: 'Go to Audit logs',
+    description: 'Privacy & AI ledger (/audit-logs)',
+    category: 'Navigation',
+    keywords: ['audit', 'logs', 'privacy', 'ledger'],
+  },
+  {
+    id: 'action-toggle-theme',
+    label: isDark.value ? 'Switch to light theme' : 'Switch to dark theme',
+    description: 'Toggle light and dark color scheme',
+    category: 'Appearance',
+    keywords: ['theme', 'dark', 'light', 'mode'],
+  },
+  {
+    id: 'action-open-tour',
+    label: 'Open guided tour',
+    description: 'Step through local-first OCR workflows',
+    category: 'Help',
+    keywords: ['tour', 'guide', 'walkthrough', 'help'],
+  },
+])
+
+function openCommandPalette(): void {
+  if (mobileNavOpen.value) {
+    mobileNavOpen.value = false
+  }
+  paletteOpen.value = true
+}
+
+function handlePaletteClose(): void {
+  paletteOpen.value = false
+  if (pendingTourOpen.value) {
+    pendingTourOpen.value = false
+    void nextTick(() => {
+      tourOpen.value = true
+    })
+  }
+}
+
+function handleCommandExecute(commandId: string): void {
+  const targetRoute = COMMAND_ROUTES[commandId]
+  if (targetRoute !== undefined) {
+    pendingTourOpen.value = false
+    router.visit(targetRoute)
+    return
+  }
+
+  if (commandId === 'action-toggle-theme') {
+    toggleTheme()
+    return
+  }
+
+  if (commandId === 'action-open-tour') {
+    // Wait until the command palette closes and restores focus before opening the tour modal.
+    pendingTourOpen.value = true
+  }
+}
 
 function isNavActive(href: string): boolean {
   return currentPath.value === href
@@ -369,7 +483,7 @@ function restoreMobileBodyScroll(): void {
 }
 
 function handleKeydown(event: KeyboardEvent): void {
-  if (tourOpen.value) {
+  if (tourOpen.value || paletteOpen.value) {
     return
   }
 
@@ -459,6 +573,8 @@ onMounted(() => {
   }
   removeNavigateListener = router.on('navigate', () => {
     mobileNavOpen.value = false
+    paletteOpen.value = false
+    pendingTourOpen.value = false
     confirmingReset.value = false
   })
   removeSuccessListener = router.on('success', () => {
@@ -822,6 +938,23 @@ onUnmounted(() => {
             <div class="ml-auto flex flex-wrap items-center gap-2">
               <button
                 type="button"
+                aria-haspopup="dialog"
+                :aria-expanded="paletteOpen"
+                class="ocr-focus-ring inline-flex h-8 items-center gap-1.5 rounded-lg border border-(--demo-control-border) bg-(--demo-surface) px-2.5 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800"
+                @click="openCommandPalette"
+              >
+                <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="11" cy="11" r="8" />
+                  <path d="m21 21-4.3-4.3" />
+                </svg>
+                <span>Search commands</span>
+                <kbd class="hidden rounded border border-(--demo-control-border) bg-(--demo-surface-inset) px-1 py-0.5 font-mono text-[10px] leading-none text-slate-700 sm:inline-block dark:text-slate-200">
+                  ⌘K
+                </kbd>
+              </button>
+
+              <button
+                type="button"
                 :aria-pressed="isDark"
                 aria-label="Dark theme"
                 title="Dark theme"
@@ -949,6 +1082,14 @@ onUnmounted(() => {
         </div>
       </main>
     </div>
+
+    <!-- Global Command Palette (Cmd+K / Ctrl+K) -->
+    <OcrCommandPalette
+      v-model:open="paletteOpen"
+      :commands="commandItems"
+      @close="handlePaletteClose"
+      @execute="handleCommandExecute"
+    />
 
     <!-- Guided 6-Step Tour Modal -->
     <GuidedTour

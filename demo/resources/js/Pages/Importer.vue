@@ -12,6 +12,7 @@ import type {
   BoundingBox,
   CapabilitiesPayload,
   ExportFormat,
+  OcrFontFamily,
   OcrProfile,
   OcrTemplateZone,
   OcrWord,
@@ -19,10 +20,12 @@ import type {
   ScanResponse,
   TargetCommitResponse,
   TemplateMatchResult,
+  TriagePageItem,
 } from '@phoenixpev/anagnosis'
 import {
   OcrDropzone,
   OcrModelMapper,
+  OcrPageTriageBar,
   OcrPrivacyBadge,
   OcrResultSplitView,
   OcrTemplateMatchBanner,
@@ -76,6 +79,20 @@ const matchCleared = shallowRef(false)
 const activeFieldPath = shallowRef<string | null>(null)
 const activeFieldBbox = shallowRef<BoundingBox | null>(null)
 
+const lineStripMode = shallowRef(false)
+const readingFont = shallowRef<OcrFontFamily>('default')
+const showMinimap = shallowRef(false)
+const triageOrder = ref<number[]>([])
+const skippedPages = ref<number[]>([])
+const isReocringRegion = shallowRef(false)
+const reocrResultSummary = shallowRef<{
+  page: number
+  text: string
+  confidence: number
+  durationMs: number
+  driver: string
+} | null>(null)
+
 const commitToast = shallowRef<TargetCommitResponse | null>(null)
 const isUndoing = shallowRef(false)
 
@@ -91,10 +108,12 @@ const copiedHint = shallowRef(false)
 const copyAnnouncement = shallowRef('')
 
 const templateNameId = useId()
+const readingFontSelectId = useId()
 const templateNameInputRef = useTemplateRef<HTMLInputElement>('templateNameInputEl')
 const mapperRef = useTemplateRef<InstanceType<typeof OcrModelMapper>>('mapperEl')
 
 let sampleAbortController: AbortController | null = null
+let reocrAbortController: AbortController | null = null
 let revokeDownloadTimer: ReturnType<typeof setTimeout> | null = null
 let pendingDownloadUrl: string | null = null
 let copyResetTimer: ReturnType<typeof setTimeout> | null = null
@@ -131,6 +150,169 @@ const effectiveMatch = computed<TemplateMatchResult | null>(() => {
   }
   return activeScan.value?.result?.template_match ?? null
 })
+
+const triagePages = computed<TriagePageItem[]>(() => {
+  const scan = activeScan.value
+  const rawPages = scan?.result?.pages ?? []
+  if (scan === null || rawPages.length === 0) {
+    return []
+  }
+
+  const byNumber = new Map(rawPages.map((pg) => [pg.page_number, pg]))
+  const skippedSet = new Set(skippedPages.value)
+  const orderedNumbers =
+    triageOrder.value.length === rawPages.length
+      ? triageOrder.value
+      : rawPages.map((pg) => pg.page_number)
+
+  const items: TriagePageItem[] = []
+  for (const pageNum of orderedNumbers) {
+    const pg = byNumber.get(pageNum)
+    if (pg === undefined) {
+      continue
+    }
+    items.push({
+      page_number: pg.page_number,
+      label: `Page ${pg.page_number}`,
+      preview_url: scan.preview_urls[String(pg.page_number)] ?? null,
+      is_blank_candidate: pg.is_blank_candidate,
+      skipped: skippedSet.has(pg.page_number),
+      average_confidence: pg.average_confidence,
+      ink_coverage_ratio: pg.ink_coverage_ratio,
+      orientation_degrees: pg.orientation_degrees,
+    })
+  }
+  return items
+})
+
+function resetTriageForScan(scan: ScanResponse | null): void {
+  reocrAbortController?.abort()
+  reocrAbortController = null
+  isReocringRegion.value = false
+  reocrResultSummary.value = null
+  skippedPages.value = []
+  triageOrder.value = scan?.result?.pages.map((pg) => pg.page_number) ?? []
+}
+
+function handleTriageReorder(order: number[]): void {
+  triageOrder.value = [...order]
+  statusMessage.value = `Reordered pages: ${order.join(', ')}.`
+}
+
+function handleTriageSplit(afterPage: number): void {
+  statusMessage.value = `Marked split boundary after page ${afterPage}.`
+}
+
+function handleCollateDuplex(): void {
+  const current =
+    triageOrder.value.length > 0
+      ? [...triageOrder.value]
+      : (activeScan.value?.result?.pages.map((pg) => pg.page_number) ?? [])
+  if (current.length < 2) {
+    return
+  }
+  const mid = Math.ceil(current.length / 2)
+  const fronts = current.slice(0, mid)
+  const backs = current.slice(mid).reverse()
+  const collated: number[] = []
+  for (let i = 0; i < fronts.length; i += 1) {
+    const front = fronts[i]
+    if (front !== undefined) {
+      collated.push(front)
+    }
+    const back = backs[i]
+    if (back !== undefined) {
+      collated.push(back)
+    }
+  }
+  triageOrder.value = collated
+  statusMessage.value = `Collated duplex order: ${collated.join(', ')}.`
+}
+
+function handleToggleBlank(pageNumber: number): void {
+  if (skippedPages.value.includes(pageNumber)) {
+    skippedPages.value = skippedPages.value.filter((n) => n !== pageNumber)
+    statusMessage.value = `Included page ${pageNumber} in triage set.`
+  } else {
+    skippedPages.value = [...skippedPages.value, pageNumber]
+    statusMessage.value = `Marked page ${pageNumber} as skipped.`
+  }
+}
+
+async function handleReocrRegion(payload: { page: number; bbox: BoundingBox }): Promise<void> {
+  const scan = activeScan.value
+  if (scan === null) {
+    return
+  }
+
+  reocrAbortController?.abort()
+  const controller = new AbortController()
+  reocrAbortController = controller
+  const requestScanId = scan.scan_id
+
+  isReocringRegion.value = true
+  reocrResultSummary.value = null
+  localError.value = null
+  statusMessage.value = `Re-running OCR on selected region (page ${payload.page})...`
+
+  try {
+    const { data } = await ocrFetchJson<{
+      page: number
+      text: string
+      confidence: number
+      duration_ms: number
+      driver: string
+    }>(joinOcrUrl(DEFAULT_OCR_PREFIX, `/scans/${encodeURIComponent(requestScanId)}/reocr-region`), {
+      method: 'POST',
+      signal: controller.signal,
+      body: JSON.stringify({
+        page: payload.page,
+        bbox: payload.bbox,
+        driver: demoState.value.ocrDriver,
+        fixture_key: activeSampleId.value ?? undefined,
+      }),
+    })
+
+    if (controller.signal.aborted || activeScan.value?.scan_id !== requestScanId) {
+      return
+    }
+
+    reocrResultSummary.value = {
+      page: data.page,
+      text: data.text,
+      confidence: data.confidence,
+      durationMs: data.duration_ms,
+      driver: data.driver,
+    }
+    const snippet = data.text.trim()
+    statusMessage.value = snippet.length > 0
+      ? `Region re-OCR (${Math.round(data.confidence * 100)}%, ${Math.round(data.duration_ms)} ms): "${snippet.slice(0, 80)}"`
+      : `Region re-OCR returned empty text (${Math.round(data.duration_ms)} ms).`
+  } catch (cause) {
+    if (isAbortError(cause) || activeScan.value?.scan_id !== requestScanId) {
+      return
+    }
+    localError.value =
+      cause instanceof Error ? cause.message : 'Region re-OCR failed.'
+    statusMessage.value = null
+  } finally {
+    if (reocrAbortController === controller) {
+      reocrAbortController = null
+      isReocringRegion.value = false
+    }
+  }
+}
+
+function onReadingFontChange(event: Event): void {
+  const target = event.target
+  if (!(target instanceof HTMLSelectElement)) {
+    return
+  }
+  const value = target.value
+  if (value === 'default' || value === 'mono' || value === 'dyslexic') {
+    readingFont.value = value
+  }
+}
 
 watch(
   () => [demoState.value.ocrDriver, demoState.value.aiProvider] as const,
@@ -197,6 +379,7 @@ async function loadSample(sample: DemoSampleItem, templateId?: string): Promise<
     if (result !== null) {
       activeScan.value = result
       activePage.value = 1
+      resetTriageForScan(result)
       const matchName = result.result?.template_match?.applied_template_name
       statusMessage.value = matchName
         ? `Loaded "${sample.title}" and auto-applied template "${matchName}".`
@@ -229,6 +412,7 @@ function handleScanned(scan: ScanResponse): void {
   ocr.cancel()
   activeScan.value = scan
   activePage.value = 1
+  resetTriageForScan(scan)
   matchCleared.value = false
   activeFieldBbox.value = null
   commitToast.value = null
@@ -483,6 +667,8 @@ async function copyBadDateSample(): Promise<void> {
 onBeforeUnmount(() => {
   sampleAbortController?.abort()
   sampleAbortController = null
+  reocrAbortController?.abort()
+  reocrAbortController = null
   revokeDownloadUrl()
   if (copyResetTimer !== null) {
     clearTimeout(copyResetTimer)
@@ -774,17 +960,121 @@ onBeforeUnmount(() => {
       </div>
     </section>
 
+    <!-- Page Triage Bar (active for single or multi-page scans) -->
+    <OcrPageTriageBar
+      v-if="activeScan && triagePages.length > 0"
+      :pages="triagePages"
+      :active-page="activePage"
+      @select="activePage = $event"
+      @reorder="handleTriageReorder"
+      @split="handleTriageSplit"
+      @collate-duplex="handleCollateDuplex"
+      @toggle-blank="handleToggleBlank"
+    />
+
     <!-- Split Workspace: OCR Result Split View + Model Mapper -->
     <section aria-label="Invoice mapping split workspace" class="grid grid-cols-1 gap-5 xl:grid-cols-12">
-      <div class="min-w-0 xl:col-span-7">
+      <div class="flex min-w-0 flex-col gap-3 xl:col-span-7">
+        <!-- Viewer Display Controls -->
+        <div
+          role="group"
+          aria-label="Viewer display controls"
+          class="demo-workspace-surface flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5"
+        >
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              :aria-pressed="lineStripMode"
+              class="ocr-focus-ring rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors"
+              :class="
+                lineStripMode
+                  ? 'border-teal-700 bg-teal-50 text-teal-950 dark:border-teal-400 dark:bg-teal-950/60 dark:text-teal-100'
+                  : 'border-(--demo-control-border) bg-(--demo-surface) text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800'
+              "
+              @click="lineStripMode = !lineStripMode"
+            >
+              Line strip
+            </button>
+
+            <button
+              type="button"
+              :aria-pressed="showMinimap"
+              class="ocr-focus-ring rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors"
+              :class="
+                showMinimap
+                  ? 'border-teal-700 bg-teal-50 text-teal-950 dark:border-teal-400 dark:bg-teal-950/60 dark:text-teal-100'
+                  : 'border-(--demo-control-border) bg-(--demo-surface) text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800'
+              "
+              @click="showMinimap = !showMinimap"
+            >
+              Minimap
+            </button>
+          </div>
+
+          <div class="flex items-center gap-1.5">
+            <label
+              :for="readingFontSelectId"
+              class="text-xs font-medium text-slate-700 dark:text-slate-300"
+            >
+              Font
+            </label>
+            <select
+              :id="readingFontSelectId"
+              :value="readingFont"
+              class="demo-control-input px-2 py-1 text-xs font-medium"
+              @change="onReadingFontChange"
+            >
+              <option value="default">Default</option>
+              <option value="mono">Mono</option>
+              <option value="dyslexic">Dyslexic</option>
+            </select>
+          </div>
+        </div>
+
+        <div
+          v-if="reocrResultSummary"
+          role="status"
+          class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-teal-300 bg-teal-50 px-3.5 py-2 text-xs text-teal-950 dark:border-teal-700 dark:bg-teal-950/60 dark:text-teal-100"
+        >
+          <span class="min-w-0 truncate">
+            <strong>Region re-OCR (p{{ reocrResultSummary.page }}):</strong>
+            {{ reocrResultSummary.text.trim() || '(no text detected)' }}
+            <span class="ml-1 font-mono tabular-nums opacity-85">
+              {{ Math.round(reocrResultSummary.confidence * 100) }}% · {{ Math.round(reocrResultSummary.durationMs) }} ms · {{ reocrResultSummary.driver }}
+            </span>
+          </span>
+          <button
+            type="button"
+            class="ocr-focus-ring rounded border border-(--demo-control-border) bg-(--demo-surface) px-2 py-0.5 font-medium text-slate-800 dark:text-slate-100"
+            @click="reocrResultSummary = null"
+          >
+            Dismiss
+          </button>
+        </div>
+
+        <p
+          v-else-if="isReocringRegion"
+          role="status"
+          class="rounded-lg border border-(--demo-border) bg-(--demo-surface-inset) px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200"
+        >
+          Running region re-OCR...
+        </p>
+
         <OcrResultSplitView
           :scan="activeScan"
           :editable="true"
           :show-heatmap="true"
           :active-page="activePage"
           :active-field-bbox="activeFieldBbox"
+          :line-strip-mode="lineStripMode"
+          :font-family="readingFont"
+          :show-minimap="showMinimap"
           @update:active-page="activePage = $event"
+          @update:line-strip-mode="lineStripMode = $event"
+          @update:font-family="readingFont = $event"
+          @update:show-minimap="showMinimap = $event"
           @word-click="handleWordClick"
+          @reocr-region="handleReocrRegion"
           @save-as-template="handleSaveAsTemplateFromSplit"
           @export="handleExport"
         />
@@ -795,6 +1085,7 @@ onBeforeUnmount(() => {
           ref="mapperEl"
           :scan="activeScan"
           :target-key="targetKey"
+          :autosave="true"
           @committed="handleCommitted"
           @undone="handleUndone"
           @save-as-template="handleSaveAsTemplateFromMapper"

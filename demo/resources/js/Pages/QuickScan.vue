@@ -5,13 +5,16 @@ import {
   isAbortError,
   joinOcrUrl,
   ocrFetch,
+  ocrFetchJson,
   useOcr,
 } from '@phoenixpev/anagnosis'
 import type {
   CapabilitiesPayload,
+  DiffHunk,
   ExportFormat,
   OcrProfile,
   ProvenanceEntry,
+  SavedPrompt,
   ScanResponse,
 } from '@phoenixpev/anagnosis'
 import {
@@ -88,6 +91,8 @@ const quickFillProvenance = ref<Record<string, ProvenanceEntry>>({})
 const quickFillNotice = shallowRef<string | null>(null)
 const pdfPassword = shallowRef('')
 const samplePasswordError = shallowRef<string | null>(null)
+const savedPrompts = ref<SavedPrompt[]>([])
+const aiDiffHunks = shallowRef<readonly DiffHunk[]>([])
 
 const samplePasswordInputId = useId()
 const samplePasswordErrorId = useId()
@@ -230,7 +235,39 @@ watch(
     if (nextId !== undefined) {
       activePage.value = 1
     }
+    aiDiffHunks.value = []
   },
+)
+
+watch(
+  isAiPanelVisible,
+  (visible, _prev, onCleanup) => {
+    if (!visible) {
+      savedPrompts.value = []
+      return
+    }
+
+    const controller = new AbortController()
+    let active = true
+    onCleanup(() => {
+      active = false
+      controller.abort()
+    })
+
+    void ocrFetchJson<{ data?: SavedPrompt[] }>(
+      joinOcrUrl(DEFAULT_OCR_PREFIX, '/ai/prompts'),
+      { method: 'GET', signal: controller.signal },
+    )
+      .then(({ data }) => {
+        if (active && Array.isArray(data.data)) {
+          savedPrompts.value = data.data
+        }
+      })
+      .catch(() => {
+        // Tier 1 zero-DB mode may not have ocr_saved_prompts migrated.
+      })
+  },
+  { immediate: true },
 )
 
 watch(
@@ -972,6 +1009,8 @@ onBeforeUnmount(() => {
         :ocr-text="activeScan?.result?.text ?? ''"
         :pii-findings="activeScan?.pii_findings ?? []"
         :capabilities="ocrCapabilities?.ai ?? null"
+        :saved-prompts="savedPrompts"
+        :diff-hunks="aiDiffHunks"
         :active-page="activePage"
         @apply-text="handleTextUpdate"
         @open-redaction="handleOpenRedaction"
