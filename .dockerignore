@@ -1,0 +1,29 @@
+# Version control
+.git
+
+# Environment files and local secrets (keep example templates)
+**/.env
+**/.env.*
+!**/.env.example
+
+# Dependencies (installed inside Docker build stages)
+**/vendor/
+**/node_modules/
+
+# Local SQLite databases and journals
+**/*.sqlite*
+
+# Runtime storage and compiled caches
+demo/storage/**
+demo/bootstrap/cache/*.php
+
+# Test artifacts and caches
+demo/test-results/
+demo/playwright-report/
+.phpunit.cache/
+demo/.phpunit.cache/
+
+# Build outputs (emitted by the frontend-build stage)
+dist/
+demo/public/build/
+build/
