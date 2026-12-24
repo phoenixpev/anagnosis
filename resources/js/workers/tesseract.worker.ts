@@ -226,12 +226,27 @@ async function resolveCachedLanguages(
   };
 }
 
+function isImageDataValue(value: ArrayBuffer | Blob | ImageData): value is ImageData {
+  if (typeof ImageData !== 'undefined' && value instanceof ImageData) {
+    return true;
+  }
+
+  return (
+    !(value instanceof ArrayBuffer) &&
+    (typeof Blob === 'undefined' || !(value instanceof Blob))
+  );
+}
+
+function hasDestroyMethod(value: object): value is { destroy: () => unknown } {
+  return 'destroy' in value && typeof value.destroy === 'function';
+}
+
 function toImageLike(
   image: ArrayBuffer | Blob | ImageData,
   widthPx?: number,
   heightPx?: number,
 ): { imageLike: TesseractTypes.ImageLike; width: number; height: number } {
-  if (typeof ImageData !== 'undefined' && image instanceof ImageData) {
+  if (isImageDataValue(image)) {
     if (typeof OffscreenCanvas !== 'undefined') {
       const canvas = new OffscreenCanvas(image.width, image.height);
       const ctx = canvas.getContext('2d');
@@ -264,7 +279,7 @@ async function resolveImageDimensions(
   hintWidth?: number,
   hintHeight?: number,
 ): Promise<{ width: number; height: number }> {
-  if (typeof ImageData !== 'undefined' && image instanceof ImageData) {
+  if (isImageDataValue(image)) {
     return { width: image.width, height: image.height };
   }
 
@@ -627,7 +642,9 @@ if (workerScope !== null) {
           page.cleanup();
         }
       } finally {
-        await pdfDoc.destroy();
+        if (hasDestroyMethod(pdfDoc)) {
+          await pdfDoc.destroy();
+        }
       }
     } catch (error) {
       if (cancelledIds.has(request.request_id)) {
