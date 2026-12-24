@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, shallowRef, useId, watch } from 'vue';
+import { computed, nextTick, onMounted, shallowRef, useId, useTemplateRef, watch } from 'vue';
 import { useOcrBatchInbox } from '../composables/useOcrBatchInbox';
 import type {
   OcrBatchSummary,
@@ -51,8 +51,25 @@ const inbox = useOcrBatchInbox(computed(() => batchId), {
 
 const noteFieldInput = shallowRef<string>('general');
 const noteTextInput = shallowRef<string>('');
+const tablistRef = useTemplateRef<HTMLDivElement>('tablist');
 
 const activeItem = computed(() => inbox.activeExtraction.value);
+
+const activeTab = computed<OcrExtractionItem | null>(() => {
+  const activeId = inbox.activeExtractionId.value;
+  if (activeId === null) {
+    return null;
+  }
+  return inbox.openTabs.value.find((tab) => tab.id === activeId) ?? null;
+});
+
+const activeTabCloseLabel = computed<string>(() => {
+  const tab = activeTab.value;
+  if (tab === null) {
+    return 'Close active tab';
+  }
+  return `Close active tab: ${tab.original_filename ?? tab.id}`;
+});
 
 const payloadEntries = computed<Array<{ key: string; value: string }>>(() => {
   const payload = activeItem.value?.mapped_payload;
@@ -145,6 +162,16 @@ function onInboxKeydown(event: KeyboardEvent): void {
   }
 }
 
+async function onTabKeydown(event: KeyboardEvent, tabId: string): Promise<void> {
+  if (event.ctrlKey || event.metaKey || event.altKey || event.key !== 'Delete') {
+    return;
+  }
+  event.preventDefault();
+  inbox.closeTab(tabId);
+  await nextTick();
+  tablistRef.value?.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')?.focus();
+}
+
 async function handleReloadLatest(): Promise<void> {
   await inbox.reloadLatest();
 }
@@ -202,37 +229,37 @@ async function handleSubmitNote(): Promise<void> {
     </p>
 
     <!-- Open review tabs -->
-    <div
-      v-if="inbox.openTabs.value.length > 0"
-      class="ocr-inbox-tabs"
-      role="tablist"
-      :aria-label="t.batch.open_tabs_label"
-    >
+    <div v-if="inbox.openTabs.value.length > 0" class="ocr-inbox-tabs-bar">
       <div
-        v-for="tab in inbox.openTabs.value"
-        :key="`tab-${tab.id}`"
-        class="ocr-inbox-tab-wrap"
-        :class="{ 'ocr-inbox-tab-active': tab.id === inbox.activeExtractionId.value }"
+        ref="tablist"
+        class="ocr-inbox-tabs"
+        role="tablist"
+        :aria-label="t.batch.open_tabs_label"
       >
         <button
+          v-for="tab in inbox.openTabs.value"
+          :key="`tab-${tab.id}`"
           type="button"
           role="tab"
           class="ocr-inbox-tab-btn ocr-focus-ring"
+          :class="{ 'ocr-inbox-tab-active': tab.id === inbox.activeExtractionId.value }"
           :aria-selected="tab.id === inbox.activeExtractionId.value"
           @click="inbox.selectExtraction(tab.id)"
+          @keydown="onTabKeydown($event, tab.id)"
         >
           {{ tab.original_filename ?? tab.id }}
         </button>
-        <button
-          type="button"
-          class="ocr-inbox-tab-close ocr-focus-ring"
-          :aria-label="`${t.batch.close_tab}: ${tab.original_filename ?? tab.id}`"
-          @click="inbox.closeTab(tab.id)"
-        >
-          <span aria-hidden="true">×</span>
-          <span class="ocr-sr-only">{{ t.batch.close_tab }}</span>
-        </button>
       </div>
+      <button
+        v-if="activeTab"
+        type="button"
+        class="ocr-inbox-tab-close ocr-focus-ring"
+        :aria-label="activeTabCloseLabel"
+        :title="activeTabCloseLabel"
+        @click="inbox.closeTab(activeTab.id)"
+      >
+        <span aria-hidden="true">×</span>
+      </button>
     </div>
 
     <!-- Batch completed banner -->
@@ -504,21 +531,35 @@ async function handleSubmitNote(): Promise<void> {
   font-size: 0.75rem;
 }
 
-.ocr-inbox-tabs {
+.ocr-inbox-tabs-bar {
   display: flex;
-  flex-wrap: wrap;
-  gap: 0.25rem;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
   padding: 0.375rem 0.75rem;
   border-bottom: 1px solid var(--ocr-border-subtle);
   background-color: var(--ocr-surface);
 }
 
-.ocr-inbox-tab-wrap {
-  display: inline-flex;
-  align-items: center;
+.ocr-inbox-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  flex: 1 1 auto;
+  min-width: 0;
+  gap: 0.25rem;
+}
+
+.ocr-inbox-tab-btn {
+  min-width: 1.5rem;
+  min-height: 1.5rem;
+  padding: 0.1875rem 0.5rem;
   border: 1px solid var(--ocr-control-border);
   border-radius: var(--ocr-radius-sm);
   background-color: var(--ocr-surface-muted);
+  color: var(--ocr-text);
+  font-size: 0.75rem;
+  font-weight: 500;
+  cursor: pointer;
 }
 
 .ocr-inbox-tab-active {
@@ -526,29 +567,25 @@ async function handleSubmitNote(): Promise<void> {
   background-color: var(--ocr-accent-soft);
 }
 
-.ocr-inbox-tab-btn {
-  min-height: 1.5rem;
-  padding: 0.1875rem 0.5rem;
-  border: 0;
-  background: transparent;
-  color: var(--ocr-text);
-  font-size: 0.75rem;
-  font-weight: 500;
-  cursor: pointer;
-}
-
 .ocr-inbox-tab-close {
+  flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 1.5rem;
-  min-height: 1.5rem;
+  min-width: 1.75rem;
+  min-height: 1.75rem;
   padding: 0;
-  border: 0;
-  border-left: 1px solid var(--ocr-border-subtle);
-  background: transparent;
+  border: 1px solid var(--ocr-control-border);
+  border-radius: var(--ocr-radius-sm);
+  background-color: var(--ocr-surface-muted);
   color: var(--ocr-text-muted);
   cursor: pointer;
+}
+
+.ocr-inbox-tab-close:hover {
+  background-color: var(--ocr-surface-subtle);
+  border-color: var(--ocr-border-strong);
+  color: var(--ocr-text);
 }
 
 .ocr-inbox-alert {
