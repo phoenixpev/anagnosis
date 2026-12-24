@@ -1,0 +1,296 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  php-static:
+    name: PHP Static Analysis (PHPStan L8 & Pint)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup PHP 8.4
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: mbstring, dom, fileinfo, intl, gd, exif, pdo_sqlite, sqlite3, sodium, zip, curl, xml, bcmath, zlib
+          coverage: none
+
+      - name: Get Composer cache directory
+        id: composer-cache
+        run: echo "dir=$(composer config cache-files-dir)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Composer downloads
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.composer-cache.outputs.dir }}
+          key: ${{ runner.os }}-composer-php8.4-${{ hashFiles('composer.json', 'composer.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-composer-php8.4-
+
+      - name: Install Composer dependencies
+        run: composer install --prefer-dist --no-progress --no-interaction
+
+      - name: Run PHPStan (Level 8)
+        run: vendor/bin/phpstan analyse --memory-limit=1G
+
+      - name: Run Pint style check
+        run: vendor/bin/pint --test
+
+  php-tests:
+    name: PHP ${{ matrix.php }} / Laravel ${{ matrix.laravel }} / ${{ matrix.stability }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['8.3', '8.4']
+        laravel: ['12.x', '13.x']
+        stability: ['prefer-stable', 'prefer-lowest']
+        include:
+          - laravel: '12.x'
+            testbench: '^10.0'
+          - laravel: '13.x'
+            testbench: '^11.0'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup PHP ${{ matrix.php }}
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: mbstring, dom, fileinfo, intl, gd, exif, pdo_sqlite, sqlite3, sodium, zip, curl, xml, bcmath, zlib
+          coverage: none
+
+      - name: Get Composer cache directory
+        id: composer-cache
+        run: echo "dir=$(composer config cache-files-dir)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Composer downloads
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.composer-cache.outputs.dir }}
+          key: ${{ runner.os }}-composer-${{ matrix.php }}-${{ matrix.laravel }}-${{ matrix.stability }}-${{ hashFiles('composer.json', 'composer.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-composer-${{ matrix.php }}-${{ matrix.laravel }}-
+            ${{ runner.os }}-composer-${{ matrix.php }}-
+
+      - name: Set Laravel constraint (${{ matrix.laravel }})
+        run: composer require --dev --no-update "orchestra/testbench:${{ matrix.testbench }}"
+
+      - name: Install dependencies (${{ matrix.stability }})
+        run: |
+          if [ "${{ matrix.stability }}" = "prefer-lowest" ]; then
+            composer update --prefer-lowest --prefer-stable --with-all-dependencies --no-interaction --prefer-dist --no-progress
+          else
+            composer update --prefer-stable --with-all-dependencies --no-interaction --prefer-dist --no-progress
+          fi
+
+      - name: Run Unit & Feature tests
+        env:
+          OCR_DRIVER: fixture
+          OCR_AI_PROVIDER: ''
+        run: vendor/bin/pest --exclude-group=integration
+
+  php-integration:
+    name: Real-Binary Integration (Ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system OCR & PDF binaries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            tesseract-ocr \
+            tesseract-ocr-eng \
+            poppler-utils \
+            ghostscript \
+            imagemagick \
+            zbar-tools
+
+      - name: Setup PHP 8.4 with imagick, intl, gd
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: imagick, intl, gd, exif, mbstring, dom, fileinfo, pdo_sqlite, sqlite3, sodium, zip, curl, xml, bcmath, zlib
+          coverage: none
+
+      - name: Verify required binaries & PHP extensions
+        run: |
+          tesseract --version
+          pdftotext -v
+          pdftoppm -v
+          gs --version
+          zbarimg --version
+          php -r 'foreach (["imagick", "intl", "gd"] as $ext) { if (!extension_loaded($ext)) { fwrite(STDERR, "Missing ext-$ext\n"); exit(1); } }'
+
+      - name: Get Composer cache directory
+        id: composer-cache
+        run: echo "dir=$(composer config cache-files-dir)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Composer downloads
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.composer-cache.outputs.dir }}
+          key: ${{ runner.os }}-composer-integration-php8.4-${{ hashFiles('composer.json', 'composer.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-composer-integration-php8.4-
+
+      - name: Install Composer dependencies
+        run: composer install --prefer-dist --no-progress --no-interaction
+
+      - name: Run Integration tests
+        env:
+          OCR_DRIVER: tesseract
+          OCR_AI_PROVIDER: ''
+        run: vendor/bin/pest --group=integration
+
+  frontend:
+    name: Frontend (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['22.x', '26.x']
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node ${{ matrix.node }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck (vue-tsc)
+        run: pnpm run typecheck
+
+      - name: Build library bundle & declarations
+        run: pnpm run build
+
+      - name: Run Vitest unit & component tests
+        run: pnpm run test
+
+  demo-e2e:
+    name: Demo Tests & Playwright + axe-core E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      DEMO_SANDBOX_MODE: 'true'
+      OCR_DRIVER: fixture
+      OCR_AI_PROVIDER: ''
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install demo OCR binaries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            tesseract-ocr \
+            tesseract-ocr-eng \
+            poppler-utils
+
+      - name: Setup PHP 8.4
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: mbstring, dom, fileinfo, intl, gd, exif, pdo_sqlite, sqlite3, sodium, zip, curl, xml, bcmath, zlib
+          coverage: none
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node 26.x
+        uses: actions/setup-node@v4
+        with:
+          node-version: '26.x'
+          cache: 'pnpm'
+
+      - name: Get Composer cache directory
+        id: composer-cache
+        run: echo "dir=$(composer config cache-files-dir)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Composer downloads
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.composer-cache.outputs.dir }}
+          key: ${{ runner.os }}-composer-demo-${{ hashFiles('composer.json', 'composer.lock', 'demo/composer.json', 'demo/composer.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-composer-demo-
+
+      - name: Install Composer dependencies (root & demo)
+        run: |
+          composer install --prefer-dist --no-progress --no-interaction
+          composer --working-dir=demo install --prefer-dist --no-progress --no-interaction
+
+      - name: Install workspace JS dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build package & demo assets
+        run: |
+          pnpm run build
+          pnpm --dir demo run build
+
+      - name: Bootstrap demo SQLite DB & synthetic samples
+        run: |
+          [ -f demo/.env ] || cp demo/.env.example demo/.env
+          mkdir -p demo/database
+          touch demo/database/database.sqlite
+          php demo/artisan key:generate --ansi
+          php demo/artisan migrate --seed --force
+          php demo/artisan demo:generate-samples
+
+      - name: Run demo Pest Feature tests
+        run: php demo/artisan test
+
+      - name: Cache Playwright browsers
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('pnpm-lock.yaml', 'demo/package.json') }}
+
+      - name: Install Playwright system dependencies
+        run: pnpm --dir demo exec playwright install-deps chromium
+
+      - name: Install Playwright Chromium browser
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: pnpm --dir demo exec playwright install chromium
+
+      - name: Run Playwright + axe-core E2E suite
+        run: pnpm --dir demo exec playwright test
+
+      - name: Upload Playwright failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: |
+            demo/playwright-report/
+            demo/test-results/
+          retention-days: 7

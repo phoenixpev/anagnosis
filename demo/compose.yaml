@@ -1,0 +1,103 @@
+# Usage:
+#   docker compose -f demo/compose.yaml up --build
+#   docker compose -f demo/compose.yaml --profile local-ai up --build
+# Pin OLLAMA_IMAGE to an immutable tag or sha256 digest in production/CI.
+
+services:
+  app:
+    build:
+      context: ..
+      dockerfile: demo/Dockerfile
+    image: anagnosis-demo:local
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      APP_NAME: "${APP_NAME:-Anagnosis}"
+      APP_ENV: "${APP_ENV:-local}"
+      APP_DEBUG: "${APP_DEBUG:-true}"
+      APP_KEY: "${APP_KEY:-}"
+      APP_URL: "${APP_URL:-http://127.0.0.1:8000}"
+      DB_CONNECTION: "${DB_CONNECTION:-sqlite}"
+      DB_DATABASE: "${DB_DATABASE:-/var/www/html/demo/database/database.sqlite}"
+      QUEUE_CONNECTION: "${QUEUE_CONNECTION:-database}"
+      CACHE_STORE: "${CACHE_STORE:-database}"
+      SESSION_DRIVER: "${SESSION_DRIVER:-database}"
+      OCR_DRIVER: "${OCR_DRIVER:-tesseract}"
+      OCR_PROFILE: "${OCR_PROFILE:-balanced}"
+      OCR_QUEUE: "${OCR_QUEUE:-ocr}"
+      OCR_AI_PROVIDER: "${OCR_AI_PROVIDER:-}"
+      OCR_ROUTES_AI_ENABLED: "${OCR_ROUTES_AI_ENABLED:-true}"
+      DEMO_SANDBOX_MODE: "${DEMO_SANDBOX_MODE:-true}"
+      OLLAMA_URL: "${OLLAMA_URL:-http://ollama:11434}"
+      OMP_THREAD_LIMIT: "${OMP_THREAD_LIMIT:-1}"
+    volumes:
+      - demo-database:/var/www/html/demo/database
+      - demo-storage:/var/www/html/demo/storage
+    healthcheck:
+      test: ["CMD", "php", "-r", "exit(@file_get_contents('http://127.0.0.1:8000/') === false ? 1 : 0);"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: ..
+      dockerfile: demo/Dockerfile
+    image: anagnosis-demo:local
+    command: ["php", "demo/artisan", "queue:work", "--queue=ocr,default", "--sleep=3", "--tries=3", "--timeout=120"]
+    environment:
+      APP_NAME: "${APP_NAME:-Anagnosis}"
+      APP_ENV: "${APP_ENV:-local}"
+      APP_DEBUG: "${APP_DEBUG:-true}"
+      APP_KEY: "${APP_KEY:-}"
+      DB_CONNECTION: "${DB_CONNECTION:-sqlite}"
+      DB_DATABASE: "${DB_DATABASE:-/var/www/html/demo/database/database.sqlite}"
+      QUEUE_CONNECTION: "${QUEUE_CONNECTION:-database}"
+      CACHE_STORE: "${CACHE_STORE:-database}"
+      SESSION_DRIVER: "${SESSION_DRIVER:-database}"
+      OCR_DRIVER: "${OCR_DRIVER:-tesseract}"
+      OCR_PROFILE: "${OCR_PROFILE:-balanced}"
+      OCR_QUEUE: "${OCR_QUEUE:-ocr}"
+      OCR_AI_PROVIDER: "${OCR_AI_PROVIDER:-}"
+      DEMO_SANDBOX_MODE: "${DEMO_SANDBOX_MODE:-true}"
+      OLLAMA_URL: "${OLLAMA_URL:-http://ollama:11434}"
+      OMP_THREAD_LIMIT: "${OMP_THREAD_LIMIT:-1}"
+    volumes:
+      - demo-database:/var/www/html/demo/database
+      - demo-storage:/var/www/html/demo/storage
+    depends_on:
+      app:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "php", "-r", "foreach (glob('/proc/[0-9]*/cmdline') ?: [] as $f) { if (str_contains((string) @file_get_contents($f), 'queue:work')) exit(0); } exit(1);"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  ollama:
+    profiles: ["local-ai"]
+    image: "${OLLAMA_IMAGE:-ollama/ollama:0.6.0}"
+    ports:
+      - "127.0.0.1:11434:11434"
+    volumes:
+      - ollama-data:/root/.ollama
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+volumes:
+  demo-database:
+  demo-storage:
+  ollama-data:

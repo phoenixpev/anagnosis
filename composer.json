@@ -1,0 +1,101 @@
+{
+    "name": "phoenixpev/anagnosis",
+    "description": "Domain-agnostic OCR, document templating, Eloquent model mapping, validation, and opt-in AI toolkit for Laravel, Vue 3, Inertia v2, and Tailwind v4.",
+    "type": "library",
+    "license": "MIT",
+    "keywords": [
+        "laravel",
+        "ocr",
+        "tesseract",
+        "pdf",
+        "vue",
+        "inertia",
+        "tailwind",
+        "templates",
+        "model-mapping",
+        "privacy",
+        "ai"
+    ],
+    "require": {
+        "php": "^8.3",
+        "ext-fileinfo": "*",
+        "illuminate/cache": "^12.0|^13.0",
+        "illuminate/console": "^12.0|^13.0",
+        "illuminate/contracts": "^12.0|^13.0",
+        "illuminate/database": "^12.0|^13.0",
+        "illuminate/events": "^12.0|^13.0",
+        "illuminate/filesystem": "^12.0|^13.0",
+        "illuminate/http": "^12.0|^13.0",
+        "illuminate/queue": "^12.0|^13.0",
+        "illuminate/routing": "^12.0|^13.0",
+        "illuminate/support": "^12.0|^13.0",
+        "illuminate/validation": "^12.0|^13.0",
+        "spatie/laravel-package-tools": "^1.93",
+        "symfony/process": "^7.2|^8.0"
+    },
+    "require-dev": {
+        "larastan/larastan": "^3.16",
+        "laravel/pint": "^1.33",
+        "orchestra/testbench": "^10.0|^11.0",
+        "pestphp/pest": "^4.0",
+        "pestphp/pest-plugin-laravel": "^4.0",
+        "phpstan/phpstan": "^2.4"
+    },
+    "suggest": {
+        "ext-exif": "EXIF orientation correction in the pure-PHP image pre-processor.",
+        "ext-gd": "Local GD fallback for image pre-processing, cropping, and redaction without Imagick.",
+        "ext-imagick": "Optional high-fidelity image processing backend (alternative to GD).",
+        "ext-intl": "Locale-aware number and date normalization.",
+        "ext-pcntl": "Optional signal handling for long-running CLI watch commands on POSIX systems.",
+        "ext-zip": "Required for v2.0 OpenXML .xlsx export and safe .zip/.docx container ingestion.",
+        "laravel/pennant": "Optional feature-flag bridge for gradual OCR and AI rollouts.",
+        "laravel/scout": "Optional full-text search bridge for extracted documents.",
+        "spatie/laravel-health": "Optional OCR health check integration.",
+        "spatie/laravel-medialibrary": "Optional MediaLibrary attachment bridge."
+    },
+    "autoload": {
+        "psr-4": {
+            "Phoenixpev\\Anagnosis\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Phoenixpev\\Anagnosis\\Tests\\": "tests/"
+        }
+    },
+    "scripts": {
+        "analyse": "phpstan analyse --memory-limit=1G",
+        "format": "pint",
+        "format:test": "pint --test",
+        "test": "pest --exclude-group=integration",
+        "test:integration": "pest --group=integration",
+        "test:all": "pest",
+        "demo:setup": [
+            "@composer --working-dir=demo install --no-interaction",
+            "@php -r \"file_exists('demo/.env') || copy('demo/.env.example', 'demo/.env');\"",
+            "@php -r \"file_exists('demo/database/database.sqlite') || touch('demo/database/database.sqlite');\"",
+            "@php demo/artisan key:generate --ansi",
+            "@php demo/artisan migrate --seed --force",
+            "@php demo/artisan demo:generate-samples"
+        ]
+    },
+    "extra": {
+        "laravel": {
+            "providers": [
+                "Phoenixpev\\Anagnosis\\OcrServiceProvider"
+            ],
+            "aliases": {
+                "Ocr": "Phoenixpev\\Anagnosis\\Facades\\Ocr",
+                "OcrAi": "Phoenixpev\\Anagnosis\\Facades\\OcrAi"
+            }
+        }
+    },
+    "config": {
+        "sort-packages": true,
+        "allow-plugins": {
+            "pestphp/pest-plugin": true
+        }
+    },
+    "minimum-stability": "stable",
+    "prefer-stable": true
+}
