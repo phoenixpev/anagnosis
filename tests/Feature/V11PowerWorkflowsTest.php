@@ -1443,10 +1443,10 @@ it('wires HasOcrDocuments trait, PII-safe notifications, and unavailable optiona
 });
 
 // ---------------------------------------------------------------------------
-// 13. Route parity between routes/web.php and routes/api.php (62 routes each)
+// 13. Route parity between routes/web.php and routes/api.php (74 routes each)
 // ---------------------------------------------------------------------------
 
-it('registers full route parity of 62 routes each across routes/web.php and routes/api.php', function (): void {
+it('registers full route parity of 74 routes each across routes/web.php and routes/api.php', function (): void {
     $extractRoutes = static function (string $filePath): array {
         $source = (string) file_get_contents($filePath);
         preg_match_all(
@@ -1473,7 +1473,7 @@ it('registers full route parity of 62 routes each across routes/web.php and rout
     $webRoutes = $extractRoutes($root.'/routes/web.php');
     $apiRoutes = $extractRoutes($root.'/routes/api.php');
 
-    expect($webRoutes)->toHaveCount(62);
-    expect($apiRoutes)->toHaveCount(62);
+    expect($webRoutes)->toHaveCount(74);
+    expect($apiRoutes)->toHaveCount(74);
     expect($apiRoutes)->toBe($webRoutes);
 });
