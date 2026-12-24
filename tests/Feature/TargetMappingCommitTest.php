@@ -8,14 +8,22 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Foundation\Auth\User;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Schema;
+use Phoenixpev\Anagnosis\Actions\GetTargetSchemaAction;
 use Phoenixpev\Anagnosis\Ai\OcrAiManager;
+use Phoenixpev\Anagnosis\Data\TargetCommitResult;
+use Phoenixpev\Anagnosis\Enums\ExtractionStatus;
 use Phoenixpev\Anagnosis\OcrManager;
+use Phoenixpev\Anagnosis\OcrServiceProvider;
 use Phoenixpev\Anagnosis\Storage\BinaryLocator;
 use Phoenixpev\Anagnosis\Targets\OcrField;
 use Phoenixpev\Anagnosis\Targets\OcrRelation;
 use Phoenixpev\Anagnosis\Targets\OcrTarget;
 use Phoenixpev\Anagnosis\Targets\OcrTargetRegistry;
+use Phoenixpev\Anagnosis\Targets\TargetPersister;
+use Phoenixpev\Anagnosis\Targets\TargetValidator;
 use Phoenixpev\Anagnosis\Testing\OcrFake;
 
 final class TargetTestPartner extends Model
@@ -54,6 +62,39 @@ final class TargetTestUser extends User
     protected $table = 'test_users';
 
     protected $guarded = [];
+}
+
+final class TargetTwoArgTestPolicy
+{
+    public function create(?Authenticatable $user): bool
+    {
+        return true;
+    }
+
+    public function viewAny(?Authenticatable $user): bool
+    {
+        return true;
+    }
+
+    public function update(Authenticatable $user, TargetTestRecord $record): bool
+    {
+        return true;
+    }
+
+    public function reviewRecord(Authenticatable $user, TargetTestRecord $record): bool
+    {
+        return true;
+    }
+}
+
+final class OctaneRequestTerminatedStub
+{
+    public function __construct(public readonly ?object $sandbox = null) {}
+}
+
+final class OctaneTaskTerminatedStub
+{
+    public function __construct(public readonly ?object $sandbox = null) {}
 }
 
 beforeEach(function (): void {
@@ -347,6 +388,176 @@ it('keeps OcrManager, OcrAiManager, and BinaryLocator stateless across Octane fl
 
     expect($ocrManager->isFaked())->toBeFalse();
     expect($ocrManager->resolveDriver('fixture')->name())->toBe('fixture');
+});
+
+it('preserves boot-time inline OcrTarget::make() definitions across OcrServiceProvider Octane flushes', function (): void {
+    $requestEvent = 'Laravel\\Octane\\Events\\RequestTerminated';
+    $taskEvent = 'Laravel\\Octane\\Events\\TaskTerminated';
+
+    if (! class_exists($requestEvent)) {
+        class_alias(OctaneRequestTerminatedStub::class, $requestEvent);
+    }
+    if (! class_exists($taskEvent)) {
+        class_alias(OctaneTaskTerminatedStub::class, $taskEvent);
+    }
+
+    $inlineTarget = OcrTarget::make('boot_inline_persist')
+        ->label('Boot Inline Persist')
+        ->model(TargetTestRecord::class)
+        ->fields([OcrField::make('reference_code')->type('string')]);
+
+    $registry = app(OcrTargetRegistry::class);
+    $registry->registerTarget($inlineTarget);
+
+    $provider = app()->getProvider(OcrServiceProvider::class);
+    expect($provider)->not->toBeNull();
+    $registerListeners = new ReflectionMethod($provider, 'registerOctaneFlushListeners');
+    $registerListeners->invoke($provider);
+
+    $ocrManager = app(OcrManager::class);
+    OcrFake::fake();
+    expect($ocrManager->isFaked())->toBeTrue();
+
+    event(new $requestEvent(app()));
+    expect($ocrManager->isFaked())->toBeFalse();
+    expect($registry->get('boot_inline_persist'))->toBe($inlineTarget);
+
+    OcrFake::fake();
+    expect($ocrManager->isFaked())->toBeTrue();
+
+    event(new $taskEvent(app()));
+    expect($ocrManager->isFaked())->toBeFalse();
+    expect($registry->get('boot_inline_persist'))->toBe($inlineTarget);
+});
+
+it('returns a non-null undoToken when TargetPersister::commit() runs inside an outer DB::transaction()', function (): void {
+    $user = TargetTestUser::query()->create([
+        'tenant_id' => 1,
+        'name' => 'Nested Tx User',
+        'email' => 'nested-tx@example.test',
+    ]);
+    $target = app(OcrTargetRegistry::class)->getOrFail('test_record');
+    $persister = app(TargetPersister::class);
+
+    $commitResult = null;
+    DB::transaction(static function () use ($persister, $target, $user, &$commitResult): void {
+        $commitResult = $persister->commit(
+            $target,
+            [
+                'reference_code' => 'REF-NESTED-TX-1',
+                'subtotal' => '50.00',
+                'total_amount' => '50.00',
+            ],
+            ['user' => $user],
+        );
+    });
+
+    expect($commitResult)->toBeInstanceOf(TargetCommitResult::class);
+    expect($commitResult?->status)->toBe(ExtractionStatus::Committed);
+    expect($commitResult?->undoToken)->toBeString()->not->toBe('');
+    expect($commitResult?->undoExpiresAt)->toBeString()->not->toBe('');
+
+    $undone = $persister->rollbackUndoToken((string) $commitResult?->undoToken, $user);
+    expect($undone)->toBeTrue();
+    expect(TargetTestRecord::query()->where('reference_code', 'REF-NESTED-TX-1')->exists())->toBeFalse();
+});
+
+it('does not emit an "is required" error when a required BelongsToMany receives a valid ID alongside unmatched text', function (): void {
+    $user = TargetTestUser::query()->create([
+        'tenant_id' => 1,
+        'name' => 'BTM User',
+        'email' => 'btm@example.test',
+    ]);
+    $partner = TargetTestPartner::query()->create([
+        'tenant_id' => 1,
+        'name' => 'Matched Label',
+    ]);
+
+    $target = OcrTarget::make('required_btm_record')
+        ->label('Required BTM Record')
+        ->model(TargetTestRecord::class)
+        ->fields([OcrField::make('reference_code')->type('string')->required()])
+        ->relations([
+            OcrRelation::belongsToMany('labels')
+                ->model(TargetTestPartner::class)
+                ->displayColumn('name')
+                ->required(),
+        ]);
+
+    $validator = app(TargetValidator::class);
+    $validation = $validator->validate(
+        $target,
+        [
+            'reference_code' => 'REF-BTM-1',
+            'labels' => [$partner->id, 'UnmatchedText'],
+        ],
+        user: $user,
+    );
+
+    expect($validation->resolvedRelations['labels']['selected_ids'] ?? [])->toBe([$partner->id]);
+    foreach ($validation->errors['labels'] ?? [] as $message) {
+        expect(stripos($message, 'is required'))->toBeFalse();
+    }
+
+    // Boundary: empty list on required BelongsToMany still reports a required error.
+    $emptyValidation = $validator->validate(
+        $target,
+        [
+            'reference_code' => 'REF-BTM-EMPTY',
+            'labels' => [],
+        ],
+        user: $user,
+    );
+    expect($emptyValidation->valid)->toBeFalse();
+    expect(implode(' ', $emptyValidation->errors['labels'] ?? []))->toContain('required');
+});
+
+it('handles authorize("") and string abilities targeting 2-arg policy methods without ArgumentCountError', function (): void {
+    Gate::policy(TargetTestRecord::class, TargetTwoArgTestPolicy::class);
+
+    $user = TargetTestUser::query()->create([
+        'tenant_id' => 1,
+        'name' => 'Policy User',
+        'email' => 'policy@example.test',
+    ]);
+    $existingRecord = TargetTestRecord::query()->create([
+        'tenant_id' => 1,
+        'reference_code' => 'REF-POLICY-1',
+    ]);
+
+    $emptyAuthTarget = OcrTarget::make('empty_auth_record')
+        ->label('Empty Auth Record')
+        ->model(TargetTestRecord::class)
+        ->authorize('')
+        ->fields([OcrField::make('reference_code')->type('string')]);
+
+    $twoArgAbilityTarget = OcrTarget::make('two_arg_ability_record')
+        ->label('Two Arg Ability Record')
+        ->model(TargetTestRecord::class)
+        ->authorize('reviewRecord')
+        ->fields([OcrField::make('reference_code')->type('string')]);
+
+    $registry = app(OcrTargetRegistry::class);
+    $registry->registerTarget($emptyAuthTarget);
+    $registry->registerTarget($twoArgAbilityTarget);
+
+    $schema = app(GetTargetSchemaAction::class)->execute('empty_auth_record', $user);
+    expect($schema['can_create'])->toBeTrue();
+    expect($schema['can_update'])->toBeFalse();
+
+    $this->actingAs($user)
+        ->getJson('/ocr/targets/empty_auth_record/schema')
+        ->assertOk()
+        ->assertJsonPath('can_create', true)
+        ->assertJsonPath('can_update', false);
+
+    expect($twoArgAbilityTarget->isAuthorized($user, null, 'update'))->toBeFalse();
+    expect($twoArgAbilityTarget->isAuthorized($user, $existingRecord, 'update'))->toBeTrue();
+
+    $this->actingAs($user)
+        ->getJson('/ocr/targets/two_arg_ability_record/schema')
+        ->assertForbidden()
+        ->assertJsonPath('code', 'forbidden');
 });
 
 it('accepts empty values object under present rule while rejecting omitted values key', function (): void {

@@ -1,17 +1,21 @@
 import { flushPromises, mount } from '@vue/test-utils';
 import type { VueWrapper } from '@vue/test-utils';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { nextTick } from 'vue';
+import { effectScope, nextTick } from 'vue';
+import type { EffectScope } from 'vue';
+import { useOcrMapper } from '../../composables/useOcrMapper';
 import type {
   AiCapabilities,
   CapabilitiesPayload,
   DataLocality,
   OcrTargetSchema,
+  OcrWord,
   PiiFinding,
   PrivacyProfile,
   ProvenanceEntry,
   RedactionBox,
   ScanResponse,
+  TargetCommitResponse,
   TargetValidationResponse,
   TemplateMatchResult,
 } from '../../types';
@@ -20,15 +24,28 @@ import {
   estimateInkHullRect,
   flattenCanvasWithoutExif,
 } from '../../utils/canvasRedactor';
+import { parseAiSseEvent, streamSsePost } from '../../utils/sseClient';
 import OcrAiAssistPanel from '../OcrAiAssistPanel.vue';
 import OcrAiConsentModal from '../OcrAiConsentModal.vue';
 import OcrDropzone from '../OcrDropzone.vue';
 import OcrPrivacyBadge from '../OcrPrivacyBadge.vue';
 import OcrQuickFillButton from '../OcrQuickFillButton.vue';
+import OcrResultSplitView from '../OcrResultSplitView.vue';
 import OcrSourceViewer from '../OcrSourceViewer.vue';
 import OcrTemplateMatchBanner from '../OcrTemplateMatchBanner.vue';
 
 const mountedWrappers: VueWrapper[] = [];
+const activeScopes: EffectScope[] = [];
+
+function runInScope<T>(factory: () => T): T {
+  const scope = effectScope();
+  activeScopes.push(scope);
+  const result = scope.run(factory);
+  if (result === undefined) {
+    throw new Error('effectScope failed to run composable factory');
+  }
+  return result;
+}
 
 function trackWrapper<T extends VueWrapper>(wrapper: T): T {
   mountedWrappers.push(wrapper);
@@ -228,8 +245,12 @@ afterEach(() => {
   while (mountedWrappers.length > 0) {
     mountedWrappers.pop()?.unmount();
   }
+  while (activeScopes.length > 0) {
+    activeScopes.pop()?.stop();
+  }
   document.body.innerHTML = '';
   document.body.style.overflow = '';
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -250,6 +271,7 @@ describe('OcrPrivacyBadge', () => {
       );
 
       expect(wrapper.attributes('role')).toBeUndefined();
+      expect(wrapper.attributes('aria-label')).toBeUndefined();
       expect(wrapper.attributes('data-locality')).toBe(locality);
       expect(wrapper.attributes('data-requires-consent')).toBe(expectedConsent);
       expect(wrapper.classes()).toContain(expectedClass);
@@ -257,23 +279,22 @@ describe('OcrPrivacyBadge', () => {
 
       if (locality === 'external') {
         expect(wrapper.text()).toContain('Consent Required');
-        expect(wrapper.attributes('aria-label')).toBe('External AI (Consent Required)');
         expect(wrapper.attributes('title')).toContain('Mock External AI');
         expect(wrapper.attributes('title')).toContain('EU-West');
       } else {
         expect(wrapper.find('.ocr-privacy-consent-hint').exists()).toBe(false);
-        expect(wrapper.attributes('aria-label')).toBe(expectedLabel);
       }
     },
   );
 
-  it('falls back to driverLocality when privacyProfile is null and hides hint in compact mode', () => {
+  it('falls back to driverLocality when privacyProfile is null and keeps screen-reader consent text in compact mode', () => {
     const defaultNull = trackWrapper(
       mount(OcrPrivacyBadge, {
         props: { privacyProfile: null },
       }),
     );
     expect(defaultNull.attributes('data-locality')).toBe('local_server');
+    expect(defaultNull.attributes('aria-label')).toBeUndefined();
     expect(defaultNull.find('.ocr-privacy-label').text()).toBe('Local Server');
 
     const browserFallback = trackWrapper(
@@ -282,6 +303,7 @@ describe('OcrPrivacyBadge', () => {
       }),
     );
     expect(browserFallback.attributes('data-locality')).toBe('browser');
+    expect(browserFallback.attributes('aria-label')).toBeUndefined();
     expect(browserFallback.find('.ocr-privacy-label').text()).toBe('Browser Only');
 
     const compactExternal = trackWrapper(
@@ -289,7 +311,10 @@ describe('OcrPrivacyBadge', () => {
         props: { privacyProfile: makePrivacyProfile('external'), compact: true },
       }),
     );
+    expect(compactExternal.attributes('aria-label')).toBeUndefined();
     expect(compactExternal.find('.ocr-privacy-consent-hint').exists()).toBe(false);
+    expect(compactExternal.find('.ocr-sr-only').exists()).toBe(true);
+    expect(compactExternal.find('.ocr-sr-only').text().trim()).toBe('(Consent Required)');
   });
 });
 
@@ -436,6 +461,45 @@ describe('OcrAiConsentModal', () => {
     redactBtn?.click();
     await nextTick();
     expect(wrapper.emitted('open-redaction')).toHaveLength(1);
+  });
+
+  it('traps Shift+Tab immediately after opening by wrapping focus to the last focusable element', async () => {
+    trackWrapper(
+      mount(OcrAiConsentModal, {
+        props: {
+          open: true,
+          privacyProfile: makePrivacyProfile('external'),
+        },
+        attachTo: document.body,
+      }),
+    );
+    await nextTick();
+
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+    expect(document.activeElement).toBe(dialog);
+
+    const focusables = Array.from(
+      dialog?.querySelectorAll<HTMLElement>(
+        'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      ) ?? [],
+    ).filter((el) => !el.hasAttribute('hidden') && el.getAttribute('aria-hidden') !== 'true');
+    const lastFocusable = focusables[focusables.length - 1];
+    expect(lastFocusable).toBeDefined();
+
+    const shiftTab = new KeyboardEvent('keydown', {
+      key: 'Tab',
+      shiftKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    document.dispatchEvent(shiftTab);
+    await nextTick();
+
+    expect(shiftTab.defaultPrevented).toBe(true);
+    expect(dialog?.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).toBe(lastFocusable);
+    expect(lastFocusable?.textContent?.trim()).toBe('Cancel');
   });
 });
 
@@ -1120,35 +1184,41 @@ describe('canvasRedactor', () => {
           callback(null);
         });
 
-      const boxes: RedactionBox[] = [
-        { id: 'b1', page: 1, bbox: { x: 0.1, y: 0.2, w: 0.25, h: 0.3 } },
-        { id: 'b2', page: 1, bbox: { x: 0.5, y: 0.5, w: 0, h: 0.2 }, fill_color: '#112233' },
-        { id: 'b3', page: 1, bbox: { x: 0.5, y: 0.1, w: 0.1, h: 0.2 }, fill_color: '#112233' },
-      ];
+      try {
+        const boxes: RedactionBox[] = [
+          { id: 'b1', page: 1, bbox: { x: 0.1, y: 0.2, w: 0.25, h: 0.3 } },
+          { id: 'b2', page: 1, bbox: { x: 0.5, y: 0.5, w: 0, h: 0.2 }, fill_color: '#112233' },
+          { id: 'b3', page: 1, bbox: { x: 0.5, y: 0.1, w: 0.1, h: 0.2 }, fill_color: '#112233' },
+        ];
 
-      const result = await flattenCanvasWithoutExif(sourceCanvas, boxes, {
-        mimeType: 'image/jpeg',
-        quality: 1.8,
-        defaultFillColor: '#010101',
-      });
+        const result = await flattenCanvasWithoutExif(sourceCanvas, boxes, {
+          mimeType: 'image/jpeg',
+          quality: 1.8,
+          defaultFillColor: '#010101',
+        });
 
-      expect(result).toBe(expectedBlob);
-      expect(drawImage).toHaveBeenCalledWith(sourceCanvas, 0, 0, 200, 100);
-      expect(fakeCtx.globalAlpha).toBe(1);
-      expect(fakeCtx.globalCompositeOperation).toBe('source-over');
-      // For b3, IEEE-754 (0.1 + 0.2) * 100 === 30.000000000000004, so Math.ceil covers row 30 (h: 21).
-      expect(fillRectCalls).toEqual([
-        [20, 20, 50, 30, '#010101'],
-        [100, 10, 20, 21, '#112233'],
-      ]);
-      expect(toBlobSpy).toHaveBeenCalledWith(expect.any(Function), 'image/jpeg', 1);
+        expect(result).toBe(expectedBlob);
+        expect(drawImage).toHaveBeenCalledWith(sourceCanvas, 0, 0, 200, 100);
+        expect(fakeCtx.globalAlpha).toBe(1);
+        expect(fakeCtx.globalCompositeOperation).toBe('source-over');
+        // For b3, IEEE-754 (0.1 + 0.2) * 100 === 30.000000000000004, so Math.ceil covers row 30 (h: 21).
+        expect(fillRectCalls).toEqual([
+          [20, 20, 50, 30, '#010101'],
+          [100, 10, 20, 21, '#112233'],
+        ]);
+        expect(toBlobSpy).toHaveBeenCalledWith(expect.any(Function), 'image/jpeg', 1);
 
-      await expect(flattenCanvasWithoutExif(sourceCanvas, boxes)).rejects.toThrow(
-        'Failed to serialize flattened redacted image blob.',
-      );
+        await expect(flattenCanvasWithoutExif(sourceCanvas, boxes)).rejects.toThrow(
+          'Failed to serialize flattened redacted image blob.',
+        );
+      } finally {
+        toBlobSpy.mockRestore();
+      }
     } finally {
       if (originalGetContextDescriptor !== undefined) {
         Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', originalGetContextDescriptor);
+      } else {
+        Reflect.deleteProperty(HTMLCanvasElement.prototype, 'getContext');
       }
     }
   });
@@ -1339,5 +1409,275 @@ describe('OcrQuickFillButton', () => {
     await nextTick();
 
     expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it('traps Shift+Tab immediately after opening and restores trigger focus on Escape', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>().mockResolvedValueOnce(
+        jsonResponse({ key: 'contact', label: 'Contact', fields: [], relations: [] }, 200),
+      ),
+    );
+
+    const wrapper = trackWrapper(
+      mount(OcrQuickFillButton, {
+        props: {
+          target: 'contact',
+          capabilities: makeCapabilities(),
+        },
+        attachTo: document.body,
+      }),
+    );
+
+    const trigger = wrapper.find<HTMLButtonElement>('button');
+    trigger.element.focus();
+    await trigger.trigger('click');
+    await flushPromises();
+
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+    expect(document.activeElement).toBe(dialog);
+
+    const focusables = Array.from(
+      dialog?.querySelectorAll<HTMLElement>(
+        'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      ) ?? [],
+    ).filter((el) => !el.hasAttribute('hidden') && el.getAttribute('aria-hidden') !== 'true');
+    const lastFocusable = focusables[focusables.length - 1];
+    expect(lastFocusable).toBeDefined();
+
+    const shiftTab = new KeyboardEvent('keydown', {
+      key: 'Tab',
+      shiftKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    document.dispatchEvent(shiftTab);
+    await nextTick();
+
+    expect(shiftTab.defaultPrevented).toBe(true);
+    expect(dialog?.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).toBe(lastFocusable);
+    expect(lastFocusable?.textContent?.trim()).toBe('Cancel');
+
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    await nextTick();
+
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+    expect(document.activeElement).toBe(trigger.element);
+  });
+});
+
+describe('OcrResultSplitView', () => {
+  it('exposes aria-pressed state on word sync chips and toggles selection', async () => {
+    const words: OcrWord[] = [
+      { text: 'Alpha', confidence: 0.96, bbox: { x: 0.1, y: 0.1, w: 0.15, h: 0.04 } },
+      { text: 'Beta', confidence: 0.72, bbox: { x: 0.3, y: 0.1, w: 0.15, h: 0.04 } },
+    ];
+    const baseScan = makeScanResponse();
+    const scanWithWords: ScanResponse = {
+      ...baseScan,
+      result: baseScan.result
+        ? {
+            ...baseScan.result,
+            text: 'Alpha Beta',
+            pages: [
+              {
+                page_number: 1,
+                width_px: 800,
+                height_px: 1000,
+                source_type: 'ocr_image',
+                is_blank_candidate: false,
+                ink_coverage_ratio: 0.1,
+                orientation_degrees: 0,
+                average_confidence: 0.84,
+                blocks: [],
+                lines: [],
+                words,
+              },
+            ],
+          }
+        : null,
+    };
+
+    const wrapper = trackWrapper(
+      mount(OcrResultSplitView, {
+        props: { scan: scanWithWords },
+      }),
+    );
+
+    const syncTab = wrapper
+      .findAll('button[role="tab"]')
+      .find((btn) => btn.text().includes('Word sync'));
+    expect(syncTab).toBeDefined();
+    await syncTab?.trigger('click');
+    await nextTick();
+
+    const chips = wrapper.findAll('.ocr-sv-chip');
+    expect(chips).toHaveLength(2);
+    expect(chips[0]?.attributes('aria-pressed')).toBe('false');
+    expect(chips[1]?.attributes('aria-pressed')).toBe('false');
+
+    await chips[0]?.trigger('click');
+    await nextTick();
+    expect(chips[0]?.attributes('aria-pressed')).toBe('true');
+    expect(chips[1]?.attributes('aria-pressed')).toBe('false');
+
+    await chips[1]?.trigger('click');
+    await nextTick();
+    expect(chips[0]?.attributes('aria-pressed')).toBe('false');
+    expect(chips[1]?.attributes('aria-pressed')).toBe('true');
+  });
+});
+
+describe('useOcrMapper', () => {
+  it('resets all loading flags to false when reset() aborts in-flight requests', async () => {
+    const commitResp: TargetCommitResponse = {
+      status: 'committed',
+      model_type: 'App\\Models\\Record',
+      model_id: '77',
+      model_summary: 'REF-77',
+      diff: null,
+      undo_token: 'undo-inflight-77',
+      undo_expires_at: '2026-12-24T18:00:00Z',
+      extraction_id: 'ext-77',
+      chain_of_custody_hash: 'sha256-77',
+    };
+
+    const signals: AbortSignal[] = [];
+    const hangUntilAborted = (_input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const signal = init?.signal;
+      if (signal !== null && signal !== undefined) {
+        signals.push(signal);
+      }
+      return new Promise<Response>((_, reject) => {
+        if (signal === null || signal === undefined) {
+          return;
+        }
+        signal.addEventListener(
+          'abort',
+          () => reject(new DOMException('Aborted', 'AbortError')),
+          { once: true },
+        );
+      });
+    };
+
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse(commitResp, 201))
+      .mockImplementation(hangUntilAborted);
+    vi.stubGlobal('fetch', fetchMock);
+
+    const mapper = runInScope(() => useOcrMapper('record', { scanId: 'scan-inflight' }));
+    const initialCommit = await mapper.commit(true);
+    expect(initialCommit?.undo_token).toBe('undo-inflight-77');
+
+    const schemaPromise = mapper.loadSchema();
+    const validatePromise = mapper.validateAll();
+    const commitPromise = mapper.commit(true);
+    const undoPromise = mapper.undoCommit();
+
+    expect(mapper.isLoadingSchema.value).toBe(true);
+    expect(mapper.isValidating.value).toBe(true);
+    expect(mapper.isCommitting.value).toBe(true);
+    expect(mapper.isUndoing.value).toBe(true);
+
+    mapper.reset();
+
+    expect(mapper.isLoadingSchema.value).toBe(false);
+    expect(mapper.isValidating.value).toBe(false);
+    expect(mapper.isCommitting.value).toBe(false);
+    expect(mapper.isUndoing.value).toBe(false);
+    expect(signals).toHaveLength(4);
+    for (const signal of signals) {
+      expect(signal.aborted).toBe(true);
+    }
+
+    await Promise.all([schemaPromise, validatePromise, commitPromise, undoPromise]);
+
+    expect(mapper.isLoadingSchema.value).toBe(false);
+    expect(mapper.isValidating.value).toBe(false);
+    expect(mapper.isCommitting.value).toBe(false);
+    expect(mapper.isUndoing.value).toBe(false);
+  });
+});
+
+describe('sseClient', () => {
+  it('delivers done event fields when structured_data is an empty JSON array', async () => {
+    const rawDone = JSON.stringify({
+      content: 'Cleaned summary',
+      structured_data: [],
+      input_tokens: 18,
+      output_tokens: 9,
+      audit_log_id: 'aud-empty-arr',
+    });
+
+    const parsed = parseAiSseEvent('done', rawDone);
+    expect(parsed).not.toBeNull();
+    expect(parsed?.event).toBe('done');
+    if (parsed?.event === 'done') {
+      expect(parsed.data.content).toBe('Cleaned summary');
+      expect(parsed.data.input_tokens).toBe(18);
+      expect(parsed.data.output_tokens).toBe(9);
+      expect(parsed.data.audit_log_id).toBe('aud-empty-arr');
+      expect(Array.isArray(parsed.data.structured_data)).toBe(false);
+    }
+
+    // Non-empty array remains invalid.
+    const invalidDone = JSON.stringify({
+      content: 'Bad payload',
+      structured_data: ['unexpected'],
+      input_tokens: 1,
+      output_tokens: 1,
+      audit_log_id: null,
+    });
+    expect(parseAiSseEvent('done', invalidDone)).toBeNull();
+
+    // Verify end-to-end delivery through streamSsePost.
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        sseResponse([
+          'event: delta\ndata: {"text":"Cleaned summary"}\n\n',
+          `event: done\ndata: ${rawDone}\n\n`,
+        ]),
+      )
+      .mockResolvedValueOnce(jsonResponse(JSON.parse(rawDone), 200));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const streamedEvents: Array<ReturnType<typeof parseAiSseEvent>> = [];
+    await streamSsePost('/ocr/scans/scan-1/ai/assist', { stream: true }, {
+      parseEvent: (msg) => parseAiSseEvent(msg.event, msg.data),
+      onEvent: (event) => {
+        streamedEvents.push(event);
+      },
+    });
+
+    const streamedDone = streamedEvents.find((event) => event?.event === 'done');
+    expect(streamedDone).toBeDefined();
+    if (streamedDone?.event === 'done') {
+      expect(streamedDone.data.content).toBe('Cleaned summary');
+      expect(streamedDone.data.input_tokens).toBe(18);
+      expect(streamedDone.data.output_tokens).toBe(9);
+      expect(streamedDone.data.audit_log_id).toBe('aud-empty-arr');
+    }
+
+    const jsonFallbackEvents: Array<ReturnType<typeof parseAiSseEvent>> = [];
+    await streamSsePost('/ocr/scans/scan-1/ai/assist', { stream: false }, {
+      parseEvent: (msg) => parseAiSseEvent(msg.event, msg.data),
+      onEvent: (event) => {
+        jsonFallbackEvents.push(event);
+      },
+    });
+
+    expect(jsonFallbackEvents).toHaveLength(1);
+    const fallbackDone = jsonFallbackEvents[0];
+    expect(fallbackDone?.event).toBe('done');
+    if (fallbackDone?.event === 'done') {
+      expect(fallbackDone.data.content).toBe('Cleaned summary');
+      expect(fallbackDone.data.input_tokens).toBe(18);
+      expect(fallbackDone.data.output_tokens).toBe(9);
+      expect(fallbackDone.data.audit_log_id).toBe('aud-empty-arr');
+    }
   });
 });

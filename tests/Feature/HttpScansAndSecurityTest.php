@@ -2,21 +2,30 @@
 
 declare(strict_types=1);
 
+use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Foundation\Auth\User;
+use Illuminate\Http\Request;
 use Illuminate\Http\UploadedFile;
+use Illuminate\Queue\Middleware\RateLimited;
 use Illuminate\Support\Facades\File;
+use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\URL;
+use Phoenixpev\Anagnosis\Actions\TemplateCrudActions;
 use Phoenixpev\Anagnosis\Contracts\AntivirusScanner;
 use Phoenixpev\Anagnosis\Data\OcrDocumentInput;
 use Phoenixpev\Anagnosis\Data\OcrOptions;
 use Phoenixpev\Anagnosis\Data\OcrResult;
 use Phoenixpev\Anagnosis\Data\OcrTemplateData;
 use Phoenixpev\Anagnosis\Data\TemplateMatchResult;
+use Phoenixpev\Anagnosis\Exceptions\OcrException;
 use Phoenixpev\Anagnosis\Exceptions\SecurityViolationException;
+use Phoenixpev\Anagnosis\Jobs\ProcessOcrBatch;
+use Phoenixpev\Anagnosis\Jobs\ProcessOcrDocument;
 use Phoenixpev\Anagnosis\OcrManager;
 use Phoenixpev\Anagnosis\Pdf\PurePhpPdfInspector;
 use Phoenixpev\Anagnosis\Templates\DatabaseTemplateStore;
+use Phoenixpev\Anagnosis\Templates\TemplatePackValidator;
 use Phoenixpev\Anagnosis\Testing\OcrFake;
 use Phoenixpev\Anagnosis\Testing\OcrTestDocument;
 
@@ -507,4 +516,122 @@ it('forbids authenticated users from mutating or deleting global templates (HTTP
     expect($reloaded)->not->toBeNull();
     expect($reloaded?->name)->toBe('Global Shared Layout');
     expect($reloaded?->version)->toBe($global->version);
+});
+
+it('handles Request, ProcessOcrDocument, and ProcessOcrBatch in the ocr rate limiter without TypeError', function (): void {
+    config()->set('ocr.limits.rate_limit_per_minute', 60);
+
+    $limiter = RateLimiter::limiter('ocr');
+    expect($limiter)->toBeCallable();
+
+    $user = makeSecurityUser(71);
+    $authRequest = Request::create('/ocr/scans', 'POST', [], [], [], ['REMOTE_ADDR' => '198.51.100.10']);
+    $authRequest->setUserResolver(static fn (): User => $user);
+
+    $anonRequest = Request::create('/ocr/scans', 'POST', [], [], [], ['REMOTE_ADDR' => '198.51.100.11']);
+    $anonRequest->setUserResolver(static fn (): ?User => null);
+
+    $authLimit = $limiter($authRequest);
+    $anonLimit = $limiter($anonRequest);
+    expect($authLimit)->toBeInstanceOf(Limit::class);
+    expect($anonLimit)->toBeInstanceOf(Limit::class);
+
+    $docJob = new ProcessOcrDocument(scanId: 'scan-rl-1', driver: 'fixture', userId: '71');
+    $batchJob = new ProcessOcrBatch(batchId: 'batch-rl-1', scanIds: ['scan-rl-1'], driver: 'fixture', userId: '71');
+    $anonDocJob = new ProcessOcrDocument(scanId: 'scan-rl-2', driver: 'fixture', userId: null);
+    $anonBatchJob = new ProcessOcrBatch(batchId: 'batch-rl-2', scanIds: ['scan-rl-2'], driver: 'fixture', userId: null);
+
+    expect($limiter($docJob))->toBeInstanceOf(Limit::class);
+    expect($limiter($batchJob))->toBeInstanceOf(Limit::class);
+    expect($limiter($anonDocJob))->toBeInstanceOf(Limit::class);
+    expect($limiter($anonBatchJob))->toBeInstanceOf(Limit::class);
+
+    $middleware = new RateLimited('ocr');
+
+    $docRan = false;
+    $middleware->handle($docJob, static function () use (&$docRan): void {
+        $docRan = true;
+    });
+    expect($docRan)->toBeTrue();
+
+    $batchRan = false;
+    $middleware->handle($batchJob, static function () use (&$batchRan): void {
+        $batchRan = true;
+    });
+    expect($batchRan)->toBeTrue();
+});
+
+it('fails closed with 403 on TemplateCrudActions mutations when an authenticated user resolves to null owner', function (): void {
+    $migration = require dirname(__DIR__, 2).'/database/migrations/2026_01_01_000001_create_ocr_templates_table.php';
+    $migration->up();
+
+    config()->set('ocr.templates.store', 'database');
+    config()->set('ocr.templates.multi_tenant', true);
+    config()->set('ocr.templates.owner_resolver', static fn (): mixed => null);
+
+    try {
+        $store = app(DatabaseTemplateStore::class);
+        $global = $store->save(new OcrTemplateData(
+            id: null,
+            slug: 'tenant-fail-closed-tpl',
+            name: 'Tenant Fail Closed Template',
+            definition: ['zones' => []],
+        ), null);
+
+        $user = makeSecurityUser(44);
+        $actions = app(TemplateCrudActions::class);
+
+        $operations = [
+            'store' => static fn (): mixed => $actions->store([
+                'slug' => 'unauthorized-created-tpl',
+                'name' => 'Unauthorized Created Template',
+                'definition' => ['zones' => []],
+            ], $user),
+            'update' => static fn (): mixed => $actions->update('tenant-fail-closed-tpl', [
+                'name' => 'Tampered Name',
+                'definition' => ['zones' => []],
+            ], $user),
+            'destroy' => static fn (): mixed => $actions->destroy('tenant-fail-closed-tpl', $user),
+            'importPack' => static fn (): mixed => $actions->importPack([
+                'format' => TemplatePackValidator::FORMAT_IDENTIFIER,
+                'schema_version' => 1,
+                'exported_at' => '2026-12-24T00:00:00Z',
+                'templates' => [
+                    [
+                        'slug' => 'unauthorized-imported-tpl',
+                        'name' => 'Unauthorized Imported Template',
+                        'description' => null,
+                        'target_key' => null,
+                        'ocr_profile' => 'balanced',
+                        'mode' => 'standard',
+                        'schema_version' => 1,
+                        'version' => 1,
+                        'filename_pattern' => null,
+                        'auto_tags' => [],
+                        'definition' => ['zones' => []],
+                    ],
+                ],
+            ], $user),
+        ];
+
+        foreach ($operations as $operation => $callback) {
+            try {
+                $callback();
+                test()->fail("Expected TemplateCrudActions::{$operation}() to fail closed with HTTP 403.");
+            } catch (OcrException $e) {
+                expect($e->httpStatus, "operation {$operation} HTTP status")->toBe(403);
+                expect($e->errorCode, "operation {$operation} error code")->toBe('forbidden');
+            }
+        }
+
+        $reloaded = $store->find('tenant-fail-closed-tpl', null);
+        expect($reloaded)->not->toBeNull();
+        expect($reloaded?->name)->toBe('Tenant Fail Closed Template');
+        expect($reloaded?->version)->toBe($global->version);
+        expect($store->find('unauthorized-created-tpl', null))->toBeNull();
+        expect($store->find('unauthorized-imported-tpl', null))->toBeNull();
+    } finally {
+        config()->set('ocr.templates.multi_tenant', false);
+        config()->set('ocr.templates.owner_resolver', null);
+    }
 });
