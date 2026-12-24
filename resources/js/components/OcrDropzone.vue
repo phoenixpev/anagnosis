@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, shallowRef, useId, useTemplateRef, watch } from 'vue';
+import type { DeepReadonly } from 'vue';
 import { useOcr } from '../composables/useOcr';
 import type {
   CapabilitiesPayload,
@@ -63,7 +64,7 @@ const ocr = useOcr({
   targetKey,
 });
 
-const effectiveCapabilities = computed<CapabilitiesPayload | null>(
+const effectiveCapabilities = computed<DeepReadonly<CapabilitiesPayload> | null>(
   () => capabilities ?? ocr.capabilities.value,
 );
 
@@ -126,7 +127,7 @@ interface DriverOptionEntry {
 }
 
 const driverOptions = computed<DriverOptionEntry[]>(() => {
-  const map: Record<string, DriverCapability> = {
+  const map: Record<string, Readonly<DriverCapability>> = {
     ...(effectiveCapabilities.value?.drivers ?? {}),
   };
 

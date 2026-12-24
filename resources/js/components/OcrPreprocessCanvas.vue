@@ -66,7 +66,6 @@ const emit = defineEmits<{
   ];
 }>();
 
-const rootRef = useTemplateRef<HTMLElement>('rootEl');
 const stageRef = useTemplateRef<HTMLElement>('stageEl');
 const canvasRef = useTemplateRef<HTMLCanvasElement>('canvasEl');
 
@@ -631,7 +630,6 @@ onBeforeUnmount(() => {
 
 <template>
   <section
-    ref="rootEl"
     class="ocr-root ocr-panel ocr-preprocess"
     tabindex="-1"
     aria-label="Image pre-processing and redaction canvas"
