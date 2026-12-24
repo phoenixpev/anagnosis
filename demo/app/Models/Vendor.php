@@ -4,13 +4,14 @@ declare(strict_types=1);
 
 namespace App\Models;
 
+use Database\Factories\VendorFactory;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class Vendor extends Model
 {
-    /** @use HasFactory<\Database\Factories\VendorFactory> */
+    /** @use HasFactory<VendorFactory> */
     use HasFactory;
 
     /**
@@ -18,10 +19,10 @@ class Vendor extends Model
      */
     protected $fillable = [
         'name',
+        'slug',
         'email',
-        'tax_id',
-        'phone',
-        'website',
+        'tax_ref',
+        'country_code',
     ];
 
     /**
@@ -30,5 +31,13 @@ class Vendor extends Model
     public function invoices(): HasMany
     {
         return $this->hasMany(Invoice::class);
+    }
+
+    /**
+     * @return HasMany<Address, $this>
+     */
+    public function addresses(): HasMany
+    {
+        return $this->hasMany(Address::class);
     }
 }

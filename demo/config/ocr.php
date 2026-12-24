@@ -7,13 +7,13 @@ return [
     'default_profile' => env('OCR_PROFILE', 'balanced'),
 
     'database' => [
-        'connection' => env('OCR_DB_CONNECTION', null),
+        'connection' => env('OCR_DB_CONNECTION') ?: null,
         'morph_key_type' => env('OCR_MORPH_KEY_TYPE', 'string'),
     ],
 
     'workspace' => [
         'store' => env('OCR_WORKSPACE_STORE', 'cache'),
-        'cache_store' => env('OCR_CACHE_STORE', null),
+        'cache_store' => env('OCR_CACHE_STORE') ?: null,
         'cache_prefix' => env('OCR_CACHE_PREFIX', 'anagnosis'),
         'ttl_minutes' => (int) env('OCR_WORKSPACE_TTL_MINUTES', 60),
     ],
@@ -113,11 +113,11 @@ return [
     ],
 
     'ai' => [
-        'default' => env('OCR_AI_PROVIDER', null),
-        'fallback' => env('OCR_AI_FALLBACK_PROVIDER', null),
+        'default' => env('OCR_AI_PROVIDER') ?: null,
+        'fallback' => env('OCR_AI_FALLBACK_PROVIDER') ?: null,
         'allow_freeform_prompts' => true,
         'allow_image_context' => false,
-        'privacy_policy_url' => env('OCR_PRIVACY_POLICY_URL'),
+        'privacy_policy_url' => env('OCR_PRIVACY_POLICY_URL') ?: null,
         'consent_disclosure_version' => env('OCR_AI_DISCLOSURE_VERSION', '2026-01'),
         'pseudonymize_pii_default' => false,
         'quotas' => [
@@ -214,7 +214,7 @@ return [
     ],
 
     'queues' => [
-        'connection' => env('OCR_QUEUE_CONNECTION'),
+        'connection' => env('OCR_QUEUE_CONNECTION') ?: null,
         'queue' => env('OCR_QUEUE', 'ocr'),
         'max_concurrent_jobs' => (int) env('OCR_MAX_CONCURRENT_JOBS', 2),
         'broadcast_events' => (bool) env('OCR_BROADCAST_EVENTS', false),
