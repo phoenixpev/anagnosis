@@ -1,0 +1,845 @@
+import { flushPromises, mount } from '@vue/test-utils';
+import type { VueWrapper } from '@vue/test-utils';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { nextTick } from 'vue';
+import type {
+  AiCapabilities,
+  CapabilitiesPayload,
+  DataLocality,
+  PiiFinding,
+  PrivacyProfile,
+  ProvenanceEntry,
+  ScanResponse,
+  TemplateMatchResult,
+} from '../../types';
+import OcrAiAssistPanel from '../OcrAiAssistPanel.vue';
+import OcrAiConsentModal from '../OcrAiConsentModal.vue';
+import OcrDropzone from '../OcrDropzone.vue';
+import OcrPrivacyBadge from '../OcrPrivacyBadge.vue';
+import OcrSourceViewer from '../OcrSourceViewer.vue';
+import OcrTemplateMatchBanner from '../OcrTemplateMatchBanner.vue';
+
+const mountedWrappers: VueWrapper[] = [];
+
+function trackWrapper<T extends VueWrapper>(wrapper: T): T {
+  mountedWrappers.push(wrapper);
+  return wrapper;
+}
+
+function makePrivacyProfile(
+  locality: DataLocality,
+  overrides: Partial<PrivacyProfile> = {},
+): PrivacyProfile {
+  return {
+    provider_name:
+      locality === 'external'
+        ? 'Mock External AI'
+        : locality === 'self_hosted'
+          ? 'Local Ollama'
+          : 'Local Engine',
+    locality,
+    requires_consent: locality === 'external',
+    endpoint_region: locality === 'external' ? 'EU-West' : 'On-device',
+    privacy_policy_url: locality === 'external' ? 'https://example.test/privacy' : null,
+    pricing_hint: locality === 'external' ? '$0.00' : null,
+    ...overrides,
+  };
+}
+
+function makeCapabilities(overrides: Partial<CapabilitiesPayload> = {}): CapabilitiesPayload {
+  return {
+    default_driver: 'fixture',
+    default_profile: 'balanced',
+    workspace_store: 'cache',
+    limits: {
+      max_file_size_kb: 25600,
+      max_pdf_pages: 50,
+      max_image_megapixels: 50,
+    },
+    drivers: {
+      tesseract: {
+        available: false,
+        locality: 'local_server',
+        requires_consent: false,
+        unavailable_reason: "Binary 'tesseract' not found in PATH",
+      },
+      fixture: {
+        available: true,
+        locality: 'local_server',
+        requires_consent: false,
+        unavailable_reason: null,
+      },
+      browser_wasm: {
+        available: true,
+        locality: 'browser',
+        requires_consent: false,
+        unavailable_reason: null,
+      },
+    },
+    installed_languages: ['eng'],
+    profiles: ['fast_draft', 'balanced', 'mobile_photo'],
+    ai: {
+      enabled: false,
+      active_provider: null,
+      allow_freeform_prompts: false,
+      allow_image_context: false,
+      pseudonymize_pii_default: false,
+      privacy_profile: null,
+      consent_policy_hash: null,
+      actions: [],
+      providers: [],
+    },
+    targets: [],
+    ...overrides,
+  };
+}
+
+function makeAiCapabilities(overrides: Partial<AiCapabilities> = {}): AiCapabilities {
+  return {
+    enabled: true,
+    active_provider: 'fake',
+    allow_freeform_prompts: true,
+    allow_image_context: false,
+    pseudonymize_pii_default: false,
+    privacy_profile: makePrivacyProfile('external'),
+    consent_policy_hash: 'abcdef1234567890abcdef1234567890',
+    actions: [
+      {
+        key: 'clean_typos',
+        label: 'Clean OCR typos',
+        default_scope: 'text_only',
+        description: 'Fix common character misreads.',
+      },
+    ],
+    providers: ['fake'],
+    ...overrides,
+  };
+}
+
+function makeScanResponse(): ScanResponse {
+  return {
+    scan_id: 'scan-202',
+    status: 'completed',
+    progress: { processed_pages: 1, total_pages: 1, percent: 100 },
+    requires_password: false,
+    original_filename: 'unlocked.pdf',
+    preview_urls: { '1': '/ocr/scans/scan-202/pages/1/preview' },
+    redacted_preview_urls: {},
+    pii_findings: [],
+    result: {
+      id: 'scan-202',
+      text: 'Unlocked document content',
+      markdown: null,
+      average_confidence: 0.96,
+      file_hash: 'def456',
+      pages: [],
+      quality_report: {
+        overall_score: 94,
+        estimated_dpi: 300,
+        skew_angle_degrees: 0,
+        contrast_ratio: 0.9,
+        lighting_variance: 0.02,
+        blur_score: 0.95,
+        ink_coverage_ratio: 0.14,
+        tips: [],
+      },
+      structured_payload: null,
+      barcodes: [],
+      figures: [],
+      template_match: null,
+      extracted_fields: {},
+      trace: {
+        engine: 'fixture',
+        driver: 'fixture',
+        data_locality: 'local_server',
+        stage_timings_ms: { ocr: 3 },
+        cache_hit: false,
+        retry_count: 0,
+      },
+      duplicate_of: null,
+      warnings: [],
+    },
+  };
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+function sseResponse(events: readonly string[]): Response {
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of events) {
+        controller.enqueue(encoder.encode(chunk));
+      }
+      controller.close();
+    },
+  });
+  return new Response(stream, {
+    status: 200,
+    headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
+  });
+}
+
+function findCheckboxByLabel(wrapper: VueWrapper, labelText: string) {
+  const label = wrapper.findAll('label').find((el) => el.text().includes(labelText));
+  if (label === undefined) {
+    throw new Error(`Label containing "${labelText}" not found`);
+  }
+  const forId = label.attributes('for');
+  if (forId === undefined || forId === '') {
+    throw new Error(`Label "${labelText}" is missing a "for" attribute`);
+  }
+  return wrapper.find<HTMLInputElement>(`#${forId}`);
+}
+
+afterEach(() => {
+  while (mountedWrappers.length > 0) {
+    mountedWrappers.pop()?.unmount();
+  }
+  document.body.innerHTML = '';
+  document.body.style.overflow = '';
+  vi.unstubAllGlobals();
+});
+
+describe('OcrPrivacyBadge', () => {
+  it.each<[DataLocality, string, string, string]>([
+    ['browser', 'Browser Only', 'ocr-locality-browser', 'false'],
+    ['local_server', 'Local Server', 'ocr-locality-local-server', 'false'],
+    ['self_hosted', 'Self-Hosted AI', 'ocr-locality-self-hosted', 'false'],
+    ['external', 'External AI', 'ocr-locality-external', 'true'],
+  ])(
+    'renders locality cue for %s',
+    (locality, expectedLabel, expectedClass, expectedConsent) => {
+      const profile = makePrivacyProfile(locality);
+      const wrapper = trackWrapper(
+        mount(OcrPrivacyBadge, {
+          props: { privacyProfile: profile },
+        }),
+      );
+
+      expect(wrapper.attributes('role')).toBe('status');
+      expect(wrapper.attributes('data-locality')).toBe(locality);
+      expect(wrapper.attributes('data-requires-consent')).toBe(expectedConsent);
+      expect(wrapper.classes()).toContain(expectedClass);
+      expect(wrapper.find('.ocr-privacy-label').text()).toBe(expectedLabel);
+
+      if (locality === 'external') {
+        expect(wrapper.text()).toContain('Consent Required');
+        expect(wrapper.attributes('aria-label')).toBe('External AI (Consent Required)');
+        expect(wrapper.attributes('title')).toContain('Mock External AI');
+        expect(wrapper.attributes('title')).toContain('EU-West');
+      } else {
+        expect(wrapper.find('.ocr-privacy-consent-hint').exists()).toBe(false);
+        expect(wrapper.attributes('aria-label')).toBe(expectedLabel);
+      }
+    },
+  );
+
+  it('falls back to driverLocality when privacyProfile is null and hides hint in compact mode', () => {
+    const defaultNull = trackWrapper(
+      mount(OcrPrivacyBadge, {
+        props: { privacyProfile: null },
+      }),
+    );
+    expect(defaultNull.attributes('data-locality')).toBe('local_server');
+    expect(defaultNull.find('.ocr-privacy-label').text()).toBe('Local Server');
+
+    const browserFallback = trackWrapper(
+      mount(OcrPrivacyBadge, {
+        props: { privacyProfile: null, driverLocality: 'browser' },
+      }),
+    );
+    expect(browserFallback.attributes('data-locality')).toBe('browser');
+    expect(browserFallback.find('.ocr-privacy-label').text()).toBe('Browser Only');
+
+    const compactExternal = trackWrapper(
+      mount(OcrPrivacyBadge, {
+        props: { privacyProfile: makePrivacyProfile('external'), compact: true },
+      }),
+    );
+    expect(compactExternal.find('.ocr-privacy-consent-hint').exists()).toBe(false);
+  });
+});
+
+describe('OcrAiConsentModal', () => {
+  const samplePii: PiiFinding[] = Array.from({ length: 10 }, (_, idx) => ({
+    type: 'email',
+    match_preview: `u${idx}***@example.test`,
+    start_offset: idx * 20,
+    end_offset: idx * 20 + 18,
+    page: 1,
+    bbox: null,
+    confidence: 0.99,
+  }));
+
+  it('gates Confirm on an unchecked-by-default checkbox, emits pseudonymize toggle, and resets on reopen', async () => {
+    const wrapper = trackWrapper(
+      mount(OcrAiConsentModal, {
+        props: {
+          open: true,
+          privacyProfile: makePrivacyProfile('external'),
+          consentPolicyHash: 'abcdef1234567890abcdef1234567890',
+          piiFindings: samplePii,
+          payloadPreview: 'Sample text to review before sending',
+          estimatedTokens: 128,
+          estimatedCost: '$0.002',
+          strippedSensitiveFields: ['tax_ref'],
+          pseudonymizePii: false,
+        },
+        global: {
+          stubs: { Teleport: true },
+        },
+      }),
+    );
+    await nextTick();
+
+    const confirmBtn = wrapper
+      .findAll('button')
+      .find((btn) => btn.text().includes('Confirm & Send'));
+    expect(confirmBtn).toBeDefined();
+    expect(confirmBtn?.attributes('disabled')).toBeDefined();
+
+    // Clicking disabled Confirm emits nothing
+    await confirmBtn?.trigger('click');
+    expect(wrapper.emitted('confirm')).toBeUndefined();
+
+    // PII warning renders masked previews with overflow badge
+    const alert = wrapper.find('[role="alert"]');
+    expect(alert.exists()).toBe(true);
+    expect(alert.text()).toContain('10 items');
+    expect(alert.text()).toContain('u0***@example.test');
+    expect(alert.text()).toContain('+2 more');
+    expect(wrapper.text()).toContain('tax_ref');
+
+    // Toggle pseudonymize + check confirmation checkbox
+    const pseudoCheckbox = findCheckboxByLabel(wrapper, 'Pseudonymize detected personal data');
+    const consentCheckbox = findCheckboxByLabel(wrapper, 'I understand and consent');
+    await pseudoCheckbox.setValue(true);
+    await consentCheckbox.setValue(true);
+
+    expect(confirmBtn?.attributes('disabled')).toBeUndefined();
+    await confirmBtn?.trigger('click');
+    expect(wrapper.emitted('confirm')).toEqual([[{ pseudonymizePii: true }]]);
+
+    // Closing and reopening resets confirmation checkbox to unchecked
+    await wrapper.setProps({ open: false });
+    await wrapper.setProps({ open: true });
+    await nextTick();
+
+    const reopenedCheckbox = findCheckboxByLabel(wrapper, 'I understand and consent');
+    expect(reopenedCheckbox.element.checked).toBe(false);
+    const reopenedConfirm = wrapper
+      .findAll('button')
+      .find((btn) => btn.text().includes('Confirm & Send'));
+    expect(reopenedConfirm?.attributes('disabled')).toBeDefined();
+  });
+
+  it('expands Payload Inspector, emits open-redaction, cancels on Escape/backdrop, and rejects unsafe policy URLs', async () => {
+    const wrapper = trackWrapper(
+      mount(OcrAiConsentModal, {
+        props: {
+          open: true,
+          privacyProfile: makePrivacyProfile('external', {
+            privacy_policy_url: 'javascript:alert(1)',
+          }),
+          payloadPreview: 'Inspectable payload text',
+          estimatedTokens: 64,
+          estimatedCost: '$0.001',
+        },
+        attachTo: document.body,
+      }),
+    );
+    await nextTick();
+
+    const dialog = document.body.querySelector('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog?.querySelector('a[href]')).toBeNull();
+
+    const inspectorBtn = dialog?.querySelector<HTMLButtonElement>('.ocr-consent-inspector-toggle');
+    expect(inspectorBtn?.getAttribute('aria-expanded')).toBe('false');
+    inspectorBtn?.click();
+    await nextTick();
+    expect(inspectorBtn?.getAttribute('aria-expanded')).toBe('true');
+    expect(dialog?.textContent).toContain('Inspectable payload text');
+    expect(dialog?.textContent).toContain('64');
+    expect(dialog?.textContent).toContain('$0.001');
+
+    // Escape closes modal
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await nextTick();
+    expect(wrapper.emitted('cancel')).toHaveLength(1);
+
+    // Backdrop click emits cancel, inner panel click does not
+    const backdrop = document.body.querySelector<HTMLElement>('.ocr-modal-backdrop');
+    dialog?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    await nextTick();
+    expect(wrapper.emitted('cancel')).toHaveLength(1);
+
+    backdrop?.dispatchEvent(new MouseEvent('click', { bubbles: false }));
+    await nextTick();
+    expect(wrapper.emitted('cancel')).toHaveLength(2);
+
+    // Safe https URL renders link
+    await wrapper.setProps({
+      privacyProfile: makePrivacyProfile('external', {
+        privacy_policy_url: 'https://example.test/privacy',
+      }),
+    });
+    await nextTick();
+    const link = document.body.querySelector('a[href="https://example.test/privacy"]');
+    expect(link?.getAttribute('rel')).toBe('noopener noreferrer');
+
+    const redactBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Redact First'),
+    );
+    redactBtn?.click();
+    await nextTick();
+    expect(wrapper.emitted('open-redaction')).toHaveLength(1);
+  });
+});
+
+describe('OcrAiAssistPanel', () => {
+  it('stays completely hidden when AI is disabled or null without fetching', () => {
+    const fetchMock = vi.fn<typeof fetch>();
+    vi.stubGlobal('fetch', fetchMock);
+
+    const disabledWrapper = trackWrapper(
+      mount(OcrAiAssistPanel, {
+        props: {
+          scanId: 'scan-1',
+          capabilities: makeAiCapabilities({ enabled: false, active_provider: null, privacy_profile: null }),
+        },
+        global: { stubs: { Teleport: true } },
+      }),
+    );
+    expect(disabledWrapper.find('section').exists()).toBe(false);
+
+    const nullWrapper = trackWrapper(
+      mount(OcrAiAssistPanel, {
+        props: {
+          scanId: 'scan-1',
+          capabilities: null,
+        },
+        global: { stubs: { Teleport: true } },
+      }),
+    );
+    expect(nullWrapper.find('section').exists()).toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('renders when enabled, enforces consent modal before SSE streaming, shows grounding, and emits apply-text', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      sseResponse([
+        'event: delta\ndata: {"text":"Clean text"}\n\n',
+        'event: grounding\ndata: {"fields":{"ref":{"grounded":true,"matched_word_confidence":0.98},"note":{"grounded":false,"badge":"unverified"}}}\n\n',
+        'event: done\ndata: {"content":"Clean text","structured_data":null,"input_tokens":20,"output_tokens":5,"audit_log_id":"aud-1"}\n\n',
+      ]),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const wrapper = trackWrapper(
+      mount(OcrAiAssistPanel, {
+        props: {
+          scanId: 'scan-1',
+          ocrText: 'Contact alice@example.test',
+          capabilities: makeAiCapabilities(),
+        },
+        global: { stubs: { Teleport: true } },
+      }),
+    );
+
+    expect(wrapper.find('section').exists()).toBe(true);
+    expect(wrapper.text()).toContain('AI Assist');
+    expect(wrapper.find('option[value="image_and_text"]').attributes('disabled')).toBeDefined();
+
+    // Clicking action opens consent modal without hitting fetch
+    const actionBtn = wrapper
+      .findAll('button')
+      .find((btn) => btn.text().includes('Clean OCR typos'));
+    await actionBtn?.trigger('click');
+    await nextTick();
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(true);
+
+    // Check consent and confirm
+    await findCheckboxByLabel(wrapper, 'I understand and consent').setValue(true);
+    const confirmBtn = wrapper
+      .findAll('button')
+      .find((btn) => btn.text().includes('Confirm & Send'));
+    await confirmBtn?.trigger('click');
+    await flushPromises();
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(wrapper.find('.ocr-ai-stream-pre').text()).toBe('Clean text');
+    expect(wrapper.text()).toContain('verified 98%');
+    expect(wrapper.text()).toContain('unverified');
+
+    const applyBtn = wrapper.findAll('button').find((btn) => btn.text().includes('Apply Text'));
+    await applyBtn?.trigger('click');
+    expect(wrapper.emitted('apply-text')).toEqual([['Clean text']]);
+  });
+
+  it('streams directly without consent modal for self_hosted providers and hides freeform form when disabled', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      sseResponse([
+        'event: delta\ndata: {"text":"Local result"}\n\n',
+        'event: done\ndata: {"content":"Local result","structured_data":null,"input_tokens":10,"output_tokens":4,"audit_log_id":null}\n\n',
+      ]),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const wrapper = trackWrapper(
+      mount(OcrAiAssistPanel, {
+        props: {
+          scanId: 'scan-1',
+          capabilities: makeAiCapabilities({
+            active_provider: 'ollama',
+            allow_freeform_prompts: false,
+            privacy_profile: makePrivacyProfile('self_hosted'),
+            consent_policy_hash: null,
+          }),
+        },
+        global: { stubs: { Teleport: true } },
+      }),
+    );
+
+    expect(wrapper.find('textarea').exists()).toBe(false);
+    const actionBtn = wrapper
+      .findAll('button')
+      .find((btn) => btn.text().includes('Clean OCR typos'));
+    await actionBtn?.trigger('click');
+    await flushPromises();
+
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(wrapper.find('.ocr-ai-stream-pre').text()).toBe('Local result');
+  });
+});
+
+describe('OcrDropzone', () => {
+  it('disables unavailable drivers and renders accessible reason hints', async () => {
+    const wrapper = trackWrapper(
+      mount(OcrDropzone, {
+        props: {
+          capabilities: makeCapabilities(),
+        },
+      }),
+    );
+    await nextTick();
+
+    const tesseractOption = wrapper.find('option[value="tesseract"]');
+    expect(tesseractOption.attributes('disabled')).toBeDefined();
+    expect(tesseractOption.text()).toContain('(Unavailable)');
+    expect(tesseractOption.attributes('title')).toBe("Binary 'tesseract' not found in PATH");
+
+    const fixtureOption = wrapper.find('option[value="fixture"]');
+    expect(fixtureOption.attributes('disabled')).toBeUndefined();
+    expect(wrapper.find('.ocr-dropzone-hints').text()).toContain(
+      "Binary 'tesseract' not found in PATH",
+    );
+    expect(wrapper.find<HTMLSelectElement>('select').element.value).toBe('fixture');
+  });
+
+  it('prompts inline on pdf_password_required, clears password after submit, and hides prompt on unlock', async () => {
+    const completed = makeScanResponse();
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        jsonResponse(
+          {
+            code: 'pdf_password_required',
+            message: 'This PDF is password protected.',
+            scan_id: 'scan-locked',
+          },
+          422,
+        ),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(
+          {
+            code: 'pdf_password_required',
+            message: 'Incorrect password.',
+            scan_id: 'scan-locked',
+          },
+          422,
+        ),
+      )
+      .mockResolvedValueOnce(jsonResponse(completed, 200));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const wrapper = trackWrapper(
+      mount(OcrDropzone, {
+        props: {
+          capabilities: makeCapabilities(),
+        },
+      }),
+    );
+    await nextTick();
+
+    const pdfFile = new File(['%PDF-encrypted'], 'protected.pdf', { type: 'application/pdf' });
+    const fileInput = wrapper.find('input[type="file"]');
+    Object.defineProperty(fileInput.element, 'files', {
+      value: [pdfFile],
+      configurable: true,
+    });
+    await fileInput.trigger('change');
+    await flushPromises();
+
+    expect(wrapper.emitted('password-required')).toHaveLength(1);
+    const passwordInput = wrapper.find<HTMLInputElement>('input[type="password"]');
+    expect(passwordInput.exists()).toBe(true);
+    expect(passwordInput.attributes('autocomplete')).toBe('off');
+
+    // Wrong password attempt: re-mounted prompt must be empty (secret cleared)
+    await passwordInput.setValue('wrong-secret');
+    await wrapper.find('.ocr-dropzone-password').trigger('submit');
+    await flushPromises();
+
+    const wrongRetryBody = fetchMock.mock.calls[1]?.[1]?.body;
+    expect(wrongRetryBody).toBeInstanceOf(FormData);
+    if (wrongRetryBody instanceof FormData) {
+      expect(wrongRetryBody.get('pdf_password')).toBe('wrong-secret');
+    }
+
+    const repromptInput = wrapper.find<HTMLInputElement>('input[type="password"]');
+    expect(repromptInput.exists()).toBe(true);
+    expect(repromptInput.element.value).toBe('');
+
+    // Valid password unlocks PDF and hides the inline prompt
+    await repromptInput.setValue('unlock-me');
+    await wrapper.find('.ocr-dropzone-password').trigger('submit');
+    await flushPromises();
+
+    const retryBody = fetchMock.mock.calls[2]?.[1]?.body;
+    expect(retryBody).toBeInstanceOf(FormData);
+    if (retryBody instanceof FormData) {
+      expect(retryBody.get('pdf_password')).toBe('unlock-me');
+    }
+
+    expect(wrapper.find('input[type="password"]').exists()).toBe(false);
+    expect(wrapper.emitted('scanned')).toEqual([[completed]]);
+  });
+
+  it('shows progress with Cancel during scan and displays alert on failure', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      jsonResponse({ message: 'Server failed' }, 500),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const wrapper = trackWrapper(
+      mount(OcrDropzone, {
+        props: {
+          capabilities: makeCapabilities(),
+        },
+      }),
+    );
+    await nextTick();
+
+    const fileInput = wrapper.find('input[type="file"]');
+    Object.defineProperty(fileInput.element, 'files', {
+      value: [new File(['bad'], 'broken.png', { type: 'image/png' })],
+      configurable: true,
+    });
+    await fileInput.trigger('change');
+    await flushPromises();
+
+    expect(wrapper.find('[role="alert"]').text()).toContain('Server failed');
+    expect(wrapper.emitted('error')).toEqual([['Server failed']]);
+  });
+});
+
+describe('OcrTemplateMatchBanner', () => {
+  const autoMatch: TemplateMatchResult = {
+    decision: 'auto_applied',
+    applied_template_id: 'tpl-1',
+    applied_template_name: 'Acme Standard Layout',
+    score: 0.93,
+    shift: { dx: 0.012, dy: -0.008, sx: 1, sy: 1 },
+    candidates: [
+      {
+        template_id: 'tpl-1',
+        name: 'Acme Standard Layout',
+        score: 0.93,
+        text_score: 0.96,
+        layout_score: 0.91,
+        visual_score: 0.88,
+        structure_score: 1,
+        matched_anchors: ['ACME SUPPLIES'],
+        failed_anchors: [],
+        negative_anchor_triggered: false,
+      },
+    ],
+  };
+
+  it('renders auto_applied state with score, shift vector, and clear-template emit', async () => {
+    const wrapper = trackWrapper(
+      mount(OcrTemplateMatchBanner, {
+        props: { match: autoMatch },
+      }),
+    );
+
+    expect(wrapper.attributes('data-decision')).toBe('auto_applied');
+    expect(wrapper.classes()).toContain('ocr-match-banner-applied');
+    expect(wrapper.text()).toContain('Template auto-applied: Acme Standard Layout');
+    expect(wrapper.text()).toContain('93% match');
+    expect(wrapper.text()).toContain('dx +0.012, dy -0.008');
+
+    const clearBtn = wrapper
+      .findAll('button')
+      .find((btn) => btn.text().includes('Clear Template'));
+    await clearBtn?.trigger('click');
+    expect(wrapper.emitted('clear-template')).toHaveLength(1);
+  });
+
+  it('renders suggested state with Apply action and expandable score breakdown', async () => {
+    const suggested: TemplateMatchResult = {
+      decision: 'suggested',
+      applied_template_id: null,
+      applied_template_name: null,
+      score: 0.74,
+      shift: null,
+      candidates: [
+        {
+          template_id: 'tpl-2',
+          name: 'Utility Statement',
+          score: 0.74,
+          text_score: 0.8,
+          layout_score: 0.72,
+          visual_score: 0.65,
+          structure_score: 0.9,
+          matched_anchors: ['Account Number'],
+          failed_anchors: ['Meter Reading'],
+          negative_anchor_triggered: true,
+        },
+      ],
+    };
+
+    const wrapper = trackWrapper(
+      mount(OcrTemplateMatchBanner, {
+        props: { match: suggested },
+      }),
+    );
+
+    expect(wrapper.attributes('data-decision')).toBe('suggested');
+    expect(wrapper.classes()).toContain('ocr-severity-warning');
+    expect(wrapper.text()).toContain('Suggested template: Utility Statement');
+    expect(wrapper.text()).toContain('74% match');
+
+    const detailsBtn = wrapper
+      .findAll('button')
+      .find((btn) => btn.text().includes('Score details'));
+    expect(detailsBtn?.attributes('aria-expanded')).toBe('false');
+    await detailsBtn?.trigger('click');
+
+    expect(detailsBtn?.attributes('aria-expanded')).toBe('true');
+    expect(wrapper.text()).toContain('80%');
+    expect(wrapper.text()).toContain('Account Number');
+    expect(wrapper.text()).toContain('Meter Reading');
+    expect(wrapper.text()).toContain('Negative anchor triggered');
+
+    const applyBtn = wrapper.findAll('button').find((btn) => btn.text() === 'Apply');
+    await applyBtn?.trigger('click');
+    expect(wrapper.emitted('change-template')).toEqual([['tpl-2']]);
+  });
+
+  it('renders none state when match is null or decision is none', () => {
+    const wrapper = trackWrapper(
+      mount(OcrTemplateMatchBanner, {
+        props: { match: null },
+      }),
+    );
+
+    expect(wrapper.attributes('data-decision')).toBe('none');
+    expect(wrapper.classes()).toContain('ocr-panel-muted');
+    expect(wrapper.text()).toContain('No template matched');
+    expect(wrapper.find('.ocr-match-score').exists()).toBe(false);
+    expect(wrapper.findAll('button').some((b) => b.text().includes('Clear Template'))).toBe(false);
+  });
+});
+
+describe('OcrSourceViewer', () => {
+  it('highlights provenance bbox with confidence pill bands and resets image failure on URL change', async () => {
+    const provenance: Record<string, ProvenanceEntry> = {
+      high_field: {
+        page: 2,
+        bbox: { x: 0.1, y: 0.2, w: 0.3, h: 0.05 },
+        raw_text: 'REF-2026-001',
+        confidence: 0.94,
+        source: 'template',
+        template_version: 1,
+      },
+      medium_field: {
+        page: 1,
+        bbox: { x: 0.2, y: 0.3, w: 0.001, h: 0.002 },
+        raw_text: 'EST-72',
+        confidence: 0.72,
+        source: 'ocr',
+        template_version: null,
+      },
+      low_field: {
+        page: 1,
+        bbox: null,
+        raw_text: 'BLURRY',
+        confidence: 0.42,
+        source: 'manual',
+        template_version: null,
+      },
+    };
+
+    const wrapper = trackWrapper(
+      mount(OcrSourceViewer, {
+        props: {
+          previewUrl: '/ocr/scans/s1/pages/2/preview',
+          provenance,
+          activeField: 'high_field',
+        },
+      }),
+    );
+
+    expect(wrapper.text()).toContain('Page 2');
+    expect(wrapper.text()).toContain('94%');
+    expect(wrapper.text()).toContain('Template');
+    expect(wrapper.text()).toContain('REF-2026-001');
+    expect(wrapper.find('.ocr-confidence-high').exists()).toBe(true);
+
+    const highlight = wrapper.find('.ocr-source-highlight');
+    expect(highlight.exists()).toBe(true);
+    expect(highlight.attributes('style')).toContain('left: 10%');
+    expect(highlight.attributes('style')).toContain('top: 20%');
+    expect(highlight.attributes('style')).toContain('width: 30%');
+    expect(highlight.attributes('style')).toContain('height: 5%');
+    expect(wrapper.find('[aria-live="polite"]').text()).toContain('Highlighting high_field on page 2, confidence 94%.');
+
+    // Medium confidence enforces minimum 0.5% highlight dimensions
+    await wrapper.setProps({ activeField: 'medium_field' });
+    expect(wrapper.find('.ocr-confidence-medium').text()).toBe('72%');
+    expect(wrapper.find('.ocr-source-highlight').attributes('style')).toContain('width: 0.5%');
+    expect(wrapper.find('.ocr-source-highlight').attributes('style')).toContain('height: 0.5%');
+
+    // Low confidence without bbox hides overlay and displays note
+    await wrapper.setProps({ activeField: 'low_field' });
+    expect(wrapper.find('.ocr-confidence-low').text()).toBe('42%');
+    expect(wrapper.find('.ocr-source-highlight').exists()).toBe(false);
+    expect(wrapper.text()).toContain('Recorded without bounding box coordinates (Manual).');
+
+    // Image error triggers fallback with coords; changing previewUrl resets error state
+    await wrapper.setProps({ activeField: 'high_field' });
+    await wrapper.find('img').trigger('error');
+    expect(wrapper.find('.ocr-source-empty').exists()).toBe(true);
+    expect(wrapper.find('.ocr-source-empty-coords').text()).toContain('x: 0.100');
+
+    await wrapper.setProps({ previewUrl: '/ocr/scans/s1/pages/2/preview?v=2' });
+    expect(wrapper.find('img').exists()).toBe(true);
+    expect(wrapper.find('.ocr-source-empty').exists()).toBe(false);
+
+    // Missing provenance entry displays helpful notice
+    await wrapper.setProps({ activeField: 'unknown_field' });
+    expect(wrapper.text()).toContain('No source region recorded for this field.');
+  });
+});
