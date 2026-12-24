@@ -6,12 +6,14 @@ import type {
   OcrFontFamily,
   OcrLine,
   OcrPageResult,
+  OcrProfile,
   OcrWarning,
   OcrWord,
   Point2D,
+  QuadPoints,
   ScanResponse,
 } from '../types';
-import { clamp, clampBbox } from '../utils/geometry';
+import { clamp, clampBbox, defaultQuadForRect } from '../utils/geometry';
 import { formatTranslation, resolveTranslations } from '../utils/i18n';
 import type { PartialOcrTranslations } from '../utils/i18n';
 
@@ -26,6 +28,9 @@ const {
   lineStripMode = false,
   fontFamily = 'default',
   showMinimap = false,
+  dewarpEnabled = true,
+  isDewarping = false,
+  isDewarped = false,
   exportFormats = undefined,
   translations = null,
 } = defineProps<{
@@ -39,6 +44,9 @@ const {
   lineStripMode?: boolean;
   fontFamily?: OcrFontFamily;
   showMinimap?: boolean;
+  dewarpEnabled?: boolean;
+  isDewarping?: boolean;
+  isDewarped?: boolean;
   exportFormats?: readonly ExportFormat[];
   translations?: PartialOcrTranslations | null;
 }>();
@@ -51,6 +59,15 @@ const emit = defineEmits<{
   'update:showMinimap': [enabled: boolean];
   'word-click': [word: OcrWord, event: MouseEvent | KeyboardEvent];
   'reocr-region': [payload: { page: number; bbox: BoundingBox }];
+  'dewarp-apply': [
+    payload: {
+      page: number;
+      mode: 'auto_book' | 'perspective';
+      quad: QuadPoints | null;
+      profile: OcrProfile;
+    },
+  ];
+  'dewarp-revert': [payload: { page: number }];
   'save-as-template': [];
   export: [format: ExportFormat];
 }>();
@@ -63,6 +80,7 @@ const syncTabId = useId();
 const editorPanelId = useId();
 const syncPanelId = useId();
 const fontSelectId = useId();
+const dewarpCornerHintId = useId();
 const exportContainerRef = useTemplateRef<HTMLElement>('exportContainerEl');
 const exportTriggerRef = useTemplateRef<HTMLButtonElement>('exportTriggerEl');
 const editorTabRef = useTemplateRef<HTMLButtonElement>('editorTabEl');
@@ -70,6 +88,9 @@ const syncTabRef = useTemplateRef<HTMLButtonElement>('syncTabEl');
 const pageCanvasRef = useTemplateRef<HTMLElement>('pageCanvasEl');
 const reocrToggleRef = useTemplateRef<HTMLButtonElement>('reocrToggleEl');
 const cancelDrawingBtnRef = useTemplateRef<HTMLButtonElement>('cancelDrawingBtnEl');
+const dewarpBarRef = useTemplateRef<HTMLElement>('dewarpBarEl');
+const dewarpToggleRef = useTemplateRef<HTMLButtonElement>('dewarpToggleEl');
+const dewarpDoneBtnRef = useTemplateRef<HTMLButtonElement>('dewarpDoneBtnEl');
 const wordButtonRefs = new Map<number, HTMLButtonElement>();
 const syncChipRefs = new Map<number, HTMLButtonElement>();
 const exportItemRefs = new Map<number, HTMLButtonElement>();
@@ -90,10 +111,23 @@ const localShowMinimap = shallowRef<boolean>(showMinimap);
 const reocrMode = shallowRef<boolean>(false);
 const reocrDraftRect = shallowRef<BoundingBox | null>(null);
 const lastReocrRect = shallowRef<BoundingBox | null>(null);
+const dewarpMode = shallowRef<boolean>(false);
+const perspectiveHandlesActive = shallowRef<boolean>(false);
+const dewarpQuad = shallowRef<QuadPoints>(defaultQuadForRect(1, 1));
 const naturalImageDims = shallowRef<{ w: number; h: number } | null>(null);
 const liveAnnouncement = shallowRef<string>('');
 let reocrStart: Point2D | null = null;
 let activeReocrPointerId: number | null = null;
+let activeCornerIndex: 0 | 1 | 2 | 3 | null = null;
+let activeCornerPointerId: number | null = null;
+let activeCornerButton: HTMLButtonElement | null = null;
+
+const DEWARP_CORNER_LABELS: readonly string[] = [
+  'Top-left dewarp corner',
+  'Top-right dewarp corner',
+  'Bottom-right dewarp corner',
+  'Bottom-left dewarp corner',
+];
 
 const ALL_EXPORT_FORMATS: ReadonlyArray<{ format: ExportFormat; label: string }> = [
   { format: 'txt', label: 'Plain Text (.txt)' },
@@ -143,6 +177,7 @@ watch(
       selectedWordIndex.value = null;
       cancelReocrSelection();
       lastReocrRect.value = null;
+      resetDewarpState();
     }
     currentPageNumber.value = nextPage;
   },
@@ -154,6 +189,7 @@ watch(
     selectedWordIndex.value = null;
     cancelReocrSelection();
     lastReocrRect.value = null;
+    resetDewarpState();
   },
 );
 
@@ -248,8 +284,25 @@ const currentPreviewUrl = computed<string | null>(() => {
   return scan.preview_urls[key] ?? null;
 });
 
-watch(currentPreviewUrl, () => {
+watch(currentPreviewUrl, (next) => {
   naturalImageDims.value = null;
+  if (next === null && dewarpMode.value) {
+    resetDewarpState();
+  }
+});
+
+const dewarpPolygonSvg = computed<string>(() =>
+  dewarpQuad.value.map((pt) => `${pt.x * 100},${pt.y * 100}`).join(' '),
+);
+
+const dewarpBarMessage = computed<string>(() => {
+  if (isDewarping) {
+    return t.value.viewer.dewarp_working;
+  }
+  if (dewarpMode.value) {
+    return t.value.viewer.dewarp_banner;
+  }
+  return 'Dewarped preview active';
 });
 
 function onPreviewImageLoad(event: Event): void {
@@ -408,6 +461,7 @@ function bboxStyle(bbox: BoundingBox): Record<string, string> {
 function handlePageSelect(pageNum: number): void {
   if (pageNum !== currentPageNumber.value) {
     lastReocrRect.value = null;
+    resetDewarpState();
   }
   currentPageNumber.value = pageNum;
   selectedWordIndex.value = null;
@@ -606,6 +660,19 @@ function onDocumentKeydown(event: KeyboardEvent): void {
     return;
   }
 
+  if (dewarpMode.value) {
+    event.preventDefault();
+    const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+    const shouldRestoreFocus =
+      activeEl === null ||
+      activeEl === document.body ||
+      activeEl === dewarpDoneBtnRef.value ||
+      (dewarpBarRef.value?.contains(activeEl) ?? false) ||
+      (pageCanvasRef.value?.contains(activeEl) ?? false);
+    closeDewarpMode(shouldRestoreFocus);
+    return;
+  }
+
   if (reocrMode.value) {
     event.preventDefault();
     const shouldRestoreFocus =
@@ -628,23 +695,26 @@ function detachDocumentListeners(): void {
   }
 }
 
-watch([exportMenuOpen, reocrMode, reocrDraftRect], ([menuOpen, reocrActive, draftRect]) => {
-  if (typeof document === 'undefined') {
-    return;
-  }
+watch(
+  [exportMenuOpen, reocrMode, reocrDraftRect, dewarpMode],
+  ([menuOpen, reocrActive, draftRect, dewarpActive]) => {
+    if (typeof document === 'undefined') {
+      return;
+    }
 
-  if (menuOpen) {
-    document.addEventListener('click', onDocumentClick);
-  } else {
-    document.removeEventListener('click', onDocumentClick);
-  }
+    if (menuOpen) {
+      document.addEventListener('click', onDocumentClick);
+    } else {
+      document.removeEventListener('click', onDocumentClick);
+    }
 
-  if (menuOpen || reocrActive || draftRect !== null) {
-    document.addEventListener('keydown', onDocumentKeydown);
-  } else {
-    document.removeEventListener('keydown', onDocumentKeydown);
-  }
-});
+    if (menuOpen || reocrActive || draftRect !== null || dewarpActive) {
+      document.addEventListener('keydown', onDocumentKeydown);
+    } else {
+      document.removeEventListener('keydown', onDocumentKeydown);
+    }
+  },
+);
 
 function isMismatchedPointer(event: PointerEvent): boolean {
   return (
@@ -792,13 +862,209 @@ function onFontFamilyChange(event: Event): void {
 }
 
 function toggleReocrMode(): void {
-  reocrMode.value = !reocrMode.value;
-  if (!reocrMode.value) {
+  const next = !reocrMode.value;
+  reocrMode.value = next;
+  if (next) {
+    dewarpMode.value = false;
+    perspectiveHandlesActive.value = false;
+    stopCornerPointerTracking();
+  } else {
     cancelReocrSelection();
   }
-  liveAnnouncement.value = reocrMode.value
+  liveAnnouncement.value = next
     ? t.value.viewer.reocr_draw_banner
     : 'Region re-OCR selection mode disabled.';
+}
+
+function cloneQuad(quad: QuadPoints): QuadPoints {
+  return [
+    { x: quad[0].x, y: quad[0].y },
+    { x: quad[1].x, y: quad[1].y },
+    { x: quad[2].x, y: quad[2].y },
+    { x: quad[3].x, y: quad[3].y },
+  ];
+}
+
+function stopCornerPointerTracking(): void {
+  const pointerId = activeCornerPointerId;
+  const targetBtn = activeCornerButton;
+  activeCornerIndex = null;
+  activeCornerPointerId = null;
+  activeCornerButton = null;
+
+  if (targetBtn !== null && pointerId !== null && typeof targetBtn.releasePointerCapture === 'function') {
+    try {
+      if (typeof targetBtn.hasPointerCapture !== 'function' || targetBtn.hasPointerCapture(pointerId)) {
+        targetBtn.releasePointerCapture(pointerId);
+      }
+    } catch {
+      // Ignore synthetic pointer events without an active capture.
+    }
+  }
+
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('pointermove', onDewarpCornerPointerMove);
+    window.removeEventListener('pointerup', onDewarpCornerPointerUp);
+    window.removeEventListener('pointercancel', onDewarpCornerPointerUp);
+  }
+}
+
+function resetDewarpState(): void {
+  stopCornerPointerTracking();
+  dewarpMode.value = false;
+  perspectiveHandlesActive.value = false;
+  dewarpQuad.value = defaultQuadForRect(1, 1);
+}
+
+function toggleDewarpMode(): void {
+  if (dewarpMode.value) {
+    closeDewarpMode(false);
+    return;
+  }
+  reocrMode.value = false;
+  cancelReocrSelection();
+  dewarpMode.value = true;
+  liveAnnouncement.value = t.value.viewer.dewarp_banner;
+}
+
+function closeDewarpMode(restoreFocus: boolean): void {
+  stopCornerPointerTracking();
+  dewarpMode.value = false;
+  perspectiveHandlesActive.value = false;
+  liveAnnouncement.value = 'Dewarp mode closed.';
+  if (restoreFocus && !isDewarping) {
+    void nextTick(() => {
+      dewarpToggleRef.value?.focus();
+    });
+  }
+}
+
+function togglePerspectiveHandles(): void {
+  const next = !perspectiveHandlesActive.value;
+  perspectiveHandlesActive.value = next;
+  if (!next) {
+    stopCornerPointerTracking();
+  }
+  liveAnnouncement.value = next
+    ? '4-corner perspective handles shown. Drag or use arrow keys to adjust.'
+    : '4-corner perspective handles hidden.';
+}
+
+function resetDewarpQuad(): void {
+  dewarpQuad.value = defaultQuadForRect(1, 1);
+  liveAnnouncement.value = 'Perspective corners reset.';
+}
+
+function emitAutoBookDewarp(): void {
+  const page = currentPage.value?.page_number ?? currentPageNumber.value;
+  emit('dewarp-apply', {
+    page,
+    mode: 'auto_book',
+    quad: null,
+    profile: 'book_page',
+  });
+  liveAnnouncement.value = t.value.viewer.dewarp_working;
+}
+
+function emitPerspectiveDewarp(): void {
+  const page = currentPage.value?.page_number ?? currentPageNumber.value;
+  emit('dewarp-apply', {
+    page,
+    mode: 'perspective',
+    quad: cloneQuad(dewarpQuad.value),
+    profile: 'mobile_photo',
+  });
+  liveAnnouncement.value = t.value.viewer.dewarp_working;
+}
+
+function emitDewarpRevert(): void {
+  const page = currentPage.value?.page_number ?? currentPageNumber.value;
+  emit('dewarp-revert', { page });
+  liveAnnouncement.value = 'Reverting to original page image.';
+}
+
+function onDewarpCornerPointerDown(index: 0 | 1 | 2 | 3, event: PointerEvent): void {
+  if (isDewarping || event.button !== 0 || activeCornerIndex !== null) {
+    return;
+  }
+  event.preventDefault();
+  activeCornerIndex = index;
+  activeCornerPointerId = typeof event.pointerId === 'number' ? event.pointerId : null;
+  activeCornerButton = event.currentTarget instanceof HTMLButtonElement ? event.currentTarget : null;
+
+  if (
+    activeCornerButton !== null &&
+    activeCornerPointerId !== null &&
+    typeof activeCornerButton.setPointerCapture === 'function'
+  ) {
+    try {
+      activeCornerButton.setPointerCapture(activeCornerPointerId);
+    } catch {
+      // Ignore synthetic pointer events without an active browser pointer ID.
+    }
+  }
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener('pointermove', onDewarpCornerPointerMove);
+    window.addEventListener('pointerup', onDewarpCornerPointerUp);
+    window.addEventListener('pointercancel', onDewarpCornerPointerUp);
+  }
+}
+
+function onDewarpCornerPointerMove(event: PointerEvent): void {
+  if (activeCornerIndex === null) {
+    return;
+  }
+  if (
+    activeCornerPointerId !== null &&
+    typeof event.pointerId === 'number' &&
+    event.pointerId !== activeCornerPointerId
+  ) {
+    return;
+  }
+
+  const pt = pointerToCanvasNormalized(event);
+  const updated = cloneQuad(dewarpQuad.value);
+  updated[activeCornerIndex] = pt;
+  dewarpQuad.value = updated;
+}
+
+function onDewarpCornerPointerUp(event: PointerEvent): void {
+  if (
+    activeCornerPointerId !== null &&
+    typeof event.pointerId === 'number' &&
+    event.pointerId !== activeCornerPointerId
+  ) {
+    return;
+  }
+  stopCornerPointerTracking();
+}
+
+function onDewarpCornerKeydown(index: 0 | 1 | 2 | 3, event: KeyboardEvent): void {
+  if (isDewarping) {
+    return;
+  }
+  const step = event.shiftKey ? 0.05 : 0.01;
+  let dx = 0;
+  let dy = 0;
+
+  if (event.key === 'ArrowLeft') dx = -step;
+  else if (event.key === 'ArrowRight') dx = step;
+  else if (event.key === 'ArrowUp') dy = -step;
+  else if (event.key === 'ArrowDown') dy = step;
+  else return;
+
+  event.preventDefault();
+  const updated = cloneQuad(dewarpQuad.value);
+  const current = updated[index];
+  const nextPoint: Point2D = {
+    x: clamp(current.x + dx, 0, 1),
+    y: clamp(current.y + dy, 0, 1),
+  };
+  updated[index] = nextPoint;
+  dewarpQuad.value = updated;
+  const label = DEWARP_CORNER_LABELS[index] ?? 'Corner';
+  liveAnnouncement.value = `${label} moved to ${Math.round(nextPoint.x * 100)}%, ${Math.round(nextPoint.y * 100)}%.`;
 }
 
 function cancelDrawingMode(): void {
@@ -853,6 +1119,7 @@ function selectPaneTab(mode: 'editor' | 'sync'): void {
 onBeforeUnmount(() => {
   detachDocumentListeners();
   stopReocrPointerTracking();
+  stopCornerPointerTracking();
 });
 
 function handleExport(format: ExportFormat): void {
@@ -986,6 +1253,26 @@ function zoomFit(): void {
           >
             {{ t.viewer.reocr_region }}
           </button>
+
+          <button
+            v-if="dewarpEnabled && currentPreviewUrl"
+            ref="dewarpToggleEl"
+            type="button"
+            class="ocr-btn ocr-btn-sm ocr-focus-ring"
+            :class="{ 'ocr-btn-active': dewarpMode }"
+            :aria-pressed="dewarpMode"
+            :disabled="isDewarping"
+            @click="toggleDewarpMode"
+          >
+            {{ t.viewer.dewarp_toggle }}
+          </button>
+
+          <span
+            v-if="isDewarped && !dewarpMode"
+            class="ocr-pill ocr-confidence-high ocr-sv-dewarp-badge"
+          >
+            {{ t.viewer.dewarp_applied_badge }}
+          </span>
 
           <button
             v-if="selectedWord"
@@ -1153,6 +1440,80 @@ function zoomFit(): void {
             </div>
           </div>
 
+          <div
+            v-if="(dewarpEnabled && dewarpMode) || isDewarped"
+            ref="dewarpBarEl"
+            class="ocr-sv-dewarp-bar"
+            role="region"
+            :aria-label="t.viewer.dewarp_toggle"
+          >
+            <p class="ocr-sv-draw-bar-text" role="status">
+              {{ dewarpBarMessage }}
+            </p>
+            <div class="ocr-sv-draw-bar-actions">
+              <template v-if="dewarpEnabled && dewarpMode">
+                <button
+                  type="button"
+                  class="ocr-btn ocr-btn-sm ocr-focus-ring"
+                  :disabled="isDewarping"
+                  @click="emitAutoBookDewarp"
+                >
+                  {{ t.viewer.dewarp_auto_book }}
+                </button>
+                <button
+                  type="button"
+                  class="ocr-btn ocr-btn-sm ocr-focus-ring"
+                  :class="{ 'ocr-btn-active': perspectiveHandlesActive }"
+                  :aria-pressed="perspectiveHandlesActive"
+                  :disabled="isDewarping"
+                  @click="togglePerspectiveHandles"
+                >
+                  {{ t.viewer.dewarp_perspective }}
+                </button>
+                <template v-if="perspectiveHandlesActive">
+                  <button
+                    type="button"
+                    class="ocr-btn ocr-btn-sm ocr-focus-ring"
+                    :disabled="isDewarping"
+                    @click="resetDewarpQuad"
+                  >
+                    {{ t.viewer.dewarp_reset_corners }}
+                  </button>
+                  <button
+                    type="button"
+                    class="ocr-btn ocr-btn-primary ocr-btn-sm ocr-focus-ring"
+                    :disabled="isDewarping"
+                    @click="emitPerspectiveDewarp"
+                  >
+                    {{ t.viewer.dewarp_apply }}
+                  </button>
+                </template>
+              </template>
+              <button
+                v-if="isDewarped"
+                type="button"
+                class="ocr-btn ocr-btn-sm ocr-focus-ring"
+                :disabled="isDewarping"
+                @click="emitDewarpRevert"
+              >
+                {{ t.viewer.dewarp_revert }}
+              </button>
+              <button
+                v-if="dewarpEnabled && dewarpMode"
+                ref="dewarpDoneBtnEl"
+                type="button"
+                class="ocr-btn ocr-btn-sm ocr-focus-ring"
+                @click="closeDewarpMode(true)"
+              >
+                {{ t.viewer.dewarp_cancel }}
+              </button>
+            </div>
+          </div>
+
+          <p :id="dewarpCornerHintId" class="ocr-sr-only">
+            Use arrow keys to move this corner, or Shift plus arrow keys for larger steps. Press Escape to exit dewarp mode.
+          </p>
+
           <div class="ocr-canvas-stage ocr-sv-canvas-pane">
             <div
               ref="pageCanvasEl"
@@ -1160,6 +1521,7 @@ function zoomFit(): void {
               :class="{
                 'ocr-sv-reocr-cursor': reocrMode,
                 'ocr-sv-drawing-active': reocrMode,
+                'ocr-sv-dewarp-active': dewarpMode,
               }"
               :style="pageAspectStyle"
               @pointerdown="onCanvasPointerDown"
@@ -1231,6 +1593,37 @@ function zoomFit(): void {
                 :style="bboxStyle(reocrDraftRect)"
                 aria-hidden="true"
               />
+
+              <!-- 4-corner perspective dewarp polygon & draggable handles -->
+              <template v-if="dewarpEnabled && dewarpMode && perspectiveHandlesActive">
+                <svg
+                  class="ocr-sv-dewarp-svg"
+                  viewBox="0 0 100 100"
+                  preserveAspectRatio="none"
+                  aria-hidden="true"
+                >
+                  <polygon
+                    class="ocr-sv-dewarp-polygon"
+                    :points="dewarpPolygonSvg"
+                    vector-effect="non-scaling-stroke"
+                  />
+                </svg>
+
+                <button
+                  v-for="(pt, idx) in dewarpQuad"
+                  :key="`dewarp-corner-${idx}`"
+                  type="button"
+                  class="ocr-sv-dewarp-handle ocr-focus-ring"
+                  :style="{ left: `${pt.x * 100}%`, top: `${pt.y * 100}%` }"
+                  :aria-label="`${idx + 1}: ${DEWARP_CORNER_LABELS[idx] ?? 'Corner'}: x ${Math.round(pt.x * 100)}%, y ${Math.round(pt.y * 100)}%`"
+                  :aria-describedby="dewarpCornerHintId"
+                  :disabled="isDewarping"
+                  @pointerdown.stop="onDewarpCornerPointerDown(idx as 0 | 1 | 2 | 3, $event)"
+                  @keydown="onDewarpCornerKeydown(idx as 0 | 1 | 2 | 3, $event)"
+                >
+                  {{ idx + 1 }}
+                </button>
+              </template>
             </div>
           </div>
         </div>
@@ -1528,7 +1921,8 @@ function zoomFit(): void {
   }
 }
 
-.ocr-sv-draw-bar {
+.ocr-sv-draw-bar,
+.ocr-sv-dewarp-bar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -1541,6 +1935,10 @@ function zoomFit(): void {
   border-bottom: 1px solid var(--ocr-accent-border);
   font-size: 0.8125rem;
   line-height: 1.25rem;
+}
+
+.ocr-sv-dewarp-badge {
+  font-size: 0.6875rem;
 }
 
 .ocr-sv-draw-bar-text {
@@ -1767,8 +2165,52 @@ function zoomFit(): void {
 }
 
 .ocr-sv-drawing-active .ocr-sv-word-box,
-.ocr-sv-drawing-active .ocr-sv-page-img {
+.ocr-sv-drawing-active .ocr-sv-page-img,
+.ocr-sv-dewarp-active .ocr-sv-word-box,
+.ocr-sv-dewarp-active .ocr-sv-page-img {
   pointer-events: none;
+}
+
+.ocr-sv-dewarp-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 16;
+}
+
+.ocr-sv-dewarp-polygon {
+  fill: rgba(29, 78, 216, 0.12);
+  fill: color-mix(in srgb, var(--ocr-accent) 14%, transparent);
+  stroke: var(--ocr-accent);
+  stroke-width: 2;
+}
+
+.ocr-sv-dewarp-handle {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  z-index: 17;
+  width: 1.75rem;
+  height: 1.75rem;
+  border-radius: 9999px;
+  border: 2px solid var(--ocr-accent);
+  background-color: var(--ocr-surface);
+  color: var(--ocr-accent);
+  font-size: 0.75rem;
+  font-weight: 700;
+  cursor: grab;
+  box-shadow: var(--ocr-shadow-sm);
+  touch-action: none;
+}
+
+.ocr-sv-dewarp-handle:active {
+  cursor: grabbing;
+}
+
+.ocr-sv-dewarp-handle:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
 }
 
 .ocr-sv-reocr-selection {
