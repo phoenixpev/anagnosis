@@ -888,7 +888,7 @@ export function useOcrBatchInbox(
   };
 
   const runFourEyesMutation = async (
-    endpointSuffix: 'request-approval' | 'approve-four-eyes' | 'reject-four-eyes',
+    endpointSuffix: 'request-approval' | 'four-eyes/approve' | 'four-eyes/reject',
     extractionId: string | undefined,
     defaultStatus: OcrExtractionItem['status'],
     messageKey: 'reason' | 'note',
@@ -1004,7 +1004,7 @@ export function useOcrBatchInbox(
     note?: string,
   ): Promise<OcrExtractionItem | null> => {
     return await runFourEyesMutation(
-      'approve-four-eyes',
+      'four-eyes/approve',
       extractionId,
       'committed',
       'note',
@@ -1018,7 +1018,7 @@ export function useOcrBatchInbox(
     reason?: string,
   ): Promise<OcrExtractionItem | null> => {
     return await runFourEyesMutation(
-      'reject-four-eyes',
+      'four-eyes/reject',
       extractionId,
       'rejected',
       'reason',
