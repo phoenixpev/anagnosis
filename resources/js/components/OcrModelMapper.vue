@@ -90,6 +90,11 @@ let mobileMediaQuery: MediaQueryList | null = null;
 let previousSheetFocus: HTMLElement | null = null;
 let previousSheetOverflow: string | null = null;
 let sheetTrapAttached = false;
+let pendingErrorFocusPath: string | null = null;
+
+const isMobileSheetActive = computed<boolean>(
+  () => isMobileViewport.value && isSheetOpen.value,
+);
 
 const warningsAcknowledged = shallowRef<boolean>(false);
 const errorJumpIndex = shallowRef<number>(0);
@@ -206,7 +211,7 @@ watch(
       undoStatusMessage.value = null;
       errorJumpIndex.value = 0;
       const shouldReloadSchema = schema.value === null || mapper.isLoadingSchema.value;
-      mapper.reset();
+      mapper.reset({ clearSavedDraft: false });
       if (shouldReloadSchema && targetKey) {
         void loadTargetSchema();
       }
@@ -214,7 +219,7 @@ watch(
 
     const extracted = scan?.result?.extracted_fields;
     if (extracted && Object.keys(extracted).length > 0) {
-      mapper.setValues({ ...extracted });
+      mapper.setValues({ ...extracted }, { persistDraft: false });
       if (schema.value !== null && !mapper.isLoadingSchema.value && schemaError.value === null) {
         void mapper.validateAll();
       }
@@ -449,6 +454,17 @@ function handleJumpToNextError(): void {
   }
 
   focusFieldPath(targetEntry.path);
+  if (isMobileViewport.value && !isSheetOpen.value) {
+    pendingErrorFocusPath = targetEntry.path;
+    setSheetOpen(true);
+    void nextTick(() => {
+      if (pendingErrorFocusPath === targetEntry.path && !isMobileSheetActive.value) {
+        pendingErrorFocusPath = null;
+      }
+    });
+    return;
+  }
+
   void nextTick(() => {
     const el = fieldInputRefs.get(targetEntry.path);
     el?.focus();
@@ -457,6 +473,9 @@ function handleJumpToNextError(): void {
 }
 
 function setSheetOpen(next: boolean): void {
+  if (!next) {
+    pendingErrorFocusPath = null;
+  }
   internalSheetOpen.value = next;
   emit('update:mobileSheetOpen', next);
   sheetAnnouncement.value = next ? 'Mapper drawer opened.' : 'Mapper drawer closed.';
@@ -573,17 +592,25 @@ watch(
 );
 
 watch(
-  [isMobileViewport, isSheetOpen],
-  ([mobile, open], prev) => {
-    const wasActive = prev !== undefined && prev[0] && prev[1];
-    const nowActive = mobile && open;
+  isMobileSheetActive,
+  (nowActive, wasActive) => {
     if (nowActive && !wasActive) {
+      const focusPath = pendingErrorFocusPath;
+      pendingErrorFocusPath = null;
       previousSheetFocus =
         typeof document !== 'undefined'
           ? (document.activeElement as HTMLElement | null)
           : null;
       attachSheetTrap();
       void nextTick(() => {
+        if (focusPath !== null) {
+          const el = fieldInputRefs.get(focusPath);
+          if (el !== undefined) {
+            el.focus();
+            el.scrollIntoView({ block: 'nearest' });
+            return;
+          }
+        }
         sheetDialogRef.value?.focus();
       });
     } else if (!nowActive && wasActive) {
@@ -823,20 +850,21 @@ defineExpose({
       </button>
     </div>
 
-    <div
-      :class="isMobileViewport && isSheetOpen ? 'ocr-sheet-backdrop' : ''"
-      @click.self="isMobileViewport && isSheetOpen ? setSheetOpen(false) : undefined"
-    >
+    <Teleport to="body" :disabled="!isMobileSheetActive">
       <div
-        v-show="!isMobileViewport || isSheetOpen"
-        :id="sheetDialogId"
-        ref="sheetDialogEl"
-        :role="isMobileViewport && isSheetOpen ? 'dialog' : undefined"
-        :aria-modal="isMobileViewport && isSheetOpen ? 'true' : undefined"
-        :aria-labelledby="isMobileViewport && isSheetOpen ? sheetTitleId : undefined"
-        :tabindex="isMobileViewport && isSheetOpen ? -1 : undefined"
-        :class="isMobileViewport && isSheetOpen ? 'ocr-sheet-panel ocr-focus-ring' : 'ocr-mapper-inline'"
+        :class="isMobileSheetActive ? 'ocr-root ocr-sheet-backdrop' : ''"
+        @click.self="isMobileSheetActive ? setSheetOpen(false) : undefined"
       >
+        <div
+          v-show="!isMobileViewport || isSheetOpen"
+          :id="sheetDialogId"
+          ref="sheetDialogEl"
+          :role="isMobileSheetActive ? 'dialog' : undefined"
+          :aria-modal="isMobileSheetActive ? 'true' : undefined"
+          :aria-labelledby="isMobileSheetActive ? sheetTitleId : undefined"
+          :tabindex="isMobileSheetActive ? -1 : undefined"
+          :class="isMobileSheetActive ? 'ocr-sheet-panel ocr-focus-ring' : 'ocr-mapper-inline'"
+        >
         <header class="ocr-mapper-header">
           <div>
             <h3 :id="sheetTitleId" class="ocr-mapper-title">
@@ -1364,8 +1392,9 @@ defineExpose({
       {{ undoStatusMessage }}
     </p>
         </div>
+        </div>
       </div>
-    </div>
+    </Teleport>
   </section>
 </template>
 

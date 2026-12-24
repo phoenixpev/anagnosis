@@ -102,6 +102,7 @@ watch(
   (next) => {
     currentPageNumber.value = Math.max(1, next);
     selectedWordIndex.value = null;
+    cancelReocrSelection();
   },
 );
 
@@ -313,6 +314,7 @@ function bboxStyle(bbox: BoundingBox): Record<string, string> {
 function handlePageSelect(pageNum: number): void {
   currentPageNumber.value = pageNum;
   selectedWordIndex.value = null;
+  cancelReocrSelection();
   emit('update:activePage', pageNum);
 }
 
@@ -389,6 +391,10 @@ function onTabKeydown(mode: 'editor' | 'sync', event: KeyboardEvent): void {
   }
 
   event.preventDefault();
+  if (localLineStripMode.value) {
+    localLineStripMode.value = false;
+    emit('update:lineStripMode', false);
+  }
   rightPaneMode.value = targetMode;
   void nextTick(() => {
     if (targetMode === 'editor') {
@@ -482,29 +488,53 @@ function onDocumentClick(event: MouseEvent): void {
 }
 
 function onDocumentKeydown(event: KeyboardEvent): void {
-  if (event.key === 'Escape' && exportMenuOpen.value) {
+  if (event.key !== 'Escape') {
+    return;
+  }
+
+  if (exportMenuOpen.value) {
     event.preventDefault();
     closeExportMenu(true);
+    return;
+  }
+
+  if (reocrDraftRect.value !== null || reocrStart !== null) {
+    event.preventDefault();
+    cancelReocrSelection();
+    liveAnnouncement.value = 'Region re-OCR selection cancelled.';
+    return;
+  }
+
+  if (reocrMode.value) {
+    event.preventDefault();
+    reocrMode.value = false;
+    cancelReocrSelection();
+    liveAnnouncement.value = 'Region re-OCR selection mode disabled.';
   }
 }
 
-function detachMenuListeners(): void {
+function detachDocumentListeners(): void {
   if (typeof document !== 'undefined') {
     document.removeEventListener('click', onDocumentClick);
     document.removeEventListener('keydown', onDocumentKeydown);
   }
 }
 
-watch(exportMenuOpen, (isOpen) => {
+watch([exportMenuOpen, reocrMode, reocrDraftRect], ([menuOpen, reocrActive, draftRect]) => {
   if (typeof document === 'undefined') {
     return;
   }
 
-  if (isOpen) {
+  if (menuOpen) {
     document.addEventListener('click', onDocumentClick);
+  } else {
+    document.removeEventListener('click', onDocumentClick);
+  }
+
+  if (menuOpen || reocrActive || draftRect !== null) {
     document.addEventListener('keydown', onDocumentKeydown);
   } else {
-    detachMenuListeners();
+    document.removeEventListener('keydown', onDocumentKeydown);
   }
 });
 
@@ -513,6 +543,14 @@ function stopReocrPointerTracking(): void {
     window.removeEventListener('pointermove', onReocrPointerMove);
     window.removeEventListener('pointerup', onReocrPointerUp);
     window.removeEventListener('pointercancel', onReocrPointerUp);
+  }
+}
+
+function cancelReocrSelection(): void {
+  if (reocrStart !== null || reocrDraftRect.value !== null) {
+    reocrStart = null;
+    reocrDraftRect.value = null;
+    stopReocrPointerTracking();
   }
 }
 
@@ -599,9 +637,7 @@ function onFontFamilyChange(event: Event): void {
 function toggleReocrMode(): void {
   reocrMode.value = !reocrMode.value;
   if (!reocrMode.value) {
-    reocrStart = null;
-    reocrDraftRect.value = null;
-    stopReocrPointerTracking();
+    cancelReocrSelection();
   }
   liveAnnouncement.value = reocrMode.value
     ? t.value.viewer.reocr_hint
@@ -629,13 +665,15 @@ function triggerLineReocr(line: OcrLine): void {
 }
 
 function selectPaneTab(mode: 'editor' | 'sync'): void {
-  localLineStripMode.value = false;
-  emit('update:lineStripMode', false);
+  if (localLineStripMode.value) {
+    localLineStripMode.value = false;
+    emit('update:lineStripMode', false);
+  }
   rightPaneMode.value = mode;
 }
 
 onBeforeUnmount(() => {
-  detachMenuListeners();
+  detachDocumentListeners();
   stopReocrPointerTracking();
 });
 
@@ -980,8 +1018,8 @@ function zoomFit(): void {
                 class="ocr-btn ocr-btn-sm ocr-focus-ring"
                 :class="{ 'ocr-btn-active': !localLineStripMode && rightPaneMode === 'editor' }"
                 :aria-selected="!localLineStripMode && rightPaneMode === 'editor'"
-                :aria-controls="editorPanelId"
-                :tabindex="!localLineStripMode && rightPaneMode === 'editor' ? 0 : -1"
+                :aria-controls="!localLineStripMode && rightPaneMode === 'editor' ? editorPanelId : undefined"
+                :tabindex="rightPaneMode === 'editor' ? 0 : -1"
                 @click="selectPaneTab('editor')"
                 @keydown="onTabKeydown('editor', $event)"
               >
@@ -995,8 +1033,8 @@ function zoomFit(): void {
                 class="ocr-btn ocr-btn-sm ocr-focus-ring"
                 :class="{ 'ocr-btn-active': !localLineStripMode && rightPaneMode === 'sync' }"
                 :aria-selected="!localLineStripMode && rightPaneMode === 'sync'"
-                :aria-controls="syncPanelId"
-                :tabindex="!localLineStripMode && rightPaneMode === 'sync' ? 0 : -1"
+                :aria-controls="!localLineStripMode && rightPaneMode === 'sync' ? syncPanelId : undefined"
+                :tabindex="rightPaneMode === 'sync' ? 0 : -1"
                 @click="selectPaneTab('sync')"
                 @keydown="onTabKeydown('sync', $event)"
               >
@@ -1351,7 +1389,6 @@ function zoomFit(): void {
   flex: 1;
   min-height: 18rem;
   resize: vertical;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
   font-size: 0.8125rem;
   line-height: 1.4rem;
 }
@@ -1364,7 +1401,6 @@ function zoomFit(): void {
   border-radius: var(--ocr-radius-sm);
   border: 1px solid var(--ocr-border-subtle);
   background-color: var(--ocr-surface-subtle);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
   font-size: 0.8125rem;
   line-height: 1.4rem;
   white-space: pre-wrap;
@@ -1462,6 +1498,10 @@ function zoomFit(): void {
 .ocr-sv-reocr-cursor {
   cursor: crosshair;
   touch-action: none;
+}
+
+.ocr-sv-reocr-cursor .ocr-sv-word-box {
+  pointer-events: none;
 }
 
 .ocr-sv-reocr-draft {
