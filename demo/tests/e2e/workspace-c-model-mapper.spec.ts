@@ -139,13 +139,17 @@ test.describe('Workspace C — Structured model importer', () => {
             /issued_at/i,
         )
 
-        // Clean up the created invoice so repeated runs stay isolated
+        // Clean up the created invoice so repeated runs stay isolated (two-step confirm)
+        await drawer.getByRole('button', { name: 'Delete invoice' }).click()
+        const confirmDeleteBtn = drawer.getByRole('button', { name: /Confirm delete/i })
+        await expect(confirmDeleteBtn).toBeVisible()
+
         const deleteResponsePromise = page.waitForResponse(
             (response) =>
                 response.url().includes('/records/') &&
                 response.request().method() === 'DELETE',
         )
-        await drawer.getByRole('button', { name: 'Delete invoice' }).click()
+        await confirmDeleteBtn.click()
         const deleteResponse = await deleteResponsePromise
         expect(deleteResponse.status()).toBe(303)
         await expect(drawer).toBeHidden()
