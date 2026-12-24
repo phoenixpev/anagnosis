@@ -509,30 +509,116 @@ final class PurePhpPdfInspector
         }
 
         $lines = [];
-        $offset = 0;
         $length = strlen($stream);
+        $i = 0;
+        $inTextObject = false;
+        $blockStart = 0;
 
-        while ($offset < $length) {
-            $btPos = strpos($stream, 'BT', $offset);
-            if ($btPos === false) {
-                break;
+        while ($i < $length) {
+            $ch = $stream[$i];
+
+            if (str_contains("\x00\t\n\x0C\r ", $ch)) {
+                $i++;
+
+                continue;
             }
 
-            $etPos = strpos($stream, 'ET', $btPos + 2);
-            if ($etPos === false) {
-                break;
+            if ($ch === '%') {
+                $i += strcspn($stream, "\r\n", $i);
+
+                continue;
             }
 
-            $block = substr($stream, $btPos + 2, $etPos - ($btPos + 2));
-            $offset = $etPos + 2;
+            if ($ch === '(') {
+                $i = $this->skipLiteralString($stream, $i, $length);
 
-            $blockText = $this->parseTextBlock($block);
-            if ($blockText !== '') {
-                $lines[] = $blockText;
+                continue;
+            }
+
+            if ($ch === '<') {
+                if ($i + 1 < $length && $stream[$i + 1] === '<') {
+                    $i += 2;
+
+                    continue;
+                }
+
+                $end = strpos($stream, '>', $i + 1);
+                $i = $end === false ? $length : $end + 1;
+
+                continue;
+            }
+
+            if ($ch === '>') {
+                $i += ($i + 1 < $length && $stream[$i + 1] === '>') ? 2 : 1;
+
+                continue;
+            }
+
+            if ($ch === '/') {
+                $i++;
+                while ($i < $length && ! $this->isPdfTokenBoundary($stream[$i])) {
+                    $i++;
+                }
+
+                continue;
+            }
+
+            if (str_contains('[]{}()', $ch)) {
+                $i++;
+
+                continue;
+            }
+
+            $tokenStart = $i;
+            while ($i < $length && ! $this->isPdfTokenBoundary($stream[$i])) {
+                $i++;
+            }
+            $token = substr($stream, $tokenStart, $i - $tokenStart);
+
+            if (! $inTextObject && $token === 'BT') {
+                $inTextObject = true;
+                $blockStart = $i;
+            } elseif ($inTextObject && $token === 'ET') {
+                $blockText = $this->parseTextBlock(substr($stream, $blockStart, $tokenStart - $blockStart));
+                if ($blockText !== '') {
+                    $lines[] = $blockText;
+                }
+                $inTextObject = false;
             }
         }
 
         return implode("\n", $lines);
+    }
+
+    private function isPdfTokenBoundary(string $ch): bool
+    {
+        return str_contains("\x00\t\n\x0C\r ()<>[]{}/%", $ch);
+    }
+
+    private function skipLiteralString(string $stream, int $start, int $length): int
+    {
+        $i = $start + 1;
+        $depth = 1;
+
+        while ($i < $length && $depth > 0) {
+            $ch = $stream[$i];
+
+            if ($ch === '\\') {
+                $i += 2;
+
+                continue;
+            }
+
+            if ($ch === '(') {
+                $depth++;
+            } elseif ($ch === ')') {
+                $depth--;
+            }
+
+            $i++;
+        }
+
+        return min($i, $length);
     }
 
     private function parseTextBlock(string $block): string

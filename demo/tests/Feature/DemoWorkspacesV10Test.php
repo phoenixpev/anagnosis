@@ -4,11 +4,15 @@ declare(strict_types=1);
 
 use App\Http\Middleware\DemoRuntimeSettingsMiddleware;
 use App\Models\Invoice;
+use App\Models\User;
 use Database\Seeders\DemoSeeder;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Storage;
 use Inertia\Testing\AssertableInertia;
+use Phoenixpev\Anagnosis\Enums\AuditAction;
+use Phoenixpev\Anagnosis\Models\OcrAuditLog;
+use Phoenixpev\Anagnosis\Targets\OcrTargetRegistry;
 
 function makeDemoTinyPngUpload(string $filename): UploadedFile
 {
@@ -125,6 +129,18 @@ it('loads both seeded templates in /vault and auto-matches utility-bill and acme
 it('runs full invoice target validate, soft warning, commit, 409 duplicate, undo, show, and delete flow', function (): void {
     $this->seed(DemoSeeder::class);
 
+    $this->getJson('/ocr/targets/invoice/schema')
+        ->assertOk()
+        ->assertJsonPath('key', 'invoice')
+        ->assertJsonPath('can_create', true)
+        ->assertJsonPath('can_update', true);
+
+    $invoiceTarget = app(OcrTargetRegistry::class)->getOrFail('invoice');
+    $demoUser = User::query()->where('email', 'demo@anagnosis.test')->firstOrFail();
+    expect($invoiceTarget->isAuthorized($demoUser, null, 'update'))->toBeTrue();
+    expect($invoiceTarget->isAuthorized($demoUser, null, 'view'))->toBeTrue();
+    expect($invoiceTarget->isAuthorized($demoUser, null, 'delete'))->toBeFalse();
+
     // 1. Hard parse error ("O1/12/2026") + math mismatch soft warning.
     $badPayload = [
         'values' => [
@@ -197,12 +213,12 @@ it('switches AI provider to fake, enforces 428 consent, streams SSE, checks /aud
     Storage::fake('local');
     $this->seed(DemoSeeder::class);
 
-    // /audit-logs reports tableAvailable: false when ocr_audit_logs is unmigrated.
+    // /audit-logs reports tableAvailable: true with opt-in ocr_audit_logs migrated in /demo.
     $this->get('/audit-logs')
         ->assertOk()
         ->assertInertia(fn (AssertableInertia $page): AssertableInertia => $page
             ->component('AuditLogs')
-            ->where('tableAvailable', false)
+            ->where('tableAvailable', true)
             ->where('auditLogs', [])
         );
 
@@ -259,6 +275,25 @@ it('switches AI provider to fake, enforces 428 consent, streams SSE, checks /aud
         ->toContain('event: meta')
         ->toContain('event: delta')
         ->toContain('event: done');
+
+    $aiLog = OcrAuditLog::query()
+        ->where('action', AuditAction::AiAssist->value)
+        ->first();
+    expect($aiLog)->not->toBeNull();
+    expect($aiLog?->ai_provider)->toBe('fake');
+    expect($aiLog?->consent_policy_hash)->toBe($policyHash);
+    expect($aiLog?->consent_accepted_at)->not->toBeNull();
+
+    $this->get('/audit-logs?action=ai_assist&ai_provider=fake')
+        ->assertOk()
+        ->assertInertia(fn (AssertableInertia $page): AssertableInertia => $page
+            ->component('AuditLogs')
+            ->where('tableAvailable', true)
+            ->has('auditLogs', 1)
+            ->where('auditLogs.0.action', 'ai_assist')
+            ->where('auditLogs.0.ai_provider', 'fake')
+            ->where('auditLogs.0.consent_policy_hash', $policyHash)
+        );
 
     // Reset clears session overrides back to fixture + null AI.
     $this->post('/demo/reset')

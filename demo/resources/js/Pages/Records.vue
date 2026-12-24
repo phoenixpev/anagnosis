@@ -38,7 +38,11 @@ let previousBodyOverflow: string | null = null
 let listenersAttached = false
 
 const drawerProvenance = computed<Record<string, ProvenanceEntry>>(
-  () => selectedInvoice.value?.ocr_provenance ?? {},
+  () => extractProvenanceFields(selectedInvoice.value?.ocr_provenance),
+)
+
+const chainOfCustodyHash = computed<string | null>(() =>
+  extractChainOfCustodyHash(selectedInvoice.value?.ocr_provenance),
 )
 
 const provenanceEntries = computed(() =>
@@ -46,6 +50,7 @@ const provenanceEntries = computed(() =>
     field,
     label: formatFieldLabel(field),
     entry,
+    meta: formatProvenanceMeta(entry),
   })),
 )
 
@@ -92,8 +97,77 @@ function formatDate(value: string | null | undefined): string {
   })
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isBoundingBox(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    typeof value.x === 'number' &&
+    typeof value.y === 'number' &&
+    typeof value.w === 'number' &&
+    typeof value.h === 'number'
+  )
+}
+
+function isProvenanceEntry(value: unknown): value is ProvenanceEntry {
+  if (!isRecord(value)) {
+    return false
+  }
+  return (
+    typeof value.source === 'string' ||
+    typeof value.raw_text === 'string' ||
+    typeof value.page === 'number' ||
+    typeof value.confidence === 'number' ||
+    isBoundingBox(value.bbox)
+  )
+}
+
+function extractProvenanceFields(raw: unknown): Record<string, ProvenanceEntry> {
+  if (!isRecord(raw)) {
+    return {}
+  }
+
+  const fieldsValue = raw.fields
+  const hasEnvelopeFields =
+    'fields' in raw &&
+    (isRecord(fieldsValue) || Array.isArray(fieldsValue) || fieldsValue === null) &&
+    !isProvenanceEntry(fieldsValue)
+  const candidate = hasEnvelopeFields
+    ? (isRecord(fieldsValue) ? fieldsValue : {})
+    : raw
+
+  const entries: Record<string, ProvenanceEntry> = {}
+  for (const [key, value] of Object.entries(candidate)) {
+    if (isProvenanceEntry(value)) {
+      entries[key] = value
+    }
+  }
+  return entries
+}
+
+function extractChainOfCustodyHash(raw: unknown): string | null {
+  if (!isRecord(raw)) {
+    return null
+  }
+  const hash = raw.chain_of_custody_hash
+  return typeof hash === 'string' && hash.trim() !== '' ? hash.trim() : null
+}
+
+function formatProvenanceMeta(entry: ProvenanceEntry): string {
+  const parts: string[] = []
+  if (typeof entry.page === 'number' && Number.isFinite(entry.page)) {
+    parts.push(`Page ${entry.page}`)
+  }
+  if (typeof entry.confidence === 'number' && Number.isFinite(entry.confidence)) {
+    parts.push(`${Math.round(entry.confidence * 100)}% confidence`)
+  }
+  return parts.join(' · ')
+}
+
 function provenanceCount(invoice: DemoInvoiceRecord): number {
-  return Object.keys(invoice.ocr_provenance ?? {}).length
+  return Object.keys(extractProvenanceFields(invoice.ocr_provenance)).length
 }
 
 function statusPillClass(status: string): string {
@@ -201,7 +275,7 @@ async function openInvoiceDrawer(invoice: DemoInvoiceRecord, event: Event): Prom
   detailAbortController = controller
 
   selectedInvoice.value = invoice
-  const initialFields = Object.keys(invoice.ocr_provenance ?? {})
+  const initialFields = Object.keys(extractProvenanceFields(invoice.ocr_provenance))
   activeProvenanceField.value = initialFields[0] ?? null
   detailError.value = null
   isLoadingDetail.value = true
@@ -222,7 +296,7 @@ async function openInvoiceDrawer(invoice: DemoInvoiceRecord, event: Event): Prom
     const hydrated =
       'data' in payload ? payload.data : 'invoice' in payload ? payload.invoice : payload
     selectedInvoice.value = hydrated
-    const nextFields = Object.keys(hydrated.ocr_provenance ?? {})
+    const nextFields = Object.keys(extractProvenanceFields(hydrated.ocr_provenance))
     if (activeProvenanceField.value === null || !nextFields.includes(activeProvenanceField.value)) {
       activeProvenanceField.value = nextFields[0] ?? null
     }
@@ -552,6 +626,19 @@ onBeforeUnmount(() => {
               </div>
             </dl>
 
+            <p
+              v-if="chainOfCustodyHash"
+              class="mt-2 flex min-w-0 items-center gap-2 text-[11px] text-slate-600 dark:text-slate-400"
+            >
+              <span class="shrink-0 font-medium">Chain of custody</span>
+              <code
+                class="truncate font-mono text-[11px] text-slate-700 dark:text-slate-300"
+                :title="chainOfCustodyHash"
+              >
+                {{ chainOfCustodyHash }}
+              </code>
+            </p>
+
             <!-- Click-to-verify Provenance + OcrSourceViewer -->
             <div class="mt-5 grid grid-cols-1 gap-4 lg:grid-cols-12">
               <div class="flex flex-col gap-2 lg:col-span-5">
@@ -583,18 +670,21 @@ onBeforeUnmount(() => {
                         <span class="font-semibold text-slate-900 dark:text-slate-50">
                           {{ item.label }}
                         </span>
-                        <span class="rounded bg-slate-200/80 px-1.5 py-0.5 text-[10px] font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                        <span
+                          v-if="item.entry.source"
+                          class="rounded bg-slate-200/80 px-1.5 py-0.5 text-[10px] font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                        >
                           {{ item.entry.source }}
                         </span>
                       </div>
                       <p class="truncate font-mono text-[11px] text-slate-700 dark:text-slate-300">
                         {{ item.entry.raw_text || '(empty)' }}
                       </p>
-                      <p class="text-[10px] tabular-nums text-slate-600 dark:text-slate-400">
-                        Page {{ item.entry.page }}
-                        <template v-if="item.entry.confidence !== null">
-                          · {{ Math.round(item.entry.confidence * 100) }}% confidence
-                        </template>
+                      <p
+                        v-if="item.meta"
+                        class="text-[10px] tabular-nums text-slate-600 dark:text-slate-400"
+                      >
+                        {{ item.meta }}
                       </p>
                     </button>
                   </li>

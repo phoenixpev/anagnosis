@@ -284,9 +284,24 @@ final class InvoiceTarget extends OcrTarget
                     return false;
                 }
 
-                $subject = $existingModel instanceof Invoice ? $existingModel : Invoice::class;
+                if ($existingModel instanceof Invoice) {
+                    return Gate::forUser($user)->allows($ability, $existingModel);
+                }
 
-                return Gate::forUser($user)->allows($ability, $subject);
+                if ($existingModel !== null) {
+                    return false;
+                }
+
+                // InvoicePolicy::view/update/delete require an Invoice instance; map model-less checks safely.
+                $classAbility = match ($ability) {
+                    'view' => 'viewAny',
+                    'update' => 'create',
+                    'delete' => null,
+                    default => $ability,
+                };
+
+                return $classAbility !== null
+                    && Gate::forUser($user)->allows($classAbility, Invoice::class);
             });
     }
 

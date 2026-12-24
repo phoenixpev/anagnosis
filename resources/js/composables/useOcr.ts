@@ -96,6 +96,7 @@ export interface UseOcrReturn {
   isScanning: ComputedRef<boolean>;
   error: Readonly<Ref<string | null>>;
   requiresPassword: Readonly<Ref<boolean>>;
+  passwordRequiredScanId: Readonly<Ref<string | null>>;
   refreshCapabilities: () => Promise<CapabilitiesPayload | null>;
   upload: (files: File | File[], opts?: UploadScanOptions) => Promise<ScanResponse | null>;
   submitPassword: (password: string) => Promise<ScanResponse | null>;
@@ -171,6 +172,7 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
   const progress = shallowRef<ScanProgress | null>(null);
   const error = shallowRef<string | null>(null);
   const requiresPassword = shallowRef<boolean>(false);
+  const passwordRequiredScanId = shallowRef<string | null>(null);
 
   const isScanning = computed(
     () =>
@@ -220,6 +222,7 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
     abortActiveRequest();
     pendingPasswordFiles = null;
     pendingPasswordOptions = undefined;
+    passwordRequiredScanId.value = null;
     requiresPassword.value = false;
     if (isScanning.value) {
       status.value = 'cancelled';
@@ -267,6 +270,7 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
       progress.value = data.progress;
 
       if (data.requires_password) {
+        passwordRequiredScanId.value = data.scan_id;
         requiresPassword.value = true;
         status.value = 'password_required';
         return data;
@@ -440,6 +444,7 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
     activeController = controller;
 
     error.value = null;
+    passwordRequiredScanId.value = null;
     requiresPassword.value = false;
     status.value = 'processing';
     progress.value = { processed_pages: 0, total_pages: 1, percent: 0 };
@@ -650,6 +655,7 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
 
       pendingPasswordFiles = null;
       pendingPasswordOptions = undefined;
+      passwordRequiredScanId.value = null;
       progress.value = {
         processed_pages: pages.length,
         total_pages: pages.length,
@@ -675,6 +681,7 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
           zeroServerImage: opts.zeroServerImage,
           syncToServer: opts.syncToServer,
         };
+        passwordRequiredScanId.value = null;
         requiresPassword.value = true;
         status.value = 'password_required';
         error.value = cause.message;
@@ -723,6 +730,7 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
     activeController = controller;
 
     error.value = null;
+    passwordRequiredScanId.value = null;
     requiresPassword.value = false;
     status.value = 'uploading';
     progress.value = { processed_pages: 0, total_pages: fileList.length, percent: 0 };
@@ -748,6 +756,7 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
       if (data.requires_password) {
         pendingPasswordFiles = [...fileList];
         pendingPasswordOptions = { ...opts, pdfPassword: undefined };
+        passwordRequiredScanId.value = data.scan_id;
         requiresPassword.value = true;
         status.value = 'password_required';
         return data;
@@ -755,6 +764,7 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
 
       pendingPasswordFiles = null;
       pendingPasswordOptions = undefined;
+      passwordRequiredScanId.value = null;
 
       if (httpStatus === 202 || data.status === 'queued' || data.status === 'processing') {
         status.value = data.status === 'queued' ? 'queued' : 'processing';
@@ -774,6 +784,10 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
       if (cause instanceof OcrApiError && cause.code === 'pdf_password_required') {
         pendingPasswordFiles = [...fileList];
         pendingPasswordOptions = { ...opts, pdfPassword: undefined };
+        passwordRequiredScanId.value =
+          typeof cause.payload?.scan_id === 'string' && cause.payload.scan_id.length > 0
+            ? cause.payload.scan_id
+            : null;
         requiresPassword.value = true;
         status.value = 'password_required';
         error.value = cause.message;
@@ -873,6 +887,7 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
       abortActiveRequest();
       pendingPasswordFiles = null;
       pendingPasswordOptions = undefined;
+      passwordRequiredScanId.value = null;
     });
   }
 
@@ -884,6 +899,7 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
     isScanning,
     error: readonly(error),
     requiresPassword: readonly(requiresPassword),
+    passwordRequiredScanId: readonly(passwordRequiredScanId),
     refreshCapabilities,
     upload,
     submitPassword,

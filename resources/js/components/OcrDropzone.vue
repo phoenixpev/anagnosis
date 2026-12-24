@@ -188,6 +188,13 @@ const resolvedDriver = computed<string>(() => {
   return firstAvailable?.key ?? 'browser_wasm';
 });
 
+const driverModel = computed<string>({
+  get: () => resolvedDriver.value,
+  set: (next) => {
+    selectedDriver.value = next;
+  },
+});
+
 const activeDriverEntry = computed<DriverOptionEntry | null>(
   () => driverOptions.value.find((opt) => opt.key === resolvedDriver.value) ?? null,
 );
@@ -232,7 +239,7 @@ watch(
   () => ocr.requiresPassword.value,
   async (needed) => {
     if (needed) {
-      emit('password-required', ocr.scan.value?.scan_id ?? '');
+      emit('password-required', ocr.passwordRequiredScanId.value ?? '');
       await nextTick();
       passwordInputRef.value?.focus();
     }
@@ -251,11 +258,19 @@ watch(
 onMounted(() => {
   if (capabilities === undefined) {
     void ocr.refreshCapabilities().then((caps) => {
-      if (caps !== null && selectedDriver.value === '') {
+      if (
+        caps !== null &&
+        selectedDriver.value === '' &&
+        caps.drivers[caps.default_driver]?.available === true
+      ) {
         selectedDriver.value = caps.default_driver;
       }
     });
-  } else if (capabilities !== null && selectedDriver.value === '') {
+  } else if (
+    capabilities !== null &&
+    selectedDriver.value === '' &&
+    capabilities.drivers[capabilities.default_driver]?.available === true
+  ) {
     selectedDriver.value = capabilities.default_driver;
   }
 });
@@ -394,7 +409,7 @@ function handleRetry(): void {
         <label :for="driverSelectId" class="ocr-label ocr-dropzone-label">OCR driver</label>
         <select
           :id="driverSelectId"
-          v-model="selectedDriver"
+          v-model="driverModel"
           class="ocr-select ocr-focus-ring"
           :disabled="ocr.isScanning.value"
         >
@@ -456,6 +471,7 @@ function handleRetry(): void {
         :accept="accept"
         :multiple="multiple"
         :disabled="ocr.isScanning.value"
+        :aria-label="multiple ? 'Upload document files' : 'Upload document file'"
         @change="onFileInputChange"
       />
 

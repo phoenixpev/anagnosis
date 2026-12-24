@@ -51,12 +51,15 @@ final class PiiDetector
         /** @var list<array{int, int}> $occupied */
         $occupied = [];
 
+        /** @var list<array{int, int}> $rejectedIbanSpans */
+        $rejectedIbanSpans = [];
+
         // Higher-specificity detectors run first so overlapping matches (e.g., card vs phone) are deduplicated accurately.
-        $this->collectIbans($text, $page, $findings, $occupied);
+        $this->collectIbans($text, $page, $findings, $occupied, $rejectedIbanSpans);
         $this->collectPaymentCards($text, $page, $findings, $occupied);
         $this->collectEmails($text, $page, $findings, $occupied);
         $this->collectNationalIds($text, $page, $findings, $occupied);
-        $this->collectPhones($text, $page, $findings, $occupied);
+        $this->collectPhones($text, $page, $findings, $occupied, $rejectedIbanSpans);
 
         usort(
             $findings,
@@ -82,19 +85,13 @@ final class PiiDetector
 
     public static function isValidIban(string $candidate): bool
     {
-        $normalized = strtoupper((string) preg_replace('/[\s-]+/', '', $candidate));
+        $normalized = self::normalizeIbanCandidate($candidate);
 
-        if (preg_match('/^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$/', $normalized) !== 1) {
+        if ($normalized === null) {
             return false;
         }
 
-        $country = substr($normalized, 0, 2);
         $length = strlen($normalized);
-
-        if (! isset(self::IBAN_LENGTHS[$country]) || self::IBAN_LENGTHS[$country] !== $length) {
-            return false;
-        }
-
         $rearranged = substr($normalized, 4).substr($normalized, 0, 4);
         $numeric = '';
 
@@ -152,16 +149,45 @@ final class PiiDetector
         return ($sum % 10) === 0;
     }
 
+    private static function normalizeIbanCandidate(string $candidate): ?string
+    {
+        $normalized = strtoupper((string) preg_replace('/[\s-]+/', '', $candidate));
+
+        if (preg_match('/^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$/', $normalized) !== 1) {
+            return null;
+        }
+
+        $country = substr($normalized, 0, 2);
+        $length = strlen($normalized);
+
+        if (! isset(self::IBAN_LENGTHS[$country]) || self::IBAN_LENGTHS[$country] !== $length) {
+            return null;
+        }
+
+        return $normalized;
+    }
+
     /**
      * @param  list<PiiFinding>  $findings
      * @param  list<array{int, int}>  $occupied
+     * @param  list<array{int, int}>  $rejectedIbanSpans
      */
-    private function collectIbans(string $text, int $page, array &$findings, array &$occupied): void
+    private function collectIbans(string $text, int $page, array &$findings, array &$occupied, array &$rejectedIbanSpans): void
     {
         $pattern = '/\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]{4}){2,7}(?:[ ]?[A-Z0-9]{1,4})?\b/';
 
         foreach ($this->matchAll($pattern, $text) as [$match, $start, $end]) {
-            if (! self::isValidIban($match) || $this->overlaps($start, $end, $occupied)) {
+            if ($this->overlaps($start, $end, $occupied)) {
+                continue;
+            }
+
+            if (! self::isValidIban($match)) {
+                // Reserve structurally valid IBAN spans that fail mod-97 so collectPhones()
+                // does not misclassify their trailing digit groups as phone numbers.
+                if (self::normalizeIbanCandidate($match) !== null) {
+                    $rejectedIbanSpans[] = [$start, $end];
+                }
+
                 continue;
             }
 
@@ -262,8 +288,9 @@ final class PiiDetector
     /**
      * @param  list<PiiFinding>  $findings
      * @param  list<array{int, int}>  $occupied
+     * @param  list<array{int, int}>  $rejectedIbanSpans
      */
-    private function collectPhones(string $text, int $page, array &$findings, array &$occupied): void
+    private function collectPhones(string $text, int $page, array &$findings, array &$occupied, array $rejectedIbanSpans): void
     {
         $pattern = '/(?<![\dA-Za-z])(?:\+\d{1,3}[ \-.]?(?:\(\d{1,4}\)[ \-.]?)?|\(\d{2,5}\)[ \-.]?|\d{2,5}[ \-.])\d{2,5}(?:[ \-.]\d{2,5}){1,3}(?![\dA-Za-z])/';
 
@@ -286,7 +313,7 @@ final class PiiDetector
                 continue;
             }
 
-            if ($this->overlaps($start, $end, $occupied)) {
+            if ($this->overlaps($start, $end, $occupied) || $this->overlaps($start, $end, $rejectedIbanSpans)) {
                 continue;
             }
 

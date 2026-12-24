@@ -197,6 +197,24 @@ function findCheckboxByLabel(wrapper: VueWrapper, labelText: string) {
   return wrapper.find<HTMLInputElement>(`#${forId}`);
 }
 
+function findBodyCheckboxByLabel(labelText: string): HTMLInputElement {
+  const label = Array.from(document.body.querySelectorAll('label')).find((el) =>
+    el.textContent?.includes(labelText),
+  );
+  if (label === undefined) {
+    throw new Error(`Label containing "${labelText}" not found in document.body`);
+  }
+  const forId = label.getAttribute('for');
+  if (forId === null || forId === '') {
+    throw new Error(`Label "${labelText}" is missing a "for" attribute`);
+  }
+  const input = document.body.querySelector<HTMLInputElement>(`#${CSS.escape(forId)}`);
+  if (input === null) {
+    throw new Error(`Checkbox "#${forId}" not found in document.body`);
+  }
+  return input;
+}
+
 afterEach(() => {
   while (mountedWrappers.length > 0) {
     mountedWrappers.pop()?.unmount();
@@ -291,52 +309,61 @@ describe('OcrAiConsentModal', () => {
           strippedSensitiveFields: ['tax_ref'],
           pseudonymizePii: false,
         },
-        global: {
-          stubs: { Teleport: true },
-        },
+        attachTo: document.body,
       }),
     );
     await nextTick();
 
-    const confirmBtn = wrapper
-      .findAll('button')
-      .find((btn) => btn.text().includes('Confirm & Send'));
+    const dialog = document.body.querySelector('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+
+    const confirmBtn = Array.from(document.body.querySelectorAll('button')).find((btn) =>
+      btn.textContent?.includes('Confirm & Send'),
+    );
     expect(confirmBtn).toBeDefined();
-    expect(confirmBtn?.attributes('disabled')).toBeDefined();
+    expect(confirmBtn?.disabled).toBe(true);
 
     // Clicking disabled Confirm emits nothing
-    await confirmBtn?.trigger('click');
+    confirmBtn?.click();
+    await nextTick();
     expect(wrapper.emitted('confirm')).toBeUndefined();
 
     // PII warning renders masked previews with overflow badge
-    const alert = wrapper.find('[role="alert"]');
-    expect(alert.exists()).toBe(true);
-    expect(alert.text()).toContain('10 items');
-    expect(alert.text()).toContain('u0***@example.test');
-    expect(alert.text()).toContain('+2 more');
-    expect(wrapper.text()).toContain('tax_ref');
+    const alert = document.body.querySelector('[role="alert"]');
+    expect(alert).not.toBeNull();
+    expect(alert?.textContent).toContain('10 items');
+    expect(alert?.textContent).toContain('u0***@example.test');
+    expect(alert?.textContent).toContain('+2 more');
+    expect(dialog?.textContent).toContain('tax_ref');
 
     // Toggle pseudonymize + check confirmation checkbox
-    const pseudoCheckbox = findCheckboxByLabel(wrapper, 'Pseudonymize detected personal data');
-    const consentCheckbox = findCheckboxByLabel(wrapper, 'I understand and consent');
-    await pseudoCheckbox.setValue(true);
-    await consentCheckbox.setValue(true);
+    const pseudoCheckbox = findBodyCheckboxByLabel('Pseudonymize detected personal data');
+    const consentCheckbox = findBodyCheckboxByLabel('I understand and consent');
+    pseudoCheckbox.checked = true;
+    pseudoCheckbox.dispatchEvent(new Event('change', { bubbles: true }));
+    consentCheckbox.checked = true;
+    consentCheckbox.dispatchEvent(new Event('change', { bubbles: true }));
+    await nextTick();
 
-    expect(confirmBtn?.attributes('disabled')).toBeUndefined();
-    await confirmBtn?.trigger('click');
+    expect(confirmBtn?.disabled).toBe(false);
+    confirmBtn?.click();
+    await nextTick();
     expect(wrapper.emitted('confirm')).toEqual([[{ pseudonymizePii: true }]]);
 
     // Closing and reopening resets confirmation checkbox to unchecked
     await wrapper.setProps({ open: false });
+    await nextTick();
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+
     await wrapper.setProps({ open: true });
     await nextTick();
 
-    const reopenedCheckbox = findCheckboxByLabel(wrapper, 'I understand and consent');
-    expect(reopenedCheckbox.element.checked).toBe(false);
-    const reopenedConfirm = wrapper
-      .findAll('button')
-      .find((btn) => btn.text().includes('Confirm & Send'));
-    expect(reopenedConfirm?.attributes('disabled')).toBeDefined();
+    const reopenedCheckbox = findBodyCheckboxByLabel('I understand and consent');
+    expect(reopenedCheckbox.checked).toBe(false);
+    const reopenedConfirm = Array.from(document.body.querySelectorAll('button')).find((btn) =>
+      btn.textContent?.includes('Confirm & Send'),
+    );
+    expect(reopenedConfirm?.disabled).toBe(true);
   });
 
   it('expands Payload Inspector, emits open-redaction, cancels on Escape/backdrop, and rejects unsafe policy URLs', async () => {
@@ -546,6 +573,92 @@ describe('OcrDropzone', () => {
     expect(wrapper.find<HTMLSelectElement>('select').element.value).toBe('fixture');
   });
 
+  it('falls back to the first available driver when capabilities.default_driver is unavailable', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(jsonResponse(makeScanResponse(), 200));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const wrapper = trackWrapper(
+      mount(OcrDropzone, {
+        props: {
+          capabilities: makeCapabilities({
+            default_driver: 'tesseract',
+          }),
+        },
+      }),
+    );
+    await nextTick();
+
+    const select = wrapper.find<HTMLSelectElement>('select');
+    expect(select.element.value).toBe('fixture');
+    expect(wrapper.find('option[value="tesseract"]').attributes('disabled')).toBeDefined();
+
+    const fileInput = wrapper.find('input[type="file"]');
+    Object.defineProperty(fileInput.element, 'files', {
+      value: [new File(['png-data'], 'receipt.png', { type: 'image/png' })],
+      configurable: true,
+    });
+    await fileInput.trigger('change');
+    await flushPromises();
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const body = fetchMock.mock.calls[0]?.[1]?.body;
+    expect(body).toBeInstanceOf(FormData);
+    if (body instanceof FormData) {
+      expect(body.get('driver')).toBe('fixture');
+    }
+  });
+
+  it('falls back after async capabilities fetch when default_driver is unavailable', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      jsonResponse(
+        makeCapabilities({
+          default_driver: 'tesseract',
+        }),
+        200,
+      ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const wrapper = trackWrapper(mount(OcrDropzone));
+    await flushPromises();
+
+    expect(wrapper.find<HTMLSelectElement>('select').element.value).toBe('fixture');
+    expect(wrapper.find('option[value="tesseract"]').attributes('disabled')).toBeDefined();
+  });
+
+  it('emits the exact server scan_id on password-required (HTTP 422 pdf_password_required)', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      jsonResponse(
+        {
+          code: 'pdf_password_required',
+          message: 'This PDF is password protected.',
+          scan_id: 'scan-server-422-exact',
+        },
+        422,
+      ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const wrapper = trackWrapper(
+      mount(OcrDropzone, {
+        props: {
+          capabilities: makeCapabilities(),
+        },
+      }),
+    );
+    await nextTick();
+
+    const fileInput = wrapper.find('input[type="file"]');
+    Object.defineProperty(fileInput.element, 'files', {
+      value: [new File(['%PDF-encrypted'], 'secret.pdf', { type: 'application/pdf' })],
+      configurable: true,
+    });
+    await fileInput.trigger('change');
+    await flushPromises();
+
+    expect(wrapper.emitted('password-required')).toEqual([['scan-server-422-exact']]);
+  });
+
   it('prompts inline on pdf_password_required, clears password after submit, and hides prompt on unlock', async () => {
     const completed = makeScanResponse();
     const fetchMock = vi
@@ -591,7 +704,7 @@ describe('OcrDropzone', () => {
     await fileInput.trigger('change');
     await flushPromises();
 
-    expect(wrapper.emitted('password-required')).toHaveLength(1);
+    expect(wrapper.emitted('password-required')).toEqual([['scan-locked']]);
     const passwordInput = wrapper.find<HTMLInputElement>('input[type="password"]');
     expect(passwordInput.exists()).toBe(true);
     expect(passwordInput.attributes('autocomplete')).toBe('off');

@@ -664,7 +664,7 @@ onBeforeUnmount(() => {
             {{ quickFillNotice }}
           </p>
 
-          <dl class="mt-4 flex flex-col gap-2.5">
+          <div class="mt-4 flex flex-col gap-2.5">
             <div v-for="entry in quickFillEntries" :key="entry.key">
               <div class="flex items-center justify-between gap-2">
                 <label
@@ -689,7 +689,7 @@ onBeforeUnmount(() => {
                 @input="updateQuickFillField(entry.key, $event)"
               />
             </div>
-          </dl>
+          </div>
         </div>
       </section>
     </div>

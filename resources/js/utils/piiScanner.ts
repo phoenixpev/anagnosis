@@ -199,15 +199,24 @@ export function maskPii(type: PiiFindingType, value: string): string {
   }
 }
 
-export function isValidIban(candidate: string): boolean {
+function normalizeIbanCandidate(candidate: string): string | null {
   const normalized = candidate.replace(/[\s-]+/g, '').toUpperCase();
   if (!/^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$/.test(normalized)) {
-    return false;
+    return null;
   }
 
   const country = normalized.slice(0, 2);
   const expectedLength = IBAN_LENGTHS[country];
   if (expectedLength === undefined || normalized.length !== expectedLength) {
+    return null;
+  }
+
+  return normalized;
+}
+
+export function isValidIban(candidate: string): boolean {
+  const normalized = normalizeIbanCandidate(candidate);
+  if (normalized === null) {
     return false;
   }
 
@@ -261,11 +270,26 @@ export function isValidLuhn(candidate: string): boolean {
   return sum % 10 === 0;
 }
 
-function collectIbans(text: string, page: number, findings: PiiFinding[], occupied: Span[]): void {
+function collectIbans(
+  text: string,
+  page: number,
+  findings: PiiFinding[],
+  occupied: Span[],
+  rejectedIbanSpans: Span[],
+): void {
   const pattern = /\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]{4}){2,7}(?:[ ]?[A-Z0-9]{1,4})?\b/g;
 
   for (const entry of matchAllSpans(pattern, text)) {
-    if (!isValidIban(entry.text) || overlaps(entry.start, entry.end, occupied)) {
+    if (overlaps(entry.start, entry.end, occupied)) {
+      continue;
+    }
+
+    if (!isValidIban(entry.text)) {
+      // Reserve structurally valid IBAN spans that fail mod-97 so collectPhones
+      // does not misclassify their trailing digit groups as phone numbers.
+      if (normalizeIbanCandidate(entry.text) !== null) {
+        rejectedIbanSpans.push([entry.start, entry.end]);
+      }
       continue;
     }
 
@@ -368,7 +392,13 @@ function collectNationalIds(
   }
 }
 
-function collectPhones(text: string, page: number, findings: PiiFinding[], occupied: Span[]): void {
+function collectPhones(
+  text: string,
+  page: number,
+  findings: PiiFinding[],
+  occupied: Span[],
+  rejectedIbanSpans: readonly Span[],
+): void {
   const pattern =
     /(?<![\dA-Za-z])(?:\+\d{1,3}[ \-.]?(?:\(\d{1,4}\)[ \-.]?)?|\(\d{2,5}\)[ \-.]?|\d{2,5}[ \-.])\d{2,5}(?:[ \-.]\d{2,5}){1,3}(?![\dA-Za-z])/g;
 
@@ -390,7 +420,10 @@ function collectPhones(text: string, page: number, findings: PiiFinding[], occup
       continue;
     }
 
-    if (overlaps(entry.start, entry.end, occupied)) {
+    if (
+      overlaps(entry.start, entry.end, occupied) ||
+      overlaps(entry.start, entry.end, rejectedIbanSpans)
+    ) {
       continue;
     }
 
@@ -414,13 +447,14 @@ export function scanPii(text: string, page = 1): PiiFinding[] {
 
   const findings: PiiFinding[] = [];
   const occupied: Span[] = [];
+  const rejectedIbanSpans: Span[] = [];
 
   // Higher-specificity detectors run first so overlapping matches deduplicate deterministically.
-  collectIbans(text, page, findings, occupied);
+  collectIbans(text, page, findings, occupied, rejectedIbanSpans);
   collectPaymentCards(text, page, findings, occupied);
   collectEmails(text, page, findings, occupied);
   collectNationalIds(text, page, findings, occupied);
-  collectPhones(text, page, findings, occupied);
+  collectPhones(text, page, findings, occupied, rejectedIbanSpans);
 
   findings.sort((a, b) => a.start_offset - b.start_offset);
 
