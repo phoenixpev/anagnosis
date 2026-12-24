@@ -134,7 +134,7 @@ test.describe('v2.0 Ecosystem Workflows', () => {
         await expect(targetSection).toBeVisible()
 
         const invoiceTargetBtn = targetSection.getByRole('button', { name: 'invoice', exact: true })
-        const contactTargetBtn = targetSection.getByRole('button', { name: 'contact', exact: true })
+        const contactTargetBtn = targetSection.getByRole('button', { name: 'contact_quick_fill', exact: true })
         await expect(invoiceTargetBtn).toHaveAttribute('aria-pressed', 'true')
         await expect(targetSection.getByRole('table')).toContainText('invoice_number')
 
@@ -330,7 +330,7 @@ test.describe('v2.0 Ecosystem Workflows', () => {
         guards.assertClean()
     })
 
-    test('QuickScan v2.0 exposes 14 export formats, zero-server-image toggle, handoff generator, and AI compare drawer in sandbox mode', async ({ page, baseURL }) => {
+    test('QuickScan v2.0 exposes 14 export formats, zero-server-image toggle, handoff generator, and hides compare for single sandbox AI provider', async ({ page, baseURL }) => {
         const guards = attachRuntimeGuards(page, new URL(baseURL ?? 'http://127.0.0.1:8000').origin)
 
         const initialCapsPromise = page.waitForResponse(
@@ -390,7 +390,7 @@ test.describe('v2.0 Ecosystem Workflows', () => {
         await expect(handoffInput).toHaveValue(/\/handoff\/.*signature=/)
         await expect(page.getByRole('button', { name: 'Copy handoff URL', exact: true })).toBeVisible()
 
-        // 3. Enable fake sandbox AI and verify Compare providers drawer is accessible.
+        // 3. Enable fake sandbox AI and verify single-provider compare stays hidden with no object coercion bugs.
         const settingsPromise = page.waitForResponse(
             (response) =>
                 response.url().includes('/demo/settings') &&
@@ -407,25 +407,24 @@ test.describe('v2.0 Ecosystem Workflows', () => {
         )
         const capsResponse = await capsPromise
         expect(capsResponse.status()).toBe(200)
+        const capsPayload = (await capsResponse.json()) as {
+            ai?: { enabled?: boolean; providers?: unknown[] }
+        }
+        expect(capsPayload.ai?.enabled).toBe(true)
+        expect(capsPayload.ai?.providers).toEqual(['fake'])
 
         const aiPanel = page.getByRole('region', { name: 'AI assistance panel' })
         await expect(aiPanel).toBeVisible()
+        await expect(aiPanel).not.toContainText('[object Object]')
+        await expect(aiPanel.getByRole('checkbox', { name: /\[object Object\]/i })).toHaveCount(0)
 
-        const compareTrigger = aiPanel.getByRole('button', {
-            name: 'Compare providers',
-            exact: true,
-        })
-        await expect(compareTrigger).toBeVisible()
-        await compareTrigger.click()
-        await expect(compareTrigger).toHaveAttribute('aria-expanded', 'true')
-
-        const compareDrawer = aiPanel.getByRole('region', { name: 'Compare providers' })
-        await expect(compareDrawer).toBeVisible()
-        await expect(compareDrawer.getByRole('checkbox', { name: 'fake', exact: true })).toBeVisible()
-        await expect(compareDrawer.getByRole('button', { name: 'Run compare', exact: true })).toBeVisible()
-
-        await compareDrawer.getByRole('button', { name: 'Close comparison', exact: true }).click()
-        await expect(compareDrawer).toHaveCount(0)
+        // Compare providers requires >= 2 configured providers (OcrAiAssistPanel showCompareTrigger).
+        await expect(
+            aiPanel.getByRole('button', { name: 'Compare providers', exact: true }),
+        ).toHaveCount(0)
+        await expect(
+            aiPanel.getByRole('region', { name: 'Compare providers' }),
+        ).toHaveCount(0)
 
         // Reset AI provider back to disabled.
         const resetSettingsPromise = page.waitForResponse(

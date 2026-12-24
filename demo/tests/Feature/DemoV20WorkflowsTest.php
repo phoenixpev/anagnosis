@@ -24,7 +24,7 @@ it('exposes v2.0 playground props including targets, debug-gated pipeline inspec
             ->component('Playground')
             ->has('targets', 2)
             ->where('targets.0.key', 'invoice')
-            ->where('targets.1.key', 'contact')
+            ->where('targets.1.key', 'contact_quick_fill')
             ->where('debugEnabled', true)
             ->has('pipelineTrace', fn (AssertableInertia $trace): AssertableInertia => $trace
                 ->hasAll(['engine', 'driver', 'data_locality', 'stage_timings_ms', 'cache_hit', 'retry_count'])
@@ -502,13 +502,16 @@ it('exposes four-eyes demo props on /batch and guards POST /batch/switch-reviewe
         'email' => 'attacker@evil.example',
     ])->assertUnprocessable();
 
-    // Fail closed with 403 outside local/testing environments.
+    // Fail closed with 403 outside local/testing environments (keep CSRF active with a matching token).
     $originalEnv = app()['env'];
     try {
         app()['env'] = 'production';
-        $this->postJson('/batch/switch-reviewer', [
-            'email' => 'demo@anagnosis.test',
-        ])
+        $this->withSession(['_token' => 'test-csrf-token'])
+            ->postJson(
+                '/batch/switch-reviewer',
+                ['email' => 'demo@anagnosis.test'],
+                ['X-CSRF-TOKEN' => 'test-csrf-token'],
+            )
             ->assertForbidden()
             ->assertJsonPath('code', 'demo_reviewer_switch_forbidden');
         expect(Auth::user()?->email)->toBe('reviewer@anagnosis.test');
