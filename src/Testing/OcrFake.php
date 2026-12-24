@@ -70,10 +70,7 @@ final class OcrFake implements OcrDriver
 
         $app = Facade::getFacadeApplication();
         if ($app !== null && $app->bound(OcrManager::class)) {
-            $resolved = $app->make(OcrManager::class);
-            if ($resolved instanceof OcrManager) {
-                $resolved->fake($fake);
-            }
+            $app->make(OcrManager::class)->fake($fake);
         }
 
         return $fake;
@@ -133,7 +130,7 @@ final class OcrFake implements OcrDriver
             'profile' => $options->profile->value,
             'options' => $options,
             'result' => $result,
-            'template_id' => $result->templateMatch?->appliedTemplateId ?? $options->templateId,
+            'template_id' => $result->templateMatch->appliedTemplateId ?? $options->templateId,
         ];
 
         if ($result->templateMatch?->appliedTemplateId !== null) {

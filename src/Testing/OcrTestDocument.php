@@ -28,6 +28,10 @@ final class OcrTestDocument
     /** @var list<string> */
     private array $tempFiles = [];
 
+    /**
+     * @param  int<1, max>  $width
+     * @param  int<1, max>  $height
+     */
     private function __construct(
         private readonly int $width = 800,
         private readonly int $height = 1000,
@@ -191,7 +195,7 @@ final class OcrTestDocument
     public function toPath(string $format = 'png', ?string $filename = null): string
     {
         $ext = strtolower($format) === 'pdf' ? 'pdf' : 'png';
-        $dir = rtrim(sys_get_temp_dir(), "\\/").DIRECTORY_SEPARATOR.'anagnosis-test-docs';
+        $dir = rtrim(sys_get_temp_dir(), '\\/').DIRECTORY_SEPARATOR.'anagnosis-test-docs';
         if (! is_dir($dir) && ! @mkdir($dir, 0700, true) && ! is_dir($dir)) {
             throw new \RuntimeException('Unable to create temporary directory for OcrTestDocument.');
         }

@@ -218,10 +218,10 @@ final class TemplateCrudActions
     {
         $name = is_string($attributes['name'] ?? null) && trim($attributes['name']) !== ''
             ? trim($attributes['name'])
-            : ($existing?->name ?? '');
+            : ($existing->name ?? '');
         $slug = is_string($attributes['slug'] ?? null) && trim($attributes['slug']) !== ''
             ? trim($attributes['slug'])
-            : ($existing?->slug ?? Str::slug($name));
+            : ($existing->slug ?? Str::slug($name));
 
         if (! TemplatePackValidator::isValidSlug($slug)) {
             throw new OcrException(
@@ -240,9 +240,9 @@ final class TemplateCrudActions
 
         $definition = is_array($attributes['definition'] ?? null)
             ? $this->stringKeyed($attributes['definition'])
-            : ($existing?->definition ?? ['zones' => []]);
+            : ($existing->definition ?? ['zones' => []]);
 
-        $autoTags = $existing?->autoTags ?? [];
+        $autoTags = $existing->autoTags ?? [];
         if (array_key_exists('auto_tags', $attributes) && is_array($attributes['auto_tags'])) {
             $autoTags = [];
             foreach ($attributes['auto_tags'] as $tag) {
@@ -271,7 +271,7 @@ final class TemplateCrudActions
                 : $existing?->targetKey,
             ocrProfile: OcrProfile::tryFrom($profileValue) ?? OcrProfile::Balanced,
             mode: TemplateMode::tryFrom($modeValue) ?? TemplateMode::Standard,
-            schemaVersion: is_int($attributes['schema_version'] ?? null) ? $attributes['schema_version'] : ($existing?->schemaVersion ?? 1),
+            schemaVersion: is_int($attributes['schema_version'] ?? null) ? $attributes['schema_version'] : ($existing->schemaVersion ?? 1),
             version: $existing !== null ? $existing->version + 1 : 1,
             definition: $definition,
             filenamePattern: array_key_exists('filename_pattern', $attributes)
@@ -279,10 +279,10 @@ final class TemplateCrudActions
                 : $existing?->filenamePattern,
             autoTags: $autoTags,
             autoApproveConfig: $autoApproveConfig,
-            isActive: array_key_exists('is_active', $attributes) ? (bool) $attributes['is_active'] : ($existing?->isActive ?? true),
-            matchCount: $existing?->matchCount ?? 0,
-            manualOverrideRate: $existing?->manualOverrideRate ?? 0.0,
-            ownerScopeKey: $existing?->ownerScopeKey ?? 'global',
+            isActive: array_key_exists('is_active', $attributes) ? (bool) $attributes['is_active'] : ($existing->isActive ?? true),
+            matchCount: $existing->matchCount ?? 0,
+            manualOverrideRate: $existing->manualOverrideRate ?? 0.0,
+            ownerScopeKey: $existing->ownerScopeKey ?? 'global',
             ownerType: $existing?->ownerType,
             ownerId: $existing?->ownerId,
         );
