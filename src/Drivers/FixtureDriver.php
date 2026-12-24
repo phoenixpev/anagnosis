@@ -520,13 +520,13 @@ final class FixtureDriver implements OcrDriver
     private function resolveFixturesPath(): string
     {
         if ($this->fixturesPath !== null && trim($this->fixturesPath) !== '') {
-            return rtrim($this->fixturesPath, "\\/");
+            return rtrim($this->fixturesPath, '\\/');
         }
 
         if (function_exists('config')) {
             $configured = config('ocr.drivers.fixture.fixtures_path');
             if (is_string($configured) && trim($configured) !== '') {
-                return rtrim($configured, "\\/");
+                return rtrim($configured, '\\/');
             }
         }
 

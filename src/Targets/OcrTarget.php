@@ -284,7 +284,7 @@ abstract class OcrTarget
 
         $subject = $existingModel ?? $this->modelClass;
 
-        if (method_exists($gate, 'getPolicyFor') && $gate->getPolicyFor($subject) === null) {
+        if ($gate->getPolicyFor($subject) === null) {
             return true;
         }
 

@@ -329,7 +329,7 @@ final class TargetValidator
         $filtered = [];
 
         foreach ($inputValues as $key => $value) {
-            if (is_string($key) && array_key_exists($key, $allowed)) {
+            if (array_key_exists($key, $allowed)) {
                 $filtered[$key] = $value;
             }
         }
@@ -445,7 +445,7 @@ final class TargetValidator
         }
 
         foreach ($target->getRules() as $key => $extraRules) {
-            $ruleList = is_string($extraRules) ? explode('|', $extraRules) : array_values($extraRules);
+            $ruleList = is_string($extraRules) ? explode('|', $extraRules) : $extraRules;
             $rules[$key] = [...($rules[$key] ?? []), ...$ruleList];
         }
 
@@ -541,14 +541,7 @@ final class TargetValidator
                 : (is_array($ruleSet) ? array_values($ruleSet) : [$ruleSet]);
         }
 
-        $messages = [];
-        foreach ($rawMessages as $msgKey => $msgValue) {
-            if (is_string($msgKey) && is_string($msgValue)) {
-                $messages[$msgKey] = $msgValue;
-            }
-        }
-
-        return [$rules, $messages];
+        return [$rules, $rawMessages];
     }
 
     /**

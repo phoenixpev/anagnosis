@@ -21,17 +21,17 @@ final class ScratchFileManager
     public function resolveBasePath(): string
     {
         if ($this->basePath !== null && trim($this->basePath) !== '') {
-            return rtrim($this->basePath, "\\/");
+            return rtrim($this->basePath, '\\/');
         }
 
         if (function_exists('config')) {
             $configured = config('ocr.storage.scratch_path');
             if (is_string($configured) && trim($configured) !== '') {
-                return rtrim($configured, "\\/");
+                return rtrim($configured, '\\/');
             }
         }
 
-        return rtrim(sys_get_temp_dir(), "\\/").DIRECTORY_SEPARATOR.'anagnosis-scratch';
+        return rtrim(sys_get_temp_dir(), '\\/').DIRECTORY_SEPARATOR.'anagnosis-scratch';
     }
 
     public function sanitizeExtension(string $extension): string

@@ -170,6 +170,9 @@ final class DecimalFieldType implements OcrFieldType
         return $sign.$cleaned;
     }
 
+    /**
+     * @param  non-empty-string  $decimalSep
+     */
     private static function hasValidGrouping(string $value, string $thousandsSep, string $decimalSep): bool
     {
         $parts = explode($decimalSep, $value);
@@ -189,7 +192,7 @@ final class DecimalFieldType implements OcrFieldType
             return $canonical;
         }
 
-        if (function_exists('bcadd')) {
+        if (function_exists('bcadd') && is_numeric($canonical)) {
             return bcadd($canonical, '0', $scale);
         }
 

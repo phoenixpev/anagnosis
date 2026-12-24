@@ -436,7 +436,7 @@ final class PdfNativeDriver implements OcrDriver
                 continue;
             }
 
-            if (! $canFallback || $pdftoppm === null || $this->fallbackDriver === null) {
+            if (! $canFallback) {
                 $warnings[] = new OcrWarning(
                     code: 'native_text_empty_fallback_unavailable',
                     message: "Page {$page->pageNumber} contains no native text layer and no raster OCR fallback is available.",

@@ -450,8 +450,8 @@ final class TesseractDriver implements OcrDriver
             $extension,
             function (string $workingPath) use ($binary, $mimeType, $pageNumber, $options, &$warnings, &$qualityReport): OcrPageResult {
                 $info = @getimagesize($workingPath);
-                $widthPx = is_array($info) && is_int($info[0] ?? null) ? $info[0] : 1;
-                $heightPx = is_array($info) && is_int($info[1] ?? null) ? $info[1] : 1;
+                $widthPx = is_array($info) ? $info[0] : 1;
+                $heightPx = is_array($info) ? $info[1] : 1;
 
                 if ($qualityReport === null) {
                     $qualityReport = $this->qualityAdvisor->analyze($workingPath);

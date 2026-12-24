@@ -121,7 +121,7 @@ final class EnumFieldType implements OcrFieldType
         foreach ($values as $key => $value) {
             if ($isList && (is_string($value) || is_int($value))) {
                 $map[(string) $value] = $value;
-            } elseif (! $isList && (is_string($key) || is_int($key))) {
+            } elseif (! $isList) {
                 $map[(string) $key] = $key;
                 if (is_string($value) && $value !== '') {
                     $map[$value] = $key;

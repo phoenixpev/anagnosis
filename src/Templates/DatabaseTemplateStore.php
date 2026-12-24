@@ -68,7 +68,7 @@ final class DatabaseTemplateStore implements TemplateStore
         // Prefer owner-scoped record over global fallback when both share the same slug.
         $preferred = $matches->firstWhere('owner_scope_key', $ownerScopeKey) ?? $matches->first();
 
-        return $preferred instanceof OcrTemplate ? $this->toData($preferred) : null;
+        return $this->toData($preferred);
     }
 
     public function save(OcrTemplateData $template, ?Model $owner = null): OcrTemplateData

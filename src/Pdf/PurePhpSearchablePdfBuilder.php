@@ -209,11 +209,11 @@ final class PurePhpSearchablePdfBuilder
             throw new UnsupportedFormatException('Unable to parse JPEG dimensions.', 'image/jpeg');
         }
 
-        $width = $info[0] ?? 0;
-        $height = $info[1] ?? 0;
+        $width = $info[0];
+        $height = $info[1];
         $channels = $info['channels'] ?? 3;
 
-        if (! is_int($width) || ! is_int($height) || $width <= 0 || $height <= 0) {
+        if ($width <= 0 || $height <= 0) {
             throw new UnsupportedFormatException('Invalid JPEG image dimensions.', 'image/jpeg');
         }
 

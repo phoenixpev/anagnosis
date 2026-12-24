@@ -6,6 +6,7 @@ namespace Phoenixpev\Anagnosis\Targets\Relations;
 
 use Illuminate\Contracts\Auth\Authenticatable;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Query\Builder as QueryBuilder;
 use Illuminate\Validation\Rule;
@@ -158,7 +159,7 @@ final class BelongsToResolver
             });
         }
 
-        /** @var \Illuminate\Database\Eloquent\Collection<int, Model> $records */
+        /** @var Collection<int, Model> $records */
         $records = $builder->limit(max($limit * 3, 25))->get();
 
         // Fallback to a bounded fuzzy scan when SQL LIKE misses OCR typos.
@@ -243,7 +244,7 @@ final class BelongsToResolver
         if ($baseQuery->wheres !== []) {
             $rule->where(static function (QueryBuilder $query) use ($baseQuery): void {
                 $query->where(static function (QueryBuilder $nested) use ($baseQuery): void {
-                    $nested->mergeWheres($baseQuery->wheres, $baseQuery->getRawBindings()['where'] ?? []);
+                    $nested->mergeWheres($baseQuery->wheres, $baseQuery->getRawBindings()['where']);
                 });
             });
         }
@@ -296,16 +297,14 @@ final class BelongsToResolver
         if (str_contains($b, $a) || str_contains($a, $b)) {
             $shorter = min(strlen($a), strlen($b));
             $longer = max(strlen($a), strlen($b));
-            $ratio = $longer > 0 ? $shorter / $longer : 0.0;
+            $ratio = $shorter / $longer;
             $score = max($score, 0.72 + (0.23 * $ratio));
         }
 
         if (strlen($a) <= 255 && strlen($b) <= 255) {
             $maxLen = max(strlen($a), strlen($b));
-            if ($maxLen > 0) {
-                $levScore = 1.0 - (levenshtein($a, $b) / $maxLen);
-                $score = max($score, $levScore);
-            }
+            $levScore = 1.0 - (levenshtein($a, $b) / $maxLen);
+            $score = max($score, $levScore);
         }
 
         return max(0.0, min(1.0, $score));

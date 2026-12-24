@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Phoenixpev\Anagnosis\Ai;
 
+use Carbon\CarbonImmutable;
 use Illuminate\Contracts\Auth\Authenticatable;
 use Illuminate\Contracts\Cache\Repository as CacheRepository;
 use Illuminate\Database\Eloquent\Model;
@@ -537,7 +538,7 @@ final class OcrAiManager
      *     profile: PrivacyProfile,
      *     base_request: AiRequest,
      *     request: AiRequest,
-     *     consent: array{provider: string, policy_hash: string, accepted_at: \Carbon\CarbonImmutable}|null,
+     *     consent: array{provider: string, policy_hash: string, accepted_at: CarbonImmutable}|null,
      *     used_fallback: bool
      * }  $prepared
      * @param  \Generator<int, AiStreamChunk>  $upstreamStream
@@ -687,7 +688,7 @@ final class OcrAiManager
      *     profile: PrivacyProfile,
      *     base_request: AiRequest,
      *     request: AiRequest,
-     *     consent: array{provider: string, policy_hash: string, accepted_at: \Carbon\CarbonImmutable}|null,
+     *     consent: array{provider: string, policy_hash: string, accepted_at: CarbonImmutable}|null,
      *     used_fallback: bool
      * }
      */
@@ -790,7 +791,7 @@ final class OcrAiManager
      *     profile: PrivacyProfile,
      *     base_request: AiRequest,
      *     request: AiRequest,
-     *     consent: array{provider: string, policy_hash: string, accepted_at: \Carbon\CarbonImmutable}|null,
+     *     consent: array{provider: string, policy_hash: string, accepted_at: CarbonImmutable}|null,
      *     used_fallback: bool
      * }
      */
@@ -968,7 +969,7 @@ final class OcrAiManager
     }
 
     /**
-     * @param  array{provider: string, policy_hash: string, accepted_at: \Carbon\CarbonImmutable}|null  $consent
+     * @param  array{provider: string, policy_hash: string, accepted_at: CarbonImmutable}|null  $consent
      */
     private function recordUsageAndAudit(
         string $providerKey,
@@ -1124,14 +1125,9 @@ final class OcrAiManager
             return true;
         }
 
-        if (! in_array($driver, self::BUILT_IN_SERVER_DRIVERS, true)) {
-            return false;
-        }
-
         return match ($driver) {
             'openai', 'anthropic', 'gemini' => is_string($config['api_key'] ?? null) && trim($config['api_key']) !== '',
-            'openai_compatible' => is_string($config['base_url'] ?? null) && trim($config['base_url']) !== '',
-            'ollama' => is_string($config['base_url'] ?? null) && trim($config['base_url']) !== '',
+            'openai_compatible', 'ollama' => is_string($config['base_url'] ?? null) && trim($config['base_url']) !== '',
             'laravel_ai_bridge' => is_callable($config['resolver'] ?? null),
             'fake' => true,
             default => false,
