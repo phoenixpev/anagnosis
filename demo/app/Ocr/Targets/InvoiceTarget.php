@@ -44,25 +44,26 @@ final class InvoiceTarget extends OcrTarget
                 OcrField::make('currency')
                     ->label('Currency')
                     ->type('string')
+                    ->nullable(false)
                     ->default('GBP')
                     ->options(['max_length' => 3, 'uppercase' => true])
                     ->rules(['size:3']),
                 OcrField::make('subtotal')
                     ->label('Subtotal')
                     ->type('money')
-                    ->nullable()
+                    ->nullable(false)
                     ->default('0.00')
                     ->options(['scale' => 2, 'min' => 0]),
                 OcrField::make('tax_amount')
                     ->label('Tax Amount')
                     ->type('money')
-                    ->nullable()
+                    ->nullable(false)
                     ->default('0.00')
                     ->options(['scale' => 2, 'min' => 0]),
                 OcrField::make('total_amount')
                     ->label('Total Amount')
                     ->type('money')
-                    ->nullable()
+                    ->nullable(false)
                     ->default('0.00')
                     ->options(['scale' => 2, 'min' => 0]),
                 OcrField::make('tax_ref')
@@ -161,16 +162,19 @@ final class InvoiceTarget extends OcrTarget
                         OcrField::make('quantity')
                             ->label('Quantity')
                             ->type('decimal')
+                            ->nullable(false)
                             ->default('1')
                             ->options(['scale' => 3, 'min' => 0]),
                         OcrField::make('unit_price')
                             ->label('Unit Price')
                             ->type('money')
+                            ->nullable(false)
                             ->default('0.00')
                             ->options(['scale' => 2, 'min' => 0]),
                         OcrField::make('line_total')
                             ->label('Line Total')
                             ->type('money')
+                            ->nullable(false)
                             ->default('0.00')
                             ->options(['scale' => 2, 'min' => 0]),
                     ]),
