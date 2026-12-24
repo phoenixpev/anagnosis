@@ -14,6 +14,7 @@ use Phoenixpev\Anagnosis\Data\OcrDocumentInput;
 use Phoenixpev\Anagnosis\Data\OcrOptions;
 use Phoenixpev\Anagnosis\Data\OcrPageResult;
 use Phoenixpev\Anagnosis\Data\OcrResult;
+use Phoenixpev\Anagnosis\Drivers\AppleVisionDriver;
 use Phoenixpev\Anagnosis\Drivers\BrowserWasmDriver;
 use Phoenixpev\Anagnosis\Drivers\FixtureDriver;
 use Phoenixpev\Anagnosis\Drivers\PdfNativeDriver;
@@ -42,6 +43,7 @@ class OcrManager
     private const array BUILTIN_DRIVERS = [
         'tesseract',
         'pdf_native',
+        'apple_vision',
         'browser_wasm',
         'remote_http',
         'fixture',
@@ -302,6 +304,10 @@ class OcrManager
                 inspector: $this->pdfInspector,
                 scratchFiles: $this->scratchFiles,
                 fallbackDriver: $this->resolvePdfFallbackDriver(),
+            ),
+            'apple_vision' => new AppleVisionDriver(
+                binaryLocator: $this->binaryLocator,
+                scratchFiles: $this->scratchFiles,
             ),
             'browser_wasm' => new BrowserWasmDriver,
             'remote_http' => new RemoteHttpDriver(
