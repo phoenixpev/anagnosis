@@ -602,17 +602,56 @@ export interface UndoCommitResponse {
 // Templates & Portable Template Pack contracts (§3.7G)
 // ---------------------------------------------------------------------------
 
+export type TransformType =
+  | 'trim'
+  | 'uppercase'
+  | 'lowercase'
+  | 'strip_whitespace'
+  | 'digits_only'
+  | 'collapse_spaces'
+  | 'replace'
+  | 'regex_extract'
+  | 'strip_prefix'
+  | 'strip_suffix'
+  | 'split_take';
+
 export interface ZoneTransform {
-  type: string;
-  options?: Record<string, unknown>;
+  type: TransformType;
+  characters?: string;
+  search?: string;
+  replace?: string;
+  from?: string;
+  to?: string;
+  case_insensitive?: boolean;
+  pattern?: string;
+  group?: number;
+  default?: string;
+  prefix?: string;
+  suffix?: string;
+  value?: string;
+  delimiter?: string;
+  index?: number;
 }
+
+export type ZoneDirection = 'right_of' | 'below' | 'left_of' | 'above';
 
 export interface TemplateFallbackRule {
   strategy: ExtractionStrategy;
-  bbox?: BoundingBox;
+  bbox?: BoundingBox | null;
   anchor_text?: string;
-  direction?: 'right_of' | 'below' | 'left_of' | 'above';
-  regex?: string;
+  direction?: ZoneDirection | null;
+  pattern?: string | null;
+  capture_group?: number | null;
+  max_distance?: number | null;
+  transforms?: ZoneTransform[];
+}
+
+export interface TemplateTableColumn {
+  key: string;
+  label?: string;
+  bbox?: BoundingBox | null;
+  x?: number;
+  w?: number;
   transforms?: ZoneTransform[];
 }
 
@@ -635,23 +674,27 @@ export interface OcrTemplateZone {
   type: ZoneType;
   key?: string;
   label: string;
-  page_target: number | 'first' | 'last' | 'all';
+  page_target?: number | null;
   bbox: BoundingBox;
   text?: string;
   weight?: number;
   required?: boolean;
   fuzzy_tolerance?: number;
-  strategy?: ExtractionStrategy;
+  strategy?: ExtractionStrategy | null;
   anchor_text?: string;
-  direction?: 'right_of' | 'below' | 'left_of' | 'above';
-  regex?: string;
+  direction?: ZoneDirection | null;
+  pattern?: string | null;
+  capture_group?: number | null;
   target_field_path?: string;
   transforms?: ZoneTransform[];
   fallbacks?: TemplateFallbackRule[];
   zonal_reocr?: ZonalReocrConfig | null;
   dual_profile_check?: boolean;
   when?: TemplateZoneCondition | null;
-  columns?: Array<{ key: string; label: string; x_start: number; x_end: number }>;
+  columns?: TemplateTableColumn[] | null;
+  skip_header_rows?: number | null;
+  stop_pattern?: string | null;
+  max_distance?: number | null;
   options?: Record<string, unknown>;
 }
 
