@@ -1006,22 +1006,25 @@ describe('canvasRedactor', () => {
       h: 21,
     });
 
+    // clampBbox() clamps x to 0 without reducing w (conservative: preserves redacted width
+    // instead of shrinking coverage) and caps h to 1 - y.
     expect(
       computeRedactedPixelRect({ x: -0.2, y: 0.9, w: 0.5, h: 0.4 }, 100, 100),
     ).toEqual({
       x: 0,
       y: 90,
-      w: 30,
+      w: 50,
       h: 10,
     });
 
+    // IEEE-754 (0.2 + 0.4) * 100 === 60.00000000000001; Math.ceil conservatively covers row 60.
     expect(
       computeRedactedPixelRect({ x: 0.2, y: 0.2, w: 0.4, h: 0.4 }, 0, 100),
     ).toEqual({
       x: 0,
       y: 20,
       w: 0,
-      h: 40,
+      h: 41,
     });
   });
 
@@ -1133,9 +1136,10 @@ describe('canvasRedactor', () => {
       expect(drawImage).toHaveBeenCalledWith(sourceCanvas, 0, 0, 200, 100);
       expect(fakeCtx.globalAlpha).toBe(1);
       expect(fakeCtx.globalCompositeOperation).toBe('source-over');
+      // For b3, IEEE-754 (0.1 + 0.2) * 100 === 30.000000000000004, so Math.ceil covers row 30 (h: 21).
       expect(fillRectCalls).toEqual([
         [20, 20, 50, 30, '#010101'],
-        [100, 10, 20, 20, '#112233'],
+        [100, 10, 20, 21, '#112233'],
       ]);
       expect(toBlobSpy).toHaveBeenCalledWith(expect.any(Function), 'image/jpeg', 1);
 
