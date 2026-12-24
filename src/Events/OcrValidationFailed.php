@@ -16,7 +16,7 @@ class OcrValidationFailed
     use SerializesModels;
 
     /**
-     * @param  array<string, list<string>>                                $errors
+     * @param  array<string, list<string>>  $errors
      * @param  array<string, list<array{code: string, message: string}>>  $warnings
      */
     public function __construct(

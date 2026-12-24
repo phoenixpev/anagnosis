@@ -18,7 +18,7 @@ final readonly class ShiftVector
 
     public static function identity(): self
     {
-        return new self();
+        return new self;
     }
 
     /**

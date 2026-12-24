@@ -12,10 +12,10 @@ namespace Phoenixpev\Anagnosis\Data;
 final readonly class TargetValidationResult
 {
     /**
-     * @param  array<string, ParsedFieldValue>                    $parsedValues
-     * @param  array<string, mixed>                               $computedValues
-     * @param  array<string, mixed>                               $resolvedRelations
-     * @param  array<string, list<string>>                        $errors
+     * @param  array<string, ParsedFieldValue>  $parsedValues
+     * @param  array<string, mixed>  $computedValues
+     * @param  array<string, mixed>  $resolvedRelations
+     * @param  array<string, list<string>>  $errors
      * @param  array<string, list<array{code: string, message: string}>>  $warnings
      */
     public function __construct(

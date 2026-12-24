@@ -13,7 +13,7 @@ final readonly class ParsedFieldValue
 {
     /**
      * @param  list<array{code: string, message: string}>  $warnings
-     * @param  array<string, mixed>                        $metadata
+     * @param  array<string, mixed>  $metadata
      */
     public function __construct(
         public mixed $raw,
@@ -26,7 +26,7 @@ final readonly class ParsedFieldValue
 
     /**
      * @param  list<array{code: string, message: string}>  $warnings
-     * @param  array<string, mixed>                        $metadata
+     * @param  array<string, mixed>  $metadata
      */
     public static function ok(mixed $raw, mixed $normalized, array $warnings = [], array $metadata = []): self
     {

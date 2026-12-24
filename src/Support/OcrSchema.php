@@ -11,8 +11,11 @@ use InvalidArgumentException;
 final class OcrSchema
 {
     public const string GLOBAL_OWNER_SCOPE_KEY = 'global';
+
     private const int STRING_KEY_LENGTH = 64;
+
     private const int OWNER_SCOPE_KEY_MAX_LENGTH = 191;
+
     /** @var list<'string'|'id'|'uuid'|'ulid'> */
     private const array ALLOWED_MORPH_KEY_TYPES = ['string', 'id', 'uuid', 'ulid'];
 

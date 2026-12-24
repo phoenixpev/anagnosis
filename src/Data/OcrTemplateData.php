@@ -15,8 +15,8 @@ use Phoenixpev\Anagnosis\Enums\TemplateMode;
 final readonly class OcrTemplateData
 {
     /**
-     * @param  array<string, mixed>       $definition
-     * @param  list<string>               $autoTags
+     * @param  array<string, mixed>  $definition
+     * @param  list<string>  $autoTags
      * @param  array<string, mixed>|null  $autoApproveConfig
      */
     public function __construct(

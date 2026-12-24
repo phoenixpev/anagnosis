@@ -15,12 +15,12 @@ use Phoenixpev\Anagnosis\Enums\PageSourceType;
 final readonly class OcrResult
 {
     /**
-     * @param  list<OcrPageResult>     $pages
+     * @param  list<OcrPageResult>  $pages
      * @param  array<string, mixed>|null  $structuredPayload
-     * @param  list<BarcodeResult>     $barcodes
-     * @param  list<CroppedFigure>     $figures
-     * @param  array<string, mixed>    $extractedFields
-     * @param  list<OcrWarning>        $warnings
+     * @param  list<BarcodeResult>  $barcodes
+     * @param  list<CroppedFigure>  $figures
+     * @param  array<string, mixed>  $extractedFields
+     * @param  list<OcrWarning>  $warnings
      */
     public function __construct(
         public string $id,
@@ -43,13 +43,13 @@ final readonly class OcrResult
     /**
      * Build a deterministic mock result for unit/feature tests and fakes.
      *
-     * @param  list<OcrWord>              $words
-     * @param  list<OcrPageResult>        $pages
+     * @param  list<OcrWord>  $words
+     * @param  list<OcrPageResult>  $pages
      * @param  array<string, mixed>|null  $structuredPayload
-     * @param  list<BarcodeResult>        $barcodes
-     * @param  list<CroppedFigure>        $figures
-     * @param  array<string, mixed>       $extractedFields
-     * @param  list<OcrWarning>           $warnings
+     * @param  list<BarcodeResult>  $barcodes
+     * @param  list<CroppedFigure>  $figures
+     * @param  array<string, mixed>  $extractedFields
+     * @param  list<OcrWarning>  $warnings
      */
     public static function mock(
         string $text = 'SAMPLE DOCUMENT',

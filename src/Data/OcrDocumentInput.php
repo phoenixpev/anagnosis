@@ -74,7 +74,7 @@ final readonly class OcrDocumentInput
             'disk' => $this->disk,
             'storagePath' => $this->storagePath,
             'pdfPassword' => $this->pdfPassword !== null ? LogRedactor::REDACTED : null,
-            'metadata' => (new LogRedactor())->redact($this->metadata),
+            'metadata' => (new LogRedactor)->redact($this->metadata),
         ];
     }
 }

@@ -28,7 +28,7 @@ class OcrException extends \RuntimeException
     ) {
         parent::__construct($message, 0, $previous);
 
-        $this->context = (new LogRedactor())->redact($context);
+        $this->context = (new LogRedactor)->redact($context);
     }
 
     /**

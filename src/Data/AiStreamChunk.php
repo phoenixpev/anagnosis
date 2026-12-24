@@ -13,7 +13,7 @@ final readonly class AiStreamChunk
 {
     /**
      * @param  'meta'|'delta'|'grounding'|'done'|'error'  $event
-     * @param  array<string, mixed>                        $data
+     * @param  array<string, mixed>  $data
      */
     public function __construct(
         public string $event,

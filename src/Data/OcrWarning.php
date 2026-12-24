@@ -11,7 +11,7 @@ final readonly class OcrWarning
 {
     /**
      * @param  'info'|'warning'|'error'  $severity
-     * @param  array<string, mixed>      $context
+     * @param  array<string, mixed>  $context
      */
     public function __construct(
         public string $code,
