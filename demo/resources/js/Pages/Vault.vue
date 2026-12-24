@@ -11,13 +11,18 @@ import {
 import type {
   BoundingBox,
   CapabilitiesPayload,
+  DriftSuggestedPatch,
   OcrProfile,
   OcrTemplateData,
+  OcrTemplateVariantData,
   OcrWarning,
   ScanResponse,
+  TemplateDriftReport,
   TemplateMatchResult,
+  TemplateSimulationReport,
 } from '@phoenixpev/anagnosis'
 import {
+  OcrAiConsentModal,
   OcrDropzone,
   OcrPrivacyBadge,
   OcrTemplateBuilder,
@@ -77,10 +82,29 @@ const isImporting = shallowRef(false)
 const importErrors = ref<string[]>([])
 const importWarnings = ref<OcrWarning[]>([])
 
+interface PdfRedactionResponse {
+  scan_id: string
+  redacted_preview_url: string | null
+  verified: boolean
+  redacted_box_count: number
+  stripped_operator_count: number
+  removed_annotation_count: number
+  remaining_glyph_count: number
+}
+
 const isRedacting = shallowRef(false)
 const redactedPreviewUrl = shallowRef<string | null>(null)
 const redactedVerified = shallowRef(false)
 const redactedBoxCount = shallowRef(0)
+
+const isPdfRedacting = shallowRef(false)
+const pdfRedactResult = shallowRef<PdfRedactionResponse | null>(null)
+const pdfRedactError = shallowRef<string | null>(null)
+
+const templateVariants = ref<OcrTemplateVariantData[]>([])
+const templateDriftReport = shallowRef<TemplateDriftReport | null>(null)
+const isDraftingTemplate = shallowRef(false)
+const draftConsentOpen = shallowRef(false)
 
 const statusMessage = shallowRef<string | null>(null)
 const localError = shallowRef<string | null>(null)
@@ -93,6 +117,9 @@ const deleteConfirmRefs = new Map<string, HTMLButtonElement>()
 
 let sampleAbortController: AbortController | null = null
 let redactAbortController: AbortController | null = null
+let pdfRedactAbortController: AbortController | null = null
+let draftAbortController: AbortController | null = null
+let variantActionAbortController: AbortController | null = null
 let revokeDownloadTimer: ReturnType<typeof setTimeout> | null = null
 let pendingDownloadUrl: string | null = null
 
@@ -143,6 +170,34 @@ const effectiveMatch = computed<TemplateMatchResult | null>(() => {
 })
 
 const activePiiFindings = computed(() => activeScan.value?.pii_findings ?? [])
+
+const isAiDraftEnabled = computed<boolean>(
+  () => inertiaCapabilities.value.aiEnabled && ocrCapabilities.value?.ai.enabled === true,
+)
+
+const isActiveScanPdf = computed<boolean>(() => {
+  const scan = activeScan.value
+  if (scan === null) {
+    return false
+  }
+  const selectedFile = selectedFiles.value[0]
+  if (selectedFile?.type === 'application/pdf') {
+    return true
+  }
+  return scan.original_filename.toLowerCase().endsWith('.pdf')
+})
+
+const draftPayloadPreview = computed<string>(() => activeScan.value?.result?.text ?? '')
+
+const draftPayloadBytes = computed<number>(() => {
+  const text = draftPayloadPreview.value
+  if (text.length === 0) {
+    return 0
+  }
+  return new TextEncoder().encode(text).length
+})
+
+const draftEstimatedTokens = computed<number>(() => Math.ceil(draftPayloadBytes.value / 4))
 
 const redactionCandidateBoxes = computed<
   Array<{ page: number; bbox: BoundingBox; label: string; fill_color: string }>
@@ -204,6 +259,52 @@ watch(
   { immediate: true },
 )
 
+watch(
+  () => editingTemplate.value?.id ?? null,
+  (templateId, _prevId, onCleanup) => {
+    templateVariants.value = []
+    templateDriftReport.value = null
+    if (!templateId) {
+      return
+    }
+
+    const controller = new AbortController()
+    let active = true
+    onCleanup(() => {
+      active = false
+      controller.abort()
+    })
+
+    const encodedId = encodeURIComponent(templateId)
+
+    void ocrFetchJson<{ data?: OcrTemplateVariantData[] }>(
+      joinOcrUrl(DEFAULT_OCR_PREFIX, `/templates/${encodedId}/variants`),
+      { method: 'GET', signal: controller.signal },
+    )
+      .then(({ data }) => {
+        if (active && Array.isArray(data.data)) {
+          templateVariants.value = data.data
+        }
+      })
+      .catch(() => {
+        // Optional v1.1 variants table may not be migrated in Tier 2 json-file mode.
+      })
+
+    void ocrFetchJson<TemplateDriftReport>(
+      joinOcrUrl(DEFAULT_OCR_PREFIX, `/templates/${encodedId}/drift`),
+      { method: 'GET', signal: controller.signal },
+    )
+      .then(({ data }) => {
+        if (active && data !== null && typeof data === 'object' && Array.isArray(data.zones)) {
+          templateDriftReport.value = data
+        }
+      })
+      .catch(() => {
+        // Optional drift telemetry may be unavailable before records accumulate.
+      })
+  },
+)
+
 function templateKey(tpl: DemoTemplateItem): string {
   return tpl.id ?? tpl.slug
 }
@@ -247,6 +348,13 @@ async function loadSample(sample: DemoSampleItem, templateId?: string): Promise<
   redactAbortController?.abort()
   redactAbortController = null
   isRedacting.value = false
+  pdfRedactAbortController?.abort()
+  pdfRedactAbortController = null
+  isPdfRedacting.value = false
+  draftAbortController?.abort()
+  draftAbortController = null
+  isDraftingTemplate.value = false
+  draftConsentOpen.value = false
   ocr.cancel()
 
   const controller = new AbortController()
@@ -259,6 +367,8 @@ async function loadSample(sample: DemoSampleItem, templateId?: string): Promise<
   redactedPreviewUrl.value = null
   redactedVerified.value = false
   redactedBoxCount.value = 0
+  pdfRedactResult.value = null
+  pdfRedactError.value = null
   statusMessage.value = `Loading "${sample.title}"...`
 
   try {
@@ -333,11 +443,20 @@ function handleScanned(scan: ScanResponse): void {
   redactAbortController?.abort()
   redactAbortController = null
   isRedacting.value = false
+  pdfRedactAbortController?.abort()
+  pdfRedactAbortController = null
+  isPdfRedacting.value = false
+  draftAbortController?.abort()
+  draftAbortController = null
+  isDraftingTemplate.value = false
+  draftConsentOpen.value = false
   activeScan.value = scan
   matchCleared.value = false
   localError.value = null
   redactedVerified.value = false
   redactedBoxCount.value = 0
+  pdfRedactResult.value = null
+  pdfRedactError.value = null
   const existingRedacted =
     scan.redacted_preview_urls['document'] ??
     Object.values(scan.redacted_preview_urls)[0] ??
@@ -419,6 +538,242 @@ function handleTemplateSaved(saved: OcrTemplateData): void {
   editingTemplate.value = saved
   localError.value = null
   statusMessage.value = `Saved template "${saved.name}" (v${saved.version}).`
+}
+
+function handleTemplateSimulated(report: TemplateSimulationReport): void {
+  const tested = report.snapshot_count ?? report.tested_count
+  statusMessage.value = `Simulation completed across ${tested} snapshot${tested === 1 ? '' : 's'}.`
+}
+
+function handleApplyDriftPatch(patch: DriftSuggestedPatch): void {
+  statusMessage.value = `Applied suggested drift bounds to zone "${patch.zone_id}". Save the template to persist.`
+}
+
+async function handleCreateVariant(label: string): Promise<void> {
+  const tplId = editingTemplate.value?.id
+  if (!tplId) {
+    localError.value = 'Save the template before creating a variant.'
+    return
+  }
+
+  variantActionAbortController?.abort()
+  const controller = new AbortController()
+  variantActionAbortController = controller
+  localError.value = null
+
+  try {
+    const { data } = await ocrFetchJson<OcrTemplateVariantData>(
+      joinOcrUrl(DEFAULT_OCR_PREFIX, `/templates/${encodeURIComponent(tplId)}/variants`),
+      {
+        method: 'POST',
+        signal: controller.signal,
+        body: JSON.stringify({
+          label,
+          definition: editingTemplate.value?.definition ?? { zones: [] },
+        }),
+      },
+    )
+    if (controller.signal.aborted) {
+      return
+    }
+    templateVariants.value = [...templateVariants.value, data]
+    statusMessage.value = `Created template variant "${data.label}".`
+  } catch (cause) {
+    if (isAbortError(cause)) {
+      return
+    }
+    localError.value =
+      cause instanceof Error ? cause.message : 'Unable to create template variant.'
+  } finally {
+    if (variantActionAbortController === controller) {
+      variantActionAbortController = null
+    }
+  }
+}
+
+async function handleDeleteVariant(variantId: string): Promise<void> {
+  const tplId = editingTemplate.value?.id
+  if (!tplId) {
+    return
+  }
+
+  variantActionAbortController?.abort()
+  const controller = new AbortController()
+  variantActionAbortController = controller
+  localError.value = null
+
+  try {
+    await ocrFetch(
+      joinOcrUrl(
+        DEFAULT_OCR_PREFIX,
+        `/templates/${encodeURIComponent(tplId)}/variants/${encodeURIComponent(variantId)}`,
+      ),
+      { method: 'DELETE', signal: controller.signal },
+    )
+    if (controller.signal.aborted) {
+      return
+    }
+    templateVariants.value = templateVariants.value.filter((item) => item.id !== variantId)
+    statusMessage.value = 'Deleted template variant.'
+  } catch (cause) {
+    if (isAbortError(cause)) {
+      return
+    }
+    localError.value =
+      cause instanceof Error ? cause.message : 'Unable to delete template variant.'
+  } finally {
+    if (variantActionAbortController === controller) {
+      variantActionAbortController = null
+    }
+  }
+}
+
+async function executeTemplateDraft(consentConfirmed: boolean): Promise<void> {
+  const scan = activeScan.value
+  const aiCaps = ocrCapabilities.value?.ai
+  if (scan === null || !aiCaps?.enabled) {
+    return
+  }
+
+  draftAbortController?.abort()
+  const controller = new AbortController()
+  draftAbortController = controller
+  const requestScanId = scan.scan_id
+
+  isDraftingTemplate.value = true
+  localError.value = null
+  statusMessage.value = 'Drafting template zones with AI...'
+
+  try {
+    const body: Record<string, unknown> = {
+      scan_id: requestScanId,
+      target_key: editingTemplate.value?.target_key ?? undefined,
+      provider: aiCaps.active_provider ?? undefined,
+      redaction_zones: redactionCandidateBoxes.value,
+    }
+    if (consentConfirmed && aiCaps.active_provider && aiCaps.consent_policy_hash) {
+      body['ai_consent_confirmed'] = true
+      body['ai_consent_provider'] = aiCaps.active_provider
+      body['ai_consent_policy_hash'] = aiCaps.consent_policy_hash
+    }
+
+    const { data } = await ocrFetchJson<{ template: OcrTemplateData }>(
+      joinOcrUrl(DEFAULT_OCR_PREFIX, '/templates/draft'),
+      {
+        method: 'POST',
+        signal: controller.signal,
+        body: JSON.stringify(body),
+      },
+    )
+
+    if (controller.signal.aborted || activeScan.value?.scan_id !== requestScanId) {
+      return
+    }
+
+    editingTemplate.value = data.template
+    statusMessage.value = `Drafted template "${data.template.name}". Review zones before saving.`
+  } catch (cause) {
+    if (isAbortError(cause) || activeScan.value?.scan_id !== requestScanId) {
+      return
+    }
+    localError.value =
+      cause instanceof Error ? cause.message : 'AI template drafting failed.'
+    statusMessage.value = null
+  } finally {
+    if (draftAbortController === controller) {
+      draftAbortController = null
+      isDraftingTemplate.value = false
+    }
+  }
+}
+
+function handleAiDraft(): void {
+  if (!isAiDraftEnabled.value) {
+    return
+  }
+  if (activeScan.value === null) {
+    localError.value = 'Load or upload a document scan before drafting a template with AI.'
+    return
+  }
+  if (ocrCapabilities.value?.ai.privacy_profile?.requires_consent) {
+    draftConsentOpen.value = true
+    return
+  }
+  void executeTemplateDraft(false)
+}
+
+function handleDraftConsentConfirm(): void {
+  draftConsentOpen.value = false
+  void executeTemplateDraft(true)
+}
+
+function handleDraftConsentCancel(): void {
+  draftConsentOpen.value = false
+}
+
+async function handleBurnedInPdfRedact(): Promise<void> {
+  const scan = activeScan.value
+  if (scan === null || !isActiveScanPdf.value) {
+    return
+  }
+
+  const boxes = redactionCandidateBoxes.value
+  if (boxes.length === 0) {
+    pdfRedactError.value = 'Add a redaction zone before running burned-in PDF redaction.'
+    return
+  }
+
+  pdfRedactAbortController?.abort()
+  const controller = new AbortController()
+  pdfRedactAbortController = controller
+  const requestScanId = scan.scan_id
+
+  isPdfRedacting.value = true
+  pdfRedactError.value = null
+  pdfRedactResult.value = null
+  localError.value = null
+  statusMessage.value = 'Stripping PDF content streams and verifying zero surviving glyphs...'
+
+  try {
+    const { data } = await ocrFetchJson<PdfRedactionResponse>(
+      joinOcrUrl(DEFAULT_OCR_PREFIX, `/scans/${encodeURIComponent(requestScanId)}/redact-pdf`),
+      {
+        method: 'POST',
+        signal: controller.signal,
+        body: JSON.stringify({ boxes }),
+      },
+    )
+
+    if (controller.signal.aborted || activeScan.value?.scan_id !== requestScanId) {
+      return
+    }
+
+    pdfRedactResult.value = data
+    if (data.redacted_preview_url) {
+      redactedPreviewUrl.value = data.redacted_preview_url
+    }
+
+    if (data.verified && data.remaining_glyph_count === 0) {
+      redactedVerified.value = true
+      redactedBoxCount.value = data.redacted_box_count
+      statusMessage.value = `Burned-in PDF redaction verified: 0 surviving glyphs across ${data.redacted_box_count} masked zone${data.redacted_box_count === 1 ? '' : 's'}.`
+    } else {
+      pdfRedactError.value = `Verification failed: ${data.remaining_glyph_count} glyph${data.remaining_glyph_count === 1 ? '' : 's'} may still remain in the PDF stream.`
+      statusMessage.value = null
+    }
+  } catch (cause) {
+    if (isAbortError(cause) || activeScan.value?.scan_id !== requestScanId) {
+      return
+    }
+    pdfRedactError.value =
+      cause instanceof Error ? cause.message : 'Burned-in PDF redaction failed.'
+    statusMessage.value = null
+  } finally {
+    if (pdfRedactAbortController === controller) {
+      pdfRedactAbortController = null
+      isPdfRedacting.value = false
+    }
+  }
 }
 
 async function handleExportTemplatePack(tpl: DemoTemplateItem): Promise<void> {
@@ -607,6 +962,12 @@ onBeforeUnmount(() => {
   sampleAbortController = null
   redactAbortController?.abort()
   redactAbortController = null
+  pdfRedactAbortController?.abort()
+  pdfRedactAbortController = null
+  draftAbortController?.abort()
+  draftAbortController = null
+  variantActionAbortController?.abort()
+  variantActionAbortController = null
   deleteTriggerRefs.clear()
   deleteConfirmRefs.clear()
   revokeDownloadUrl()
@@ -1019,14 +1380,65 @@ onBeforeUnmount(() => {
           </p>
         </div>
 
+        <div class="flex flex-wrap items-center gap-2">
+          <button
+            v-if="isActiveScanPdf && redactionCandidateBoxes.length > 0"
+            type="button"
+            :disabled="isPdfRedacting || isRedacting"
+            :aria-busy="isPdfRedacting"
+            class="ocr-focus-ring rounded-lg border border-(--demo-control-border) bg-(--demo-surface) px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50 dark:text-slate-100 dark:hover:bg-slate-800"
+            @click="handleBurnedInPdfRedact"
+          >
+            {{ isPdfRedacting ? 'Redacting PDF...' : 'Burned-in PDF Redact' }}
+          </button>
+          <button
+            type="button"
+            :disabled="!activeScan || redactionCandidateBoxes.length === 0 || isRedacting"
+            class="ocr-focus-ring rounded-lg bg-teal-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-teal-500 dark:text-slate-950 dark:hover:bg-teal-400"
+            @click="handleGenerateRedactedPreview"
+          >
+            {{ isRedacting ? 'Generating...' : 'Generate redacted preview' }}
+          </button>
+        </div>
+      </div>
+
+      <div
+        v-if="pdfRedactError"
+        role="alert"
+        class="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-300 bg-red-50 px-3.5 py-2.5 text-xs text-red-900 dark:border-red-800 dark:bg-red-950/60 dark:text-red-200"
+      >
+        <span>{{ pdfRedactError }}</span>
         <button
           type="button"
-          :disabled="!activeScan || redactionCandidateBoxes.length === 0 || isRedacting"
-          class="ocr-focus-ring rounded-lg bg-teal-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-teal-500 dark:text-slate-950 dark:hover:bg-teal-400"
-          @click="handleGenerateRedactedPreview"
+          class="ocr-focus-ring rounded px-2 py-0.5 font-medium underline underline-offset-2"
+          @click="pdfRedactError = null"
         >
-          {{ isRedacting ? 'Generating...' : 'Generate redacted preview' }}
+          Dismiss
         </button>
+      </div>
+
+      <div
+        v-else-if="pdfRedactResult && pdfRedactResult.verified && pdfRedactResult.remaining_glyph_count === 0"
+        role="status"
+        class="ocr-confidence-high mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg px-3.5 py-2.5 text-xs"
+      >
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="font-semibold">PDF redaction verified — 0 surviving glyphs</span>
+          <span class="tabular-nums opacity-90">
+            {{ pdfRedactResult.redacted_box_count }} box{{ pdfRedactResult.redacted_box_count === 1 ? '' : 'es' }} ·
+            {{ pdfRedactResult.stripped_operator_count }} operator{{ pdfRedactResult.stripped_operator_count === 1 ? '' : 's' }} stripped ·
+            {{ pdfRedactResult.removed_annotation_count }} annotation{{ pdfRedactResult.removed_annotation_count === 1 ? '' : 's' }} removed
+          </span>
+        </div>
+        <a
+          v-if="pdfRedactResult.redacted_preview_url"
+          :href="pdfRedactResult.redacted_preview_url"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="ocr-focus-ring rounded border border-current/50 px-2.5 py-1 font-medium underline underline-offset-2"
+        >
+          Open redacted PDF (opens in a new tab)
+        </a>
       </div>
 
       <div class="mt-4 grid grid-cols-1 gap-5 lg:grid-cols-12">
@@ -1145,8 +1557,31 @@ onBeforeUnmount(() => {
       <OcrTemplateBuilder
         :scan="activeScan"
         :template="editingTemplate"
+        :variants="templateVariants"
+        :drift-report="templateDriftReport"
+        :ai-enabled="isAiDraftEnabled"
+        :is-drafting-ai="isDraftingTemplate"
         @saved="handleTemplateSaved"
+        @simulated="handleTemplateSimulated"
+        @create-variant="handleCreateVariant"
+        @delete-variant="handleDeleteVariant"
+        @apply-drift-patch="handleApplyDriftPatch"
+        @ai-draft="handleAiDraft"
       />
     </section>
+
+    <OcrAiConsentModal
+      v-if="isAiDraftEnabled"
+      :open="draftConsentOpen"
+      :privacy-profile="ocrCapabilities?.ai.privacy_profile ?? null"
+      :consent-policy-hash="ocrCapabilities?.ai.consent_policy_hash ?? null"
+      :pii-findings="activePiiFindings"
+      :payload-preview="draftPayloadPreview"
+      :payload-bytes="draftPayloadBytes"
+      :estimated-tokens="draftEstimatedTokens"
+      @confirm="handleDraftConsentConfirm"
+      @cancel="handleDraftConsentCancel"
+      @open-redaction="handleDraftConsentCancel"
+    />
   </div>
 </template>
