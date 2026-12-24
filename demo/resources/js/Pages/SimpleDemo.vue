@@ -144,6 +144,30 @@ const DEFAULT_BOOK_SAMPLE: DemoSampleItem = {
     'Real-world severely curved book page photo (MIT sample from mzucker/page_dewarp) for testing perspective and book-curve dewarping.',
 }
 
+const DEFAULT_SEVERE_BOOK_SAMPLE: DemoSampleItem = {
+  id: '12-severely-warped-book',
+  filename: '12-severely-warped-book.jpg',
+  title: 'Severely Warped Book Page (S-Curve)',
+  category: 'book',
+  mimeType: 'image/jpeg',
+  description:
+    'Real-world heavily warped book page photo (MIT sample boston_cooking_b.jpg from mzucker/page_dewarp) with strong spine hook and diverging fan curvature.',
+}
+
+const DEFAULT_EXTREME_RECEIPT_SAMPLE: DemoSampleItem = {
+  id: '13-extreme-warped-receipt',
+  filename: '13-extreme-warped-receipt.jpg',
+  title: 'Extreme Warped Receipt (Skew + Wave)',
+  category: 'receipt',
+  mimeType: 'image/jpeg',
+  description:
+    'Severely distorted receipt on a dark desk combining steep 4-corner perspective skew, deep wave curvature, and diagonal shadow.',
+}
+
+function isBookSampleId(id: string | null): boolean {
+  return id === DEFAULT_BOOK_SAMPLE.id || id === DEFAULT_SEVERE_BOOK_SAMPLE.id
+}
+
 const SUMMARY_LINE_PATTERN =
   /^(?:sub[\s-]?total|tax|vat|gst|hst|pst|sales\s+tax|total|grand\s+total|amount\s+due|balance\s+due|net\s+total|discount|shipping|delivery|tip|gratuity|payment|paid|change|tendered|card|cash|auth\s+code|thank\s+you)\b/i
 
@@ -294,7 +318,23 @@ const bookSample = computed<DemoSampleItem>(
     DEFAULT_BOOK_SAMPLE,
 )
 
-const isBookSampleActive = computed(() => activeSampleId.value === DEFAULT_BOOK_SAMPLE.id)
+const severeBookSample = computed<DemoSampleItem>(
+  () =>
+    demoState.value.samples.find((s) => s.id === DEFAULT_SEVERE_BOOK_SAMPLE.id) ??
+    DEFAULT_SEVERE_BOOK_SAMPLE,
+)
+
+const extremeReceiptSample = computed<DemoSampleItem>(
+  () =>
+    demoState.value.samples.find((s) => s.id === DEFAULT_EXTREME_RECEIPT_SAMPLE.id) ??
+    DEFAULT_EXTREME_RECEIPT_SAMPLE,
+)
+
+const isBookSampleActive = computed(() => isBookSampleId(activeSampleId.value))
+
+const isExtremeReceiptSampleActive = computed(
+  () => activeSampleId.value === DEFAULT_EXTREME_RECEIPT_SAMPLE.id,
+)
 
 const pageCount = computed(() => {
   const resultPages = activeScan.value?.result?.pages.length ?? 0
@@ -476,7 +516,13 @@ const sourceBadgeLabel = computed(() => {
   if (activeSampleId.value === DEFAULT_RECEIPT_SAMPLE.id) {
     return 'Sample receipt (PNG)'
   }
-  if (activeSampleId.value === DEFAULT_BOOK_SAMPLE.id) {
+  if (activeSampleId.value === DEFAULT_SEVERE_BOOK_SAMPLE.id) {
+    return 'Sample severe book (JPG)'
+  }
+  if (activeSampleId.value === DEFAULT_EXTREME_RECEIPT_SAMPLE.id) {
+    return 'Sample extreme warp (JPG)'
+  }
+  if (isBookSampleId(activeSampleId.value)) {
     return 'Sample book page (JPG)'
   }
   return 'Example invoice (PDF)'
@@ -1185,7 +1231,7 @@ function applyMappedScan(
   const text = result?.text ?? ''
   originalRawText.value = text
   rawText.value = text
-  isRawTextOpen.value = sampleId === DEFAULT_BOOK_SAMPLE.id
+  isRawTextOpen.value = isBookSampleId(sampleId)
 
   if (result !== null) {
     const mapped = autoMapOcrResult(result)
@@ -1495,11 +1541,15 @@ function handleRetryLastSample(): void {
   const targetId = lastFailedSampleId.value ?? DEFAULT_INVOICE_SAMPLE.id
   const sample =
     demoState.value.samples.find((s) => s.id === targetId) ??
-    (targetId === DEFAULT_BOOK_SAMPLE.id
-      ? bookSample.value
-      : targetId === DEFAULT_RECEIPT_SAMPLE.id
-        ? receiptSample.value
-        : invoiceSample.value)
+    (targetId === DEFAULT_SEVERE_BOOK_SAMPLE.id
+      ? severeBookSample.value
+      : targetId === DEFAULT_EXTREME_RECEIPT_SAMPLE.id
+        ? extremeReceiptSample.value
+        : targetId === DEFAULT_BOOK_SAMPLE.id
+          ? bookSample.value
+          : targetId === DEFAULT_RECEIPT_SAMPLE.id
+            ? receiptSample.value
+            : invoiceSample.value)
   void loadAndScanSample(sample, activeScan.value === null)
 }
 
@@ -1927,10 +1977,12 @@ async function runDewarp(mode: 'auto_book' | 'perspective'): Promise<void> {
     mode === 'auto_book' ? 'Flattening curved lines...' : 'Applying perspective warp...'
   statusAnnouncement.value = dewarpNotice.value
 
-  const isBookSample =
-    activeSourceKind.value === 'sample' && activeSampleId.value === DEFAULT_BOOK_SAMPLE.id
+  const isClientDewarpSample =
+    activeSourceKind.value === 'sample' &&
+    (isBookSampleId(activeSampleId.value) ||
+      activeSampleId.value === DEFAULT_EXTREME_RECEIPT_SAMPLE.id)
   const useClientDirectly =
-    isBookSample ||
+    isClientDewarpSample ||
     activeSourceKind.value === 'upload' ||
     scan.result?.trace.driver === 'browser_wasm' ||
     sourceUrl.startsWith('blob:')
@@ -3040,7 +3092,7 @@ onBeforeUnmount(() => {
           <p class="text-center text-xs font-medium text-slate-600 dark:text-slate-400">
             Or try a sample document
           </p>
-          <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
             <button
               type="button"
               :disabled="isBusy"
@@ -3080,6 +3132,34 @@ onBeforeUnmount(() => {
               </span>
               <span class="text-xs text-slate-600 dark:text-slate-400">
                 MIT curved book photo · Dewarp demo
+              </span>
+            </button>
+
+            <button
+              type="button"
+              :disabled="isBusy"
+              class="ocr-focus-ring flex min-h-[44px] flex-col items-start gap-0.5 rounded-lg border border-(--demo-control-border) bg-(--demo-surface) px-4 py-2.5 text-left transition-colors hover:border-teal-700 hover:bg-teal-50/60 disabled:cursor-not-allowed disabled:opacity-60 dark:hover:border-teal-400 dark:hover:bg-teal-950/40"
+              @click="loadAndScanSample(severeBookSample)"
+            >
+              <span class="text-sm font-medium text-slate-900 dark:text-slate-100">
+                Try severe S-curve book (JPG)
+              </span>
+              <span class="text-xs text-slate-600 dark:text-slate-400">
+                MIT spine-hook photo · Heavy dewarp
+              </span>
+            </button>
+
+            <button
+              type="button"
+              :disabled="isBusy"
+              class="ocr-focus-ring flex min-h-[44px] flex-col items-start gap-0.5 rounded-lg border border-(--demo-control-border) bg-(--demo-surface) px-4 py-2.5 text-left transition-colors hover:border-teal-700 hover:bg-teal-50/60 disabled:cursor-not-allowed disabled:opacity-60 dark:hover:border-teal-400 dark:hover:bg-teal-950/40"
+              @click="loadAndScanSample(extremeReceiptSample)"
+            >
+              <span class="text-sm font-medium text-slate-900 dark:text-slate-100">
+                Try extreme warped receipt (JPG)
+              </span>
+              <span class="text-xs text-slate-600 dark:text-slate-400">
+                Steep skew + wave + shadow · Dewarp
               </span>
             </button>
           </div>
@@ -3136,28 +3216,46 @@ onBeforeUnmount(() => {
             v-if="activeSampleId !== DEFAULT_INVOICE_SAMPLE.id"
             type="button"
             :disabled="isBusy"
-            class="ocr-focus-ring inline-flex min-h-[34px] items-center rounded-lg border border-(--demo-border-strong) bg-(--demo-surface) px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50 dark:text-slate-200 dark:hover:bg-slate-800"
+            class="ocr-focus-ring inline-flex min-h-[34px] items-center rounded-lg border border-(--demo-border-strong) bg-(--demo-surface) px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50 dark:text-slate-200 dark:hover:bg-slate-800"
             @click="loadAndScanSample(invoiceSample)"
           >
-            Try invoice (PDF)
+            Try invoice
           </button>
           <button
             v-if="activeSampleId !== DEFAULT_RECEIPT_SAMPLE.id"
             type="button"
             :disabled="isBusy"
-            class="ocr-focus-ring inline-flex min-h-[34px] items-center rounded-lg border border-(--demo-border-strong) bg-(--demo-surface) px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50 dark:text-slate-200 dark:hover:bg-slate-800"
+            class="ocr-focus-ring inline-flex min-h-[34px] items-center rounded-lg border border-(--demo-border-strong) bg-(--demo-surface) px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50 dark:text-slate-200 dark:hover:bg-slate-800"
             @click="loadAndScanSample(receiptSample)"
           >
-            Try receipt (PNG)
+            Try receipt
           </button>
           <button
             v-if="activeSampleId !== DEFAULT_BOOK_SAMPLE.id"
             type="button"
             :disabled="isBusy"
-            class="ocr-focus-ring inline-flex min-h-[34px] items-center rounded-lg border border-(--demo-border-strong) bg-(--demo-surface) px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50 dark:text-slate-200 dark:hover:bg-slate-800"
+            class="ocr-focus-ring inline-flex min-h-[34px] items-center rounded-lg border border-(--demo-border-strong) bg-(--demo-surface) px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50 dark:text-slate-200 dark:hover:bg-slate-800"
             @click="loadAndScanSample(bookSample)"
           >
-            Try warped book (JPG)
+            Try warped book
+          </button>
+          <button
+            v-if="activeSampleId !== DEFAULT_SEVERE_BOOK_SAMPLE.id"
+            type="button"
+            :disabled="isBusy"
+            class="ocr-focus-ring inline-flex min-h-[34px] items-center rounded-lg border border-(--demo-border-strong) bg-(--demo-surface) px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50 dark:text-slate-200 dark:hover:bg-slate-800"
+            @click="loadAndScanSample(severeBookSample)"
+          >
+            Try S-curve book
+          </button>
+          <button
+            v-if="activeSampleId !== DEFAULT_EXTREME_RECEIPT_SAMPLE.id"
+            type="button"
+            :disabled="isBusy"
+            class="ocr-focus-ring inline-flex min-h-[34px] items-center rounded-lg border border-(--demo-border-strong) bg-(--demo-surface) px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50 dark:text-slate-200 dark:hover:bg-slate-800"
+            @click="loadAndScanSample(extremeReceiptSample)"
+          >
+            Try extreme warp
           </button>
 
           <button
@@ -3228,6 +3326,15 @@ onBeforeUnmount(() => {
           class="rounded-xl border border-teal-300 bg-teal-50/90 px-4 py-3 text-xs font-medium text-teal-950 dark:border-teal-600/60 dark:bg-teal-950/50 dark:text-teal-100"
         >
           Book page sample loaded — click <strong>Dewarp</strong> next to Document preview to flatten curved lines, then compare Before / After.
+        </div>
+
+        <!-- Extreme Warped Receipt Dewarp Helper Note -->
+        <div
+          v-else-if="isExtremeReceiptSampleActive"
+          role="note"
+          class="rounded-xl border border-teal-300 bg-teal-50/90 px-4 py-3 text-xs font-medium text-teal-950 dark:border-teal-600/60 dark:bg-teal-950/50 dark:text-teal-100"
+        >
+          Extreme perspective + wave sample loaded — click <strong>Dewarp</strong> to try Auto-flatten or drag the 4-corner perspective handles onto the receipt corners.
         </div>
 
         <div class="grid grid-cols-1 items-start gap-6 xl:grid-cols-12">

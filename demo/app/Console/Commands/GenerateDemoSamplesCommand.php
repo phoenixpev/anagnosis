@@ -12,7 +12,7 @@ final class GenerateDemoSamplesCommand extends Command
 {
     protected $signature = 'demo:generate-samples {--force : Overwrite existing generated sample files}';
 
-    protected $description = 'Generate the 11 deterministic OCR sample documents under storage/samples/.';
+    protected $description = 'Generate the 13 deterministic OCR sample documents under storage/samples/.';
 
     private int $rngState = 20261224;
 
@@ -49,6 +49,8 @@ final class GenerateDemoSamplesCommand extends Command
             '09-rotated-shipping-label.png' => fn (string $path) => $this->generateRotatedShippingLabel($path),
             '10-acme-invoice-2-tilted.pdf' => fn (string $path) => $this->generateAcmeInvoice2Tilted($path),
             '11-warped-book-page.jpg' => fn (string $path) => $this->copyBundledSample('11-warped-book-page.jpg', $path),
+            '12-severely-warped-book.jpg' => fn (string $path) => $this->copyBundledSample('12-severely-warped-book.jpg', $path),
+            '13-extreme-warped-receipt.jpg' => fn (string $path) => $this->generateExtremeWarpedReceipt($path),
         ];
 
         $this->rngState = 20261224;
@@ -562,6 +564,246 @@ final class GenerateDemoSamplesCommand extends Command
         unset($rotated);
     }
 
+    private function generateExtremeWarpedReceipt(string $path): void
+    {
+        $srcSmallW = 420;
+        $srcSmallH = 560;
+        $srcW = 840;
+        $srcH = 1120;
+        $dstW = 1000;
+        $dstH = 1333;
+
+        $small = $this->createCanvas($srcSmallW, $srcSmallH, 246, 243, 236);
+        $ink = $this->color($small, 22, 24, 30);
+        $muted = $this->color($small, 82, 86, 96);
+        $rule = $this->color($small, 178, 174, 166);
+
+        $this->drawText($small, 5, 151, 28, 'HARBOR MARKET', $ink);
+        $this->drawText($small, 3, 112, 52, '42 Example Street, Demo City', $muted);
+        $this->drawText($small, 2, 162, 70, 'Tel: +1-555-0148', $muted);
+        $this->drawDashedLine($small, 32, 388, 92, $rule);
+
+        $this->drawText($small, 3, 36, 108, 'Date: 2026-12-18  19:42', $ink);
+        $this->drawText($small, 3, 36, 128, 'Receipt #: RCP-2026-2099', $ink);
+        $this->drawDashedLine($small, 32, 388, 150, $rule);
+
+        $rows = [
+            ['Sourdough Loaf', '$5.50'],
+            ['Organic Whole Milk 1L', '$4.20'],
+            ['Arabica Coffee Beans', '$12.80'],
+            ['Sparkling Water 6-Pk', '$6.40'],
+            ['Extra Virgin Olive Oil', '$11.10'],
+            ['Aged Cheddar 250g', '$8.00'],
+        ];
+
+        $y = 172;
+        foreach ($rows as [$label, $price]) {
+            $this->drawText($small, 4, 36, $y, $label, $ink);
+            $this->drawText($small, 4, 328, $y, $price, $ink);
+            $y += 28;
+        }
+
+        $this->drawDashedLine($small, 32, 388, $y + 4, $rule);
+        $y += 18;
+        $this->drawText($small, 4, 36, $y, 'SUBTOTAL', $ink);
+        $this->drawText($small, 4, 328, $y, '$48.00', $ink);
+        $y += 24;
+        $this->drawText($small, 4, 36, $y, 'TAX (8.0%)', $ink);
+        $this->drawText($small, 4, 336, $y, '$3.84', $ink);
+        $y += 26;
+        $this->drawLine($small, 32, $y - 4, 388, $y - 4, $ink);
+        $this->drawText($small, 5, 36, $y + 4, 'TOTAL', $ink);
+        $this->drawText($small, 5, 324, $y + 4, '$51.84', $ink);
+
+        $y += 38;
+        $this->drawText($small, 3, 36, $y, 'PAYMENT: CARD **** 4242', $muted);
+        $this->drawText($small, 3, 36, $y + 22, 'AUTH CODE: DEMO99', $muted);
+
+        $this->drawDashedLine($small, 32, 388, 500, $rule);
+        $this->drawText($small, 3, 105, 514, 'THANK YOU FOR SHOPPING WITH US', $muted);
+        $this->drawText($small, 2, 144, 534, 'SYNTHETIC DEMO RECEIPT', $muted);
+
+        $flat = $this->createCanvas($srcW, $srcH, 246, 243, 236);
+        imagecopyresampled($flat, $small, 0, 0, 0, 0, $srcW, $srcH, $srcSmallW, $srcSmallH);
+        unset($small);
+
+        // Compute inverse homography from destination quad to unit receipt square [0,1]^2.
+        $tlX = 0.21 * $dstW;
+        $tlY = 0.08 * $dstH;
+        $trX = 0.76 * $dstW;
+        $trY = 0.14 * $dstH;
+        $brX = 0.90 * $dstW;
+        $brY = 0.89 * $dstH;
+        $blX = 0.09 * $dstW;
+        $blY = 0.84 * $dstH;
+
+        $dx1 = $trX - $brX;
+        $dx2 = $blX - $brX;
+        $dx3 = $tlX - $trX + $brX - $blX;
+        $dy1 = $trY - $brY;
+        $dy2 = $blY - $brY;
+        $dy3 = $tlY - $trY + $brY - $blY;
+        $det = $dx1 * $dy2 - $dx2 * $dy1;
+
+        $hg = ($dx3 * $dy2 - $dx2 * $dy3) / $det;
+        $hh = ($dx1 * $dy3 - $dx3 * $dy1) / $det;
+        $ha = $trX - $tlX + $hg * $trX;
+        $hb = $blX - $tlX + $hh * $blX;
+        $hc = $tlX;
+        $hd = $trY - $tlY + $hg * $trY;
+        $he = $blY - $tlY + $hh * $blY;
+        $hf = $tlY;
+
+        $invA = $he - $hf * $hh;
+        $invB = $hc * $hh - $hb;
+        $invC = $hb * $hf - $hc * $he;
+        $invD = $hf * $hg - $hd;
+        $invE = $ha - $hc * $hg;
+        $invF = $hc * $hd - $ha * $hf;
+        $invG = $hd * $hh - $he * $hg;
+        $invH = $hb * $hg - $ha * $hh;
+        $invI = $ha * $he - $hb * $hd;
+
+        $dst = $this->createCanvas($dstW, $dstH, 42, 47, 56);
+        $maxSrcX = $srcW - 1;
+        $maxSrcY = $srcH - 1;
+        $halfW = $dstW * 0.5;
+        $halfH = $dstH * 0.5;
+        $edgeFeather = 0.003;
+
+        for ($dy = 0; $dy < $dstH; $dy++) {
+            $ny = ($dy - $halfH) / $halfH;
+            $rowD_A = $invB * $dy + $invC;
+            $rowD_D = $invE * $dy + $invF;
+            $rowD_G = $invH * $dy + $invI;
+
+            // Shadow coordinates shifted up-left so shadow falls down-right.
+            $sdy = $dy - 18.0;
+            $sRowB = $invB * $sdy + $invC;
+            $sRowE = $invE * $sdy + $invF;
+            $sRowH = $invH * $sdy + $invI;
+
+            for ($dx = 0; $dx < $dstW; $dx++) {
+                $nx = ($dx - $halfW) / $halfW;
+                $rad2 = $nx * $nx * 0.45 + $ny * $ny * 0.55;
+                $deskGrain = (((($dx * 374761393 + $dy * 668265263) ^ 0x5BF03635) & 0x7) - 3) * 0.5;
+                $vignette = 1.0 - min(0.28, $rad2 * 0.24);
+                $deskR = 42.0 * $vignette + $deskGrain;
+                $deskG = 47.0 * $vignette + $deskGrain;
+                $deskB = 56.0 * $vignette + $deskGrain;
+
+                $w = $invG * $dx + $rowD_G;
+                $u = ($invA * $dx + $rowD_A) / $w;
+                $v = ($invD * $dx + $rowD_D) / $w;
+
+                $inMargin = 0.14;
+                if ($u < -$inMargin || $u > 1.0 + $inMargin || $v < -$inMargin || $v > 1.0 + $inMargin) {
+                    $c = ((int) max(0, min(255, round($deskR))) << 16)
+                        | ((int) max(0, min(255, round($deskG))) << 8)
+                        | (int) max(0, min(255, round($deskB)));
+                    imagesetpixel($dst, $dx, $dy, $c);
+
+                    continue;
+                }
+
+                // Soft drop shadow cast by the curved receipt onto the desk.
+                $sdx = $dx - 14.0;
+                $sw = $invG * $sdx + $sRowH;
+                $su = ($invA * $sdx + $sRowB) / $sw;
+                $sv = ($invD * $sdx + $sRowE) / $sw;
+                $svCurved = $sv - $this->extremeReceiptCurveOffset($su, $sv);
+
+                $outX = max(0.0, -$su, $su - 1.0);
+                $outY = max(0.0, -$svCurved, $svCurved - 1.0);
+                $shadowDist = sqrt($outX * $outX + $outY * $outY);
+                if ($shadowDist < 0.045) {
+                    $shadowFactor = 1.0 - 0.58 * (1.0 - $shadowDist / 0.045);
+                    $deskR *= $shadowFactor;
+                    $deskG *= $shadowFactor;
+                    $deskB *= $shadowFactor;
+                }
+
+                $uClamped = max(0.0, min(1.0, $u));
+                $curve = $this->extremeReceiptCurveOffset($uClamped, $v);
+                $vSrc = $v - $curve;
+
+                $edgeDist = min($u, 1.0 - $u, $vSrc, 1.0 - $vSrc);
+                if ($edgeDist <= -$edgeFeather) {
+                    $c = ((int) max(0, min(255, round($deskR))) << 16)
+                        | ((int) max(0, min(255, round($deskG))) << 8)
+                        | (int) max(0, min(255, round($deskB)));
+                    imagesetpixel($dst, $dx, $dy, $c);
+
+                    continue;
+                }
+
+                $fx = max(0.0, min((float) $maxSrcX, $u * $maxSrcX));
+                $fy = max(0.0, min((float) $maxSrcY, $vSrc * $maxSrcY));
+                $x0 = (int) $fx;
+                $y0 = (int) $fy;
+                $x1 = min($maxSrcX, $x0 + 1);
+                $y1 = min($maxSrcY, $y0 + 1);
+                $tx = $fx - $x0;
+                $ty = $fy - $y0;
+                $itx = 1.0 - $tx;
+                $ity = 1.0 - $ty;
+
+                $c00 = (int) imagecolorat($flat, $x0, $y0);
+                $c10 = (int) imagecolorat($flat, $x1, $y0);
+                $c01 = (int) imagecolorat($flat, $x0, $y1);
+                $c11 = (int) imagecolorat($flat, $x1, $y1);
+
+                $w00 = $itx * $ity;
+                $w10 = $tx * $ity;
+                $w01 = $itx * $ty;
+                $w11 = $tx * $ty;
+
+                $pr = $w00 * (($c00 >> 16) & 0xFF) + $w10 * (($c10 >> 16) & 0xFF) + $w01 * (($c01 >> 16) & 0xFF) + $w11 * (($c11 >> 16) & 0xFF);
+                $pg = $w00 * (($c00 >> 8) & 0xFF) + $w10 * (($c10 >> 8) & 0xFF) + $w01 * (($c01 >> 8) & 0xFF) + $w11 * (($c11 >> 8) & 0xFF);
+                $pb = $w00 * ($c00 & 0xFF) + $w10 * ($c10 & 0xFF) + $w01 * ($c01 & 0xFF) + $w11 * ($c11 & 0xFF);
+
+                // Diagonal lighting gradient + 3D shading tied to local paper curl slope.
+                $diagShade = 1.03 - 0.16 * $uClamped - 0.14 * max(0.0, min(1.0, $vSrc));
+                $slope = (0.050 * M_PI * cos(M_PI * $uClamped) + 0.032 * M_PI * cos(2.0 * M_PI * $uClamped)) * (0.85 + 0.30 * max(0.0, min(1.0, $vSrc)));
+                $curlShade = max(0.84, min(1.06, 1.0 - 0.65 * $slope));
+                $paperGrain = (((($dx * 1597334677 + $dy * 3812015801) ^ 0x27D4EB2D) & 0x7) - 3) * 0.45;
+                $shade = $diagShade * $curlShade;
+
+                $pr = $pr * $shade + $paperGrain;
+                $pg = $pg * $shade + $paperGrain;
+                $pb = $pb * $shade + $paperGrain;
+
+                if ($edgeDist < $edgeFeather) {
+                    $alpha = max(0.0, min(1.0, ($edgeDist + $edgeFeather) / (2.0 * $edgeFeather)));
+                    $invAlpha = 1.0 - $alpha;
+                    $pr = $pr * $alpha + $deskR * $invAlpha;
+                    $pg = $pg * $alpha + $deskG * $invAlpha;
+                    $pb = $pb * $alpha + $deskB * $invAlpha;
+                }
+
+                $pixel = ((int) max(0, min(255, round($pr))) << 16)
+                    | ((int) max(0, min(255, round($pg))) << 8)
+                    | (int) max(0, min(255, round($pb)));
+                imagesetpixel($dst, $dx, $dy, $pixel);
+            }
+        }
+
+        unset($flat);
+        $this->saveJpeg($dst, $path, 90);
+        unset($dst);
+    }
+
+    private function extremeReceiptCurveOffset(float $u, float $v): float
+    {
+        $uClamped = max(0.0, min(1.0, $u));
+        $vClamped = max(0.0, min(1.0, $v));
+        $arch = 0.050 * sin(M_PI * $uClamped);
+        $sRipple = 0.016 * sin(2.0 * M_PI * $uClamped);
+        $depthScale = 0.85 + 0.30 * $vClamped;
+
+        return ($arch + $sRipple) * $depthScale;
+    }
+
     /**
      * @param  list<array{0: string, 1: string, 2: string, 3: string}>  $items
      */
@@ -762,6 +1004,13 @@ final class GenerateDemoSamplesCommand extends Command
     {
         if (! imagepng($image, $path, 6)) {
             throw new RuntimeException("Failed to write generated PNG sample: {$path}");
+        }
+    }
+
+    private function saveJpeg(GdImage $image, string $path, int $quality = 90): void
+    {
+        if (! imagejpeg($image, $path, $quality)) {
+            throw new RuntimeException("Failed to write generated JPEG sample: {$path}");
         }
     }
 
