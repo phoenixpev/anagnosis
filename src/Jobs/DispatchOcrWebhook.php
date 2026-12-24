@@ -239,7 +239,7 @@ final class DispatchOcrWebhook implements ShouldQueue
                     $bodyCapExceeded = true;
                     if ($ch instanceof \CurlHandle && defined('CURLINFO_RESPONSE_CODE')) {
                         $code = curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
-                        $cappedHttpStatus = is_int($code) && $code > 0 ? $code : null;
+                        $cappedHttpStatus = $code > 0 ? $code : null;
                     }
 
                     return 0;
@@ -407,7 +407,7 @@ final class DispatchOcrWebhook implements ShouldQueue
         }
 
         $port = isset($parts['port']) ? (int) $parts['port'] : ($scheme === 'https' ? 443 : 80);
-        if ($port < 1 || $port > 65535) {
+        if ($port < 1) {
             throw self::ssrfException('Webhook URL port is invalid.');
         }
 

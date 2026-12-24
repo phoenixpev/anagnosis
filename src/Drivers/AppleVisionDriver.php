@@ -188,7 +188,7 @@ final class AppleVisionDriver implements OcrDriver
         return $this->scratchFiles->withLocalCopy(
             $input->path,
             $extension,
-            function (string $workingPath) use ($binary, $input, $options, &$warnings): array {
+            function (string $workingPath) use ($binary, $options, &$warnings): array {
                 $command = [$binary, $workingPath];
 
                 $languages = $this->sanitizeLanguages($options->languages);
