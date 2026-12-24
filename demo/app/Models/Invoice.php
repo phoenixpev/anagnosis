@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Models;
 
+use Database\Factories\InvoiceFactory;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -13,7 +14,7 @@ use Illuminate\Database\Eloquent\Relations\HasOne;
 
 class Invoice extends Model
 {
-    /** @use HasFactory<\Database\Factories\InvoiceFactory> */
+    /** @use HasFactory<InvoiceFactory> */
     use HasFactory;
 
     /**
@@ -26,13 +27,13 @@ class Invoice extends Model
         'issued_at',
         'due_at',
         'currency',
-        'subtotal_amount',
+        'subtotal',
         'tax_amount',
         'total_amount',
-        'tax_reference',
+        'tax_ref',
         'status',
-        'notes',
         'ocr_provenance',
+        'notes',
     ];
 
     /**
@@ -43,7 +44,7 @@ class Invoice extends Model
         return [
             'issued_at' => 'immutable_date',
             'due_at' => 'immutable_date',
-            'subtotal_amount' => 'decimal:2',
+            'subtotal' => 'decimal:2',
             'tax_amount' => 'decimal:2',
             'total_amount' => 'decimal:2',
             'ocr_provenance' => 'array',

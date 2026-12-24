@@ -4,28 +4,36 @@ declare(strict_types=1);
 
 namespace App\Models;
 
+use Database\Factories\AddressFactory;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
 class Address extends Model
 {
-    /** @use HasFactory<\Database\Factories\AddressFactory> */
+    /** @use HasFactory<AddressFactory> */
     use HasFactory;
 
     /**
      * @var list<string>
      */
     protected $fillable = [
+        'vendor_id',
         'invoice_id',
-        'recipient_name',
-        'line_1',
-        'line_2',
+        'line1',
+        'line2',
         'city',
-        'state',
         'postal_code',
-        'country',
+        'country_code',
     ];
+
+    /**
+     * @return BelongsTo<Vendor, $this>
+     */
+    public function vendor(): BelongsTo
+    {
+        return $this->belongsTo(Vendor::class);
+    }
 
     /**
      * @return BelongsTo<Invoice, $this>
