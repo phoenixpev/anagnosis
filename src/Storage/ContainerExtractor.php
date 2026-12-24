@@ -302,7 +302,7 @@ final class ContainerExtractor
                     continue;
                 }
 
-                if (isset($stat['encryption_method']) && $stat['encryption_method'] !== \ZipArchive::EM_NONE) {
+                if ($stat['encryption_method'] !== \ZipArchive::EM_NONE) {
                     throw new SecurityViolationException('Encrypted container archive members are not supported.', 'container_encrypted_member');
                 }
 
@@ -466,8 +466,8 @@ final class ContainerExtractor
         $encoding = strtolower(trim($headers['content-transfer-encoding'] ?? '7bit'));
 
         if (preg_match('/boundary\s*=\s*(?:"([^"]+)"|([^;\s]+))/i', $contentType, $boundaryMatch) === 1) {
-            $boundary = $boundaryMatch[1] !== '' ? $boundaryMatch[1] : ($boundaryMatch[2] ?? '');
-            if ($boundary === '' || strlen($boundary) > 200) {
+            $boundary = $boundaryMatch[1] !== '' ? $boundaryMatch[1] : $boundaryMatch[2];
+            if (strlen($boundary) > 200) {
                 throw new SecurityViolationException('Invalid MIME multipart boundary.', 'container_corrupt');
             }
 
@@ -829,11 +829,11 @@ final class ContainerExtractor
     private function extractMimeFilename(string $disposition, string $contentType): ?string
     {
         if (preg_match('/filename\s*=\s*(?:"([^"]+)"|([^;\s]+))/i', $disposition, $matches) === 1) {
-            return $matches[1] !== '' ? $matches[1] : ($matches[2] ?? null);
+            return $matches[1] !== '' ? $matches[1] : $matches[2];
         }
 
         if (preg_match('/name\s*=\s*(?:"([^"]+)"|([^;\s]+))/i', $contentType, $matches) === 1) {
-            return $matches[1] !== '' ? $matches[1] : ($matches[2] ?? null);
+            return $matches[1] !== '' ? $matches[1] : $matches[2];
         }
 
         return null;

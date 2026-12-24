@@ -49,7 +49,6 @@ final class IrregularContourCropStage implements PreProcessStage
 
         $newWidth = $context->widthPx;
         $newHeight = $context->heightPx;
-        $applied = false;
         $contourPoints = [];
         $cropBbox = null;
 
@@ -91,7 +90,6 @@ final class IrregularContourCropStage implements PreProcessStage
                 $this->saveImage($dst, $context->imagePath, $context->mimeType);
                 $newWidth = $cropW;
                 $newHeight = $cropH;
-                $applied = true;
             } finally {
                 unset($dst);
             }
@@ -99,12 +97,10 @@ final class IrregularContourCropStage implements PreProcessStage
             unset($src);
         }
 
-        $nextContext = $applied
-            ? $context->withImagePath($context->imagePath, $newWidth, $newHeight)
-            : $context;
+        $nextContext = $context->withImagePath($context->imagePath, $newWidth, $newHeight);
 
         return $next($nextContext->withStage('irregular_contour_crop', [
-            'applied' => $applied,
+            'applied' => true,
             'crop_bbox' => $cropBbox->toArray(),
             'contour_points' => $contourPoints,
         ]));
@@ -115,6 +111,10 @@ final class IrregularContourCropStage implements PreProcessStage
      */
     private function detectBrightContour(\GdImage $src, int $width, int $height): ?array
     {
+        if ($width < 1 || $height < 1) {
+            return null;
+        }
+
         $gridW = min(240, $width);
         $scale = $gridW / $width;
         $gridH = max(24, (int) round($height * $scale));
@@ -135,10 +135,6 @@ final class IrregularContourCropStage implements PreProcessStage
             for ($y = 1; $y < $gridH - 1; $y++) {
                 $borderLumas[] = $this->pixelLuma($thumb, 0, $y);
                 $borderLumas[] = $this->pixelLuma($thumb, $gridW - 1, $y);
-            }
-
-            if ($borderLumas === []) {
-                return null;
             }
 
             $borderMean = array_sum($borderLumas) / count($borderLumas);
