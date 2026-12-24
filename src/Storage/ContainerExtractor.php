@@ -1015,9 +1015,6 @@ final class ContainerExtractor
         }
 
         if ($carry !== '') {
-            if ($seenPadding) {
-                throw new SecurityViolationException('Email attachment contains invalid base64 content.', 'container_corrupt');
-            }
             $decoded = base64_decode($carry, true);
             if (! is_string($decoded)) {
                 throw new SecurityViolationException('Email attachment contains invalid base64 content.', 'container_corrupt');
