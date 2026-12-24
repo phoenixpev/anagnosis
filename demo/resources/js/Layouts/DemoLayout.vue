@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { Link, router, usePage } from '@inertiajs/vue3'
+import { OcrPrivacyBadge } from '@phoenixpev/anagnosis/components'
+import type { PrivacyProfile } from '@phoenixpev/anagnosis'
 import {
   computed,
   nextTick,
@@ -9,8 +11,8 @@ import {
   useTemplateRef,
   watch,
 } from 'vue'
+import GuidedTour from '@/Components/GuidedTour.vue'
 import {
-  LOCALITY_META,
   getDriverLabel,
   getDriverLocality,
   type DataLocality,
@@ -24,15 +26,6 @@ interface NavItem {
   href: string
   tierLabel: string
   summary: string
-}
-
-interface TourStep {
-  id: string
-  title: string
-  href: string
-  routeLabel: string
-  description: string
-  highlight: string
 }
 
 const THEME_STORAGE_KEY = 'anagnosis-demo-theme'
@@ -89,65 +82,6 @@ const NAV_ITEMS: readonly NavItem[] = [
   },
 ]
 
-const FIRST_TOUR_STEP: TourStep = {
-  id: 'data-flow',
-  title: 'Live data-flow bar & zero-egress default',
-  href: '/quick-scan',
-  routeLabel: 'Quick scan',
-  description:
-    'The top bar traces every hop a document takes: browser runtime, OCR driver locality, local SQLite storage, and optional AI provider. By default, AI stays off so nothing leaves this machine.',
-  highlight: 'Switch OCR drivers or enable the sandbox mock AI provider without restarting.',
-}
-
-const TOUR_STEPS: readonly TourStep[] = [
-  FIRST_TOUR_STEP,
-  {
-    id: 'quick-scan',
-    title: 'Workspace A: Quick scan & synthetic samples',
-    href: '/quick-scan',
-    routeLabel: 'Quick scan',
-    description:
-      'Review the curated synthetic sample library generated locally via GD and pure-PHP PDF tooling. Phase 1 connects upload, pre-processing sliders, canvas redaction, and split-view proofreading.',
-    highlight: 'Zero database tables are required for Tier 1 ephemeral scanning.',
-  },
-  {
-    id: 'vault',
-    title: 'Workspace B: Vault templates & auto-redaction',
-    href: '/vault',
-    routeLabel: 'Vault',
-    description:
-      'Build reusable layout templates with normalized coordinates, anchors, and redaction masks. Matching runs deterministically offline using text, layout, and visual hashes.',
-    highlight: 'Sensitive values can be masked before any export or optional AI request.',
-  },
-  {
-    id: 'importer',
-    title: 'Workspace C: Structured model mapping',
-    href: '/importer',
-    routeLabel: 'Importer',
-    description:
-      'Bind OCR spans to typed target fields and scoped relations with two-phase parsing and validation. Hard errors block saves; soft warnings require explicit acknowledgement.',
-    highlight: 'Committed records include click-to-verify provenance and undo tokens.',
-  },
-  {
-    id: 'playground',
-    title: 'Workspace D: Playground & live capabilities',
-    href: '/playground',
-    routeLabel: 'Playground',
-    description:
-      'Inspect runtime drivers, active profiles, and available AI providers side by side. Later phases layer in template match debugging, pipeline stage snapshots, and live target edits.',
-    highlight: 'Locality and consent requirements are declarative metadata, never hidden booleans.',
-  },
-  {
-    id: 'audit-logs',
-    title: 'Privacy guardrails & append-only audit logs',
-    href: '/audit-logs',
-    routeLabel: 'Audit logs',
-    description:
-      'Every audited action, AI request, consent policy hash, and data locality decision records into an append-only ledger so compliance checks can verify egress boundaries.',
-    highlight: 'Use Reset demo at any time to restore the clean seeded baseline.',
-  },
-]
-
 const page = usePage<DemoPageProps>()
 
 const demoState = computed(() => page.props.demoState)
@@ -158,14 +92,12 @@ const flash = computed(() => page.props.flash)
 const isDark = shallowRef(false)
 const mobileNavOpen = shallowRef(false)
 const tourOpen = shallowRef(false)
-const tourStepIndex = shallowRef(0)
 const isUpdatingSettings = shallowRef(false)
 const isResetting = shallowRef(false)
 const actionError = shallowRef<string | null>(null)
 const dismissedFlashKey = shallowRef<string | null>(null)
 
 const tourTriggerRef = useTemplateRef<HTMLButtonElement>('tourTrigger')
-const tourDialogRef = useTemplateRef<HTMLDivElement>('tourDialog')
 const mobileMenuTriggerRef = useTemplateRef<HTMLButtonElement>('mobileMenuTrigger')
 const mobileDrawerRef = useTemplateRef<HTMLDivElement>('mobileDrawer')
 const mobileCloseRef = useTemplateRef<HTMLButtonElement>('mobileClose')
@@ -185,8 +117,6 @@ const driverLocality = computed<DataLocality>(() =>
   getDriverLocality(demoState.value.ocrDriver),
 )
 
-const driverLocalityMeta = computed(() => LOCALITY_META[driverLocality.value])
-
 const driverLabel = computed(() => getDriverLabel(demoState.value.ocrDriver))
 
 const activeAiProvider = computed<DemoAiProviderOption | null>(() => {
@@ -197,32 +127,27 @@ const activeAiProvider = computed<DemoAiProviderOption | null>(() => {
   return demoState.value.availableAiProviders.find((item) => item.key === key) ?? null
 })
 
-const aiNodeBadgeClass = computed(() => {
+const activeDriverPrivacyProfile = computed<PrivacyProfile>(() => ({
+  provider_name: driverLabel.value,
+  locality: driverLocality.value,
+  requires_consent: false,
+  endpoint_region: driverLocality.value === 'browser' ? 'In-browser' : 'Local server',
+  privacy_policy_url: null,
+}))
+
+const activeAiPrivacyProfile = computed<PrivacyProfile | null>(() => {
   const active = activeAiProvider.value
   if (active === null) {
-    if (demoState.value.aiProvider !== null) {
-      return LOCALITY_META.external.badgeClass
-    }
-    return LOCALITY_META.browser.badgeClass
+    return null
   }
-  return LOCALITY_META[active.locality].badgeClass
-})
-
-const aiNodeSummary = computed(() => {
-  if (demoState.value.aiProvider === null) {
-    return 'Off — Zero Egress'
+  return {
+    provider_name: active.label,
+    locality: active.locality,
+    requires_consent: active.requiresConsent,
+    endpoint_region: active.key === 'fake' ? 'Local Mock Sandbox' : null,
+    privacy_policy_url: null,
   }
-  return activeAiProvider.value?.label ?? demoState.value.aiProvider
 })
-
-const aiNodeLocalityLabel = computed(() => {
-  if (activeAiProvider.value === null) {
-    return demoState.value.aiProvider === null ? 'No outbound calls' : 'External'
-  }
-  return LOCALITY_META[activeAiProvider.value.locality].label
-})
-
-const aiRequiresConsent = computed(() => activeAiProvider.value?.requiresConsent === true)
 
 const flashKey = computed(() => `${flash.value.success ?? ''}|${flash.value.error ?? ''}`)
 
@@ -239,13 +164,6 @@ const visibleFlash = computed(() => {
   }
   return null
 })
-
-const activeTourStep = computed<TourStep>(() => {
-  return TOUR_STEPS[tourStepIndex.value] ?? FIRST_TOUR_STEP
-})
-
-const isFirstTourStep = computed(() => tourStepIndex.value <= 0)
-const isLastTourStep = computed(() => tourStepIndex.value >= TOUR_STEPS.length - 1)
 
 const themeButtonLabel = computed(() =>
   isDark.value ? 'Switch to light theme' : 'Switch to dark theme',
@@ -377,32 +295,11 @@ function closeMobileNav(restoreFocus = false): void {
 }
 
 function openTour(): void {
-  tourStepIndex.value = 0
   tourOpen.value = true
 }
 
-function closeTour(): void {
+function handleTourClose(): void {
   tourOpen.value = false
-  void nextTick(() => {
-    tourTriggerRef.value?.focus()
-  })
-}
-
-function prevTourStep(): void {
-  if (tourStepIndex.value > 0) {
-    tourStepIndex.value -= 1
-  }
-}
-
-function nextTourStep(): void {
-  if (tourStepIndex.value < TOUR_STEPS.length - 1) {
-    tourStepIndex.value += 1
-  }
-}
-
-function visitTourStep(href: string): void {
-  tourOpen.value = false
-  router.visit(href)
 }
 
 function dismissFlash(): void {
@@ -429,26 +326,18 @@ function getFocusableElements(container: HTMLElement): HTMLElement[] {
 }
 
 function handleKeydown(event: KeyboardEvent): void {
+  if (tourOpen.value || !mobileNavOpen.value) {
+    return
+  }
+
   if (event.key === 'Escape') {
-    if (tourOpen.value) {
-      event.preventDefault()
-      closeTour()
-      return
-    }
-    if (mobileNavOpen.value) {
-      event.preventDefault()
-      closeMobileNav(true)
-      return
-    }
+    event.preventDefault()
+    closeMobileNav(true)
+    return
   }
 
   if (event.key === 'Tab') {
-    const activeDialog = tourOpen.value
-      ? tourDialogRef.value
-      : mobileNavOpen.value
-        ? mobileDrawerRef.value
-        : null
-
+    const activeDialog = mobileDrawerRef.value
     if (activeDialog === null) {
       return
     }
@@ -472,24 +361,6 @@ function handleKeydown(event: KeyboardEvent): void {
     }
   }
 }
-
-watch(tourOpen, (opened) => {
-  if (opened) {
-    void nextTick(() => {
-      const dialog = tourDialogRef.value
-      if (!dialog) {
-        return
-      }
-      const focusables = getFocusableElements(dialog)
-      const first = focusables[0]
-      if (first) {
-        first.focus()
-      } else {
-        dialog.focus()
-      }
-    })
-  }
-})
 
 watch(mobileNavOpen, (opened) => {
   if (opened) {
@@ -738,56 +609,13 @@ onUnmounted(() => {
               >
                 <!-- OCR Driver Node -->
                 <li class="inline-flex items-center gap-1.5">
-                  <span
-                    class="inline-flex items-center gap-1.5 rounded-md px-2 py-1 font-medium"
-                    :class="driverLocalityMeta.badgeClass"
-                  >
-                    <svg
-                      v-if="driverLocality === 'browser'"
-                      class="h-3.5 w-3.5 shrink-0"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      stroke-width="2"
-                      stroke-linecap="round"
-                      stroke-linejoin="round"
-                      aria-hidden="true"
-                    >
-                      <rect width="20" height="14" x="2" y="3" rx="2" />
-                      <path d="M8 21h8" />
-                      <path d="M12 17v4" />
-                    </svg>
-                    <svg
-                      v-else-if="driverLocality === 'self_hosted'"
-                      class="h-3.5 w-3.5 shrink-0"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      stroke-width="2"
-                      stroke-linecap="round"
-                      stroke-linejoin="round"
-                      aria-hidden="true"
-                    >
-                      <rect width="20" height="8" x="2" y="2" rx="2" />
-                      <rect width="20" height="8" x="2" y="14" rx="2" />
-                      <path d="M6 6h.01" />
-                      <path d="M6 18h.01" />
-                    </svg>
-                    <svg
-                      v-else
-                      class="h-3.5 w-3.5 shrink-0"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      stroke-width="2"
-                      stroke-linecap="round"
-                      stroke-linejoin="round"
-                      aria-hidden="true"
-                    >
-                      <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-                    </svg>
-                    <span>OCR: {{ driverLabel }}</span>
-                    <span class="opacity-80 font-normal">({{ driverLocalityMeta.label }})</span>
+                  <OcrPrivacyBadge
+                    :privacy-profile="activeDriverPrivacyProfile"
+                    :driver-locality="driverLocality"
+                    :compact="true"
+                  />
+                  <span class="text-xs font-medium text-slate-700 dark:text-slate-200">
+                    {{ driverLabel }}
                   </span>
                 </li>
 
@@ -818,56 +646,25 @@ onUnmounted(() => {
                 <!-- AI Provider Node -->
                 <li class="inline-flex flex-wrap items-center gap-1.5">
                   <span
-                    class="inline-flex items-center gap-1.5 rounded-md px-2 py-1 font-medium"
-                    :class="aiNodeBadgeClass"
+                    v-if="demoState.aiProvider === null"
+                    class="ocr-locality-browser inline-flex items-center gap-1.5 rounded-md px-2 py-1 font-medium"
                   >
-                    <svg
-                      v-if="demoState.aiProvider === null"
-                      class="h-3.5 w-3.5 shrink-0"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      stroke-width="2"
-                      stroke-linecap="round"
-                      stroke-linejoin="round"
-                      aria-hidden="true"
-                    >
+                    <svg class="h-3.5 w-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                       <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
                       <path d="m9 12 2 2 4-4" />
                     </svg>
-                    <svg
-                      v-else
-                      class="h-3.5 w-3.5 shrink-0"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      stroke-width="2"
-                      stroke-linecap="round"
-                      stroke-linejoin="round"
-                      aria-hidden="true"
-                    >
-                      <path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z" />
-                    </svg>
-                    <span>AI: {{ aiNodeSummary }}</span>
-                    <span
-                      v-if="demoState.aiProvider !== null"
-                      class="font-normal opacity-85"
-                    >
-                      ({{ aiNodeLocalityLabel }})
+                    <span>AI: Off — Zero Egress</span>
+                  </span>
+                  <template v-else>
+                    <OcrPrivacyBadge
+                      :privacy-profile="activeAiPrivacyProfile"
+                      :driver-locality="activeAiProvider?.locality ?? 'external'"
+                      :compact="true"
+                    />
+                    <span class="text-xs font-medium text-slate-700 dark:text-slate-200">
+                      {{ activeAiProvider?.label ?? demoState.aiProvider }}
                     </span>
-                  </span>
-
-                  <span
-                    v-if="aiRequiresConsent"
-                    class="ocr-severity-warning inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-semibold"
-                  >
-                    <svg class="h-3 w-3 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                      <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" />
-                      <path d="M12 9v4" />
-                      <path d="M12 17h.01" />
-                    </svg>
-                    <span>Consent required</span>
-                  </span>
+                  </template>
                 </li>
               </ol>
             </div>
@@ -1066,119 +863,10 @@ onUnmounted(() => {
     </div>
 
     <!-- Guided 6-Step Tour Modal -->
-    <Teleport to="body">
-      <div
-        v-if="tourOpen"
-        class="fixed inset-0 z-50 flex items-center justify-center p-4"
-      >
-        <div
-          class="fixed inset-0 bg-slate-950/60"
-          aria-hidden="true"
-          @click="closeTour"
-        />
-        <div
-          ref="tourDialog"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="demo-tour-title"
-          aria-describedby="demo-tour-description"
-          tabindex="-1"
-          class="relative z-10 w-full max-w-lg rounded-xl border border-(--demo-border) bg-(--demo-surface) p-6 shadow-2xl outline-none"
-        >
-          <div class="flex items-start justify-between gap-4">
-            <div>
-              <p class="text-xs font-medium tabular-nums text-teal-800 dark:text-teal-300">
-                Step {{ tourStepIndex + 1 }} of {{ TOUR_STEPS.length }}
-              </p>
-              <h2
-                id="demo-tour-title"
-                class="mt-1 text-lg font-semibold tracking-tight text-slate-900 dark:text-slate-50"
-              >
-                {{ activeTourStep.title }}
-              </h2>
-            </div>
-            <button
-              type="button"
-              aria-label="Close guided tour"
-              class="ocr-focus-ring inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-(--demo-border) bg-(--demo-surface-inset) text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
-              @click="closeTour"
-            >
-              <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M18 6 6 18" />
-                <path d="m6 6 12 12" />
-              </svg>
-            </button>
-          </div>
-
-          <p
-            id="demo-tour-description"
-            class="mt-3 text-sm leading-relaxed text-slate-700 dark:text-slate-300"
-          >
-            {{ activeTourStep.description }}
-          </p>
-
-          <p class="mt-3 rounded-lg border border-(--demo-border) bg-(--demo-surface-inset) px-3.5 py-2.5 text-xs leading-relaxed text-slate-700 dark:text-slate-200">
-            {{ activeTourStep.highlight }}
-          </p>
-
-          <nav
-            class="mt-4 flex items-center gap-1.5"
-            aria-label="Tour steps"
-          >
-            <button
-              v-for="(step, idx) in TOUR_STEPS"
-              :key="step.id"
-              type="button"
-              :aria-current="idx === tourStepIndex ? 'step' : undefined"
-              :aria-label="`Go to step ${idx + 1}: ${step.title}`"
-              class="ocr-focus-ring h-2 flex-1 rounded-full transition-colors"
-              :class="
-                idx === tourStepIndex
-                  ? 'bg-teal-700 dark:bg-teal-400'
-                  : 'bg-slate-200 hover:bg-slate-300 dark:bg-slate-700 dark:hover:bg-slate-600'
-              "
-              @click="tourStepIndex = idx"
-            />
-          </nav>
-
-          <div class="mt-5 flex flex-wrap items-center justify-between gap-2">
-            <button
-              type="button"
-              class="ocr-focus-ring rounded-lg border border-(--demo-border) px-3 py-1.5 text-xs font-medium text-teal-800 hover:bg-teal-50 dark:text-teal-200 dark:hover:bg-teal-950/60"
-              @click="visitTourStep(activeTourStep.href)"
-            >
-              Open {{ activeTourStep.routeLabel }}
-            </button>
-
-            <div class="flex items-center gap-2">
-              <button
-                type="button"
-                :disabled="isFirstTourStep"
-                class="ocr-focus-ring rounded-lg border border-(--demo-border) bg-(--demo-surface) px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-45 disabled:cursor-not-allowed dark:text-slate-100 dark:hover:bg-slate-800"
-                @click="prevTourStep"
-              >
-                Previous
-              </button>
-              <button
-                v-if="!isLastTourStep"
-                type="button"
-                class="ocr-focus-ring rounded-lg bg-teal-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 dark:bg-teal-500 dark:text-slate-950 dark:hover:bg-teal-400"
-                @click="nextTourStep"
-              >
-                Next step
-              </button>
-              <button
-                v-else
-                type="button"
-                class="ocr-focus-ring rounded-lg bg-teal-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 dark:bg-teal-500 dark:text-slate-950 dark:hover:bg-teal-400"
-                @click="closeTour"
-              >
-                Finish tour
-              </button>
-            </div>
-          </div>
-        </div>
-      </div>
-    </Teleport>
+    <GuidedTour
+      :open="tourOpen"
+      :trigger-el="tourTriggerRef"
+      @close="handleTourClose"
+    />
   </div>
 </template>
