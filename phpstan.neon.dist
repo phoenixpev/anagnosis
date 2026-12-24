@@ -7,6 +7,7 @@ parameters:
         - src
         - config
         - routes
+        - database/migrations
     tmpDir: build/phpstan
     ignoreErrors:
         - identifier: larastan.noEnvCallsOutsideOfConfig
