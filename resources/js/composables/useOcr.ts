@@ -207,6 +207,15 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
   // Retained in-memory only while awaiting a password retry; cleared immediately after success or cancel.
   let pendingPasswordFiles: File[] | null = null;
   let pendingPasswordOptions: UploadScanOptions | undefined;
+  let pendingPasswordWasChunked = false;
+  let pendingPasswordChunkOptions: UploadChunkedOptions | undefined;
+
+  const clearPendingPasswordState = (): void => {
+    pendingPasswordFiles = null;
+    pendingPasswordOptions = undefined;
+    pendingPasswordWasChunked = false;
+    pendingPasswordChunkOptions = undefined;
+  };
 
   const terminateWorker = (): void => {
     if (activeWorker !== null) {
@@ -243,8 +252,7 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
     requestSeq += 1;
     reocrSeq += 1;
     abortActiveRequest();
-    pendingPasswordFiles = null;
-    pendingPasswordOptions = undefined;
+    clearPendingPasswordState();
     passwordRequiredScanId.value = null;
     requiresPassword.value = false;
     if (isScanning.value) {
@@ -815,8 +823,7 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
       }
 
       scan.value = finalScan;
-      pendingPasswordFiles = null;
-      pendingPasswordOptions = undefined;
+      clearPendingPasswordState();
       passwordRequiredScanId.value = null;
       progress.value = {
         processed_pages: pages.length,
@@ -843,6 +850,8 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
           zeroServerImage: opts.zeroServerImage,
           syncToServer: opts.syncToServer,
         };
+        pendingPasswordWasChunked = false;
+        pendingPasswordChunkOptions = undefined;
         passwordRequiredScanId.value = null;
         requiresPassword.value = true;
         status.value = 'password_required';
@@ -925,14 +934,15 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
       if (data.requires_password) {
         pendingPasswordFiles = [...fileList];
         pendingPasswordOptions = { ...opts, pdfPassword: undefined };
+        pendingPasswordWasChunked = false;
+        pendingPasswordChunkOptions = undefined;
         passwordRequiredScanId.value = data.scan_id;
         requiresPassword.value = true;
         status.value = 'password_required';
         return data;
       }
 
-      pendingPasswordFiles = null;
-      pendingPasswordOptions = undefined;
+      clearPendingPasswordState();
       passwordRequiredScanId.value = null;
 
       if (httpStatus === 202 || data.status === 'queued' || data.status === 'processing') {
@@ -959,6 +969,8 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
       if (cause instanceof OcrApiError && cause.code === 'pdf_password_required') {
         pendingPasswordFiles = [...fileList];
         pendingPasswordOptions = { ...opts, pdfPassword: undefined };
+        pendingPasswordWasChunked = false;
+        pendingPasswordChunkOptions = undefined;
         passwordRequiredScanId.value =
           typeof cause.payload?.scan_id === 'string' && cause.payload.scan_id.length > 0
             ? cause.payload.scan_id
@@ -1051,14 +1063,20 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
       if (data.requires_password) {
         pendingPasswordFiles = [file];
         pendingPasswordOptions = { ...opts, pdfPassword: undefined };
+        pendingPasswordWasChunked = true;
+        pendingPasswordChunkOptions = {
+          ...opts,
+          pdfPassword: undefined,
+          resumeUploadId: undefined,
+          uploadedChunks: undefined,
+        };
         passwordRequiredScanId.value = data.scan_id;
         requiresPassword.value = true;
         status.value = 'password_required';
         return data;
       }
 
-      pendingPasswordFiles = null;
-      pendingPasswordOptions = undefined;
+      clearPendingPasswordState();
       passwordRequiredScanId.value = null;
 
       if (httpStatus === 202 || data.status === 'queued' || data.status === 'processing') {
@@ -1085,6 +1103,13 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
       if (cause instanceof OcrApiError && cause.code === 'pdf_password_required') {
         pendingPasswordFiles = [file];
         pendingPasswordOptions = { ...opts, pdfPassword: undefined };
+        pendingPasswordWasChunked = true;
+        pendingPasswordChunkOptions = {
+          ...opts,
+          pdfPassword: undefined,
+          resumeUploadId: undefined,
+          uploadedChunks: undefined,
+        };
         passwordRequiredScanId.value =
           typeof cause.payload?.scan_id === 'string' && cause.payload.scan_id.length > 0
             ? cause.payload.scan_id
@@ -1108,6 +1133,8 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
   const submitPassword = async (password: string): Promise<ScanResponse | null> => {
     const files = pendingPasswordFiles;
     const savedOptions = pendingPasswordOptions ?? {};
+    const wasChunked = pendingPasswordWasChunked;
+    const savedChunkOptions = pendingPasswordChunkOptions ?? savedOptions;
 
     if (files === null || files.length === 0) {
       error.value = 'No password-protected document is awaiting unlock.';
@@ -1115,6 +1142,13 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
     }
 
     const transientPassword = password;
+    if (wasChunked && files[0] !== undefined) {
+      return await uploadChunked(files[0], {
+        ...savedChunkOptions,
+        pdfPassword: transientPassword,
+      });
+    }
+
     return await upload(files, {
       ...savedOptions,
       pdfPassword: transientPassword,
@@ -1228,8 +1262,7 @@ export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
       capabilitiesController?.abort();
       capabilitiesController = null;
       abortActiveRequest();
-      pendingPasswordFiles = null;
-      pendingPasswordOptions = undefined;
+      clearPendingPasswordState();
       passwordRequiredScanId.value = null;
     });
   }

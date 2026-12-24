@@ -320,6 +320,11 @@ class DemoBatchController extends Controller
                         ? $this->stringKeyedArray($meta['templateProvenance'])
                         : null;
 
+                    $existingDocument = OcrDocument::query()->find($scanId);
+                    $existingMetadata = is_array($existingDocument?->metadata)
+                        ? $this->stringKeyedArray($existingDocument->metadata)
+                        : [];
+
                     $document = OcrDocument::query()->updateOrCreate(
                         ['id' => $scanId],
                         [
@@ -340,6 +345,7 @@ class DemoBatchController extends Controller
                             'result_payload' => $rawResult !== [] ? $rawResult : null,
                             'provenance' => $provenance,
                             'metadata' => [
+                                ...$existingMetadata,
                                 'seeded' => true,
                                 'sample_id' => $sample['id'],
                                 'driver' => 'fixture',

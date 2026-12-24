@@ -90,7 +90,26 @@ final class RedactPdfAction
             );
         }
 
-        $normalizedBoxes = $this->normalizeBoxes($boxes);
+        $rawExistingZones = is_array($meta['redactionZones'] ?? null) ? array_values($meta['redactionZones']) : [];
+        /** @var list<array<string, mixed>> $existingBoxZones */
+        $existingBoxZones = [];
+        foreach ($rawExistingZones as $zone) {
+            if (is_array($zone)) {
+                $existingBoxZones[] = $this->stringKeyedArray($zone);
+            }
+        }
+
+        $normalizedIncoming = $this->normalizeBoxes($boxes);
+        if ($normalizedIncoming === []) {
+            throw new OcrException(
+                message: (string) __('anagnosis::ocr.validation.invalid_bbox'),
+                errorCode: 'invalid_redaction_boxes',
+                httpStatus: 422,
+            );
+        }
+
+        $normalizedBoxes = [...$this->normalizeBoxes($existingBoxZones), ...$normalizedIncoming];
+
         $targetStoragePath = "anagnosis/scans/{$scanId}/redacted.pdf";
 
         $report = $this->scratchFiles->withWorkspace(function (string $workspace) use (
@@ -145,9 +164,8 @@ final class RedactPdfAction
             return $report;
         });
 
-        $existingZones = is_array($meta['redactionZones'] ?? null) ? array_values($meta['redactionZones']) : [];
         $meta['redactedPath'] = $targetStoragePath;
-        $meta['redactionZones'] = [...$existingZones, ...$boxes];
+        $meta['redactionZones'] = [...$rawExistingZones, ...$boxes];
         $this->workspaceStore->putScan($scanId, $meta);
 
         $this->syncDocumentRedactedPath($scanId, $targetStoragePath);

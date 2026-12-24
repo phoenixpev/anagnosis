@@ -36,6 +36,14 @@ final class ReocrRegionRequest extends FormRequest
             'oem' => ['nullable', 'integer', 'min:0', 'max:3'],
             'psm' => ['nullable', 'integer', 'min:0', 'max:13'],
             'fixture_key' => ['nullable', 'string', 'max:191'],
+            'overrides' => ['nullable', 'array'],
+            'overrides.driver' => ['nullable', 'string', 'max:64'],
+            'overrides.languages' => ['nullable', 'array', 'max:10'],
+            'overrides.languages.*' => ['string', 'max:16'],
+            'overrides.dpi' => ['nullable', 'integer', 'min:72', 'max:1200'],
+            'overrides.oem' => ['nullable', 'integer', 'min:0', 'max:3'],
+            'overrides.psm' => ['nullable', 'integer', 'min:0', 'max:13'],
+            'overrides.fixture_key' => ['nullable', 'string', 'max:191'],
         ];
     }
 }

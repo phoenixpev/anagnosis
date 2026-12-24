@@ -24,6 +24,7 @@ const emit = defineEmits<{
 
 const dialogRef = useTemplateRef<HTMLElement>('dialogEl');
 const inputRef = useTemplateRef<HTMLInputElement>('inputEl');
+const bodyRef = useTemplateRef<HTMLElement>('bodyEl');
 const optionRefs = new Map<number, HTMLElement>();
 
 const titleId = useId();
@@ -32,7 +33,7 @@ const inputId = useId();
 
 const t = computed(() => resolveTranslations(translations));
 const query = shallowRef<string>('');
-const activeIndex = shallowRef<number>(0);
+const activeIndex = shallowRef<number>(-1);
 
 let previouslyFocused: HTMLElement | null = null;
 let previousBodyOverflow: string | null = null;
@@ -67,8 +68,11 @@ const liveMatchText = computed<string>(() => {
 });
 
 const activeOptionId = computed<string | undefined>(() => {
+  if (activeIndex.value < 0) {
+    return undefined;
+  }
   const item = filteredCommands.value[activeIndex.value];
-  if (item === undefined) {
+  if (item === undefined || item.disabled) {
     return undefined;
   }
   return `${listboxId}-opt-${activeIndex.value}`;
@@ -153,30 +157,38 @@ function onModalKeydown(event: KeyboardEvent): void {
       return;
     }
 
-    const first = focusables[0];
-    const last = focusables[focusables.length - 1];
+    // Keep .ocr-cmd-body at tabindex="0" for scrollable-region-focusable while cycling
+    // Tab/Shift+Tab symmetrically between the dialog's primary controls (Close <-> combobox).
+    const primaryFocusables =
+      bodyRef.value !== null
+        ? focusables.filter((el) => el !== bodyRef.value)
+        : focusables;
+    const ring = primaryFocusables.length > 0 ? primaryFocusables : focusables;
+    const first = ring[0];
+    const last = ring[ring.length - 1];
     const active = document.activeElement as HTMLElement | null;
 
     if (event.shiftKey) {
       if (
         active === first ||
         active === dialogRef.value ||
+        active === bodyRef.value ||
         active === null ||
         !dialogRef.value?.contains(active)
       ) {
         event.preventDefault();
-        // Wrap reverse-Tab back to the combobox input (not the scrollable results region)
-        // so Shift+Tab from open/Close lands on the primary control; Tab forward still reaches it.
-        const wrapTarget =
-          inputRef.value !== null && focusables.includes(inputRef.value)
-            ? inputRef.value
-            : last;
-        wrapTarget?.focus();
+        last?.focus();
       }
       return;
     }
 
-    if (active === last || active === null || !dialogRef.value?.contains(active)) {
+    if (
+      active === last ||
+      active === dialogRef.value ||
+      active === bodyRef.value ||
+      active === null ||
+      !dialogRef.value?.contains(active)
+    ) {
       event.preventDefault();
       first?.focus();
     }
@@ -184,7 +196,13 @@ function onModalKeydown(event: KeyboardEvent): void {
 }
 
 function onGlobalShortcut(event: KeyboardEvent): void {
-  if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === 'k') {
+  if (
+    !event.defaultPrevented &&
+    (event.metaKey || event.ctrlKey) &&
+    !event.altKey &&
+    !event.shiftKey &&
+    event.key.toLowerCase() === 'k'
+  ) {
     event.preventDefault();
     if (open) {
       closePalette();
@@ -202,7 +220,8 @@ function onInputKeydown(event: KeyboardEvent): void {
 
   if (event.key === 'ArrowDown') {
     event.preventDefault();
-    const nextIdx = findNextEnabledIndex(activeIndex.value + 1, 1);
+    const startIdx = activeIndex.value < 0 ? 0 : activeIndex.value + 1;
+    const nextIdx = findNextEnabledIndex(startIdx, 1);
     if (nextIdx !== -1) {
       activeIndex.value = nextIdx;
       scrollOptionIntoView(nextIdx);
@@ -212,7 +231,8 @@ function onInputKeydown(event: KeyboardEvent): void {
 
   if (event.key === 'ArrowUp') {
     event.preventDefault();
-    const prevIdx = findNextEnabledIndex(activeIndex.value - 1, -1);
+    const startIdx = activeIndex.value < 0 ? list.length - 1 : activeIndex.value - 1;
+    const prevIdx = findNextEnabledIndex(startIdx, -1);
     if (prevIdx !== -1) {
       activeIndex.value = prevIdx;
       scrollOptionIntoView(prevIdx);
@@ -241,6 +261,9 @@ function onInputKeydown(event: KeyboardEvent): void {
   }
 
   if (event.key === 'Enter') {
+    if (activeIndex.value < 0) {
+      return;
+    }
     const selected = list[activeIndex.value];
     if (selected !== undefined && !selected.disabled) {
       event.preventDefault();
@@ -290,8 +313,7 @@ function detachModalEffects(restoreFocus: boolean): void {
 }
 
 watch(filteredCommands, (list) => {
-  const firstEnabled = list.findIndex((cmd) => !cmd.disabled);
-  activeIndex.value = firstEnabled === -1 ? 0 : firstEnabled;
+  activeIndex.value = list.findIndex((cmd) => !cmd.disabled);
 });
 
 watch(
@@ -299,8 +321,7 @@ watch(
   (isOpen, wasOpen) => {
     if (isOpen && !wasOpen) {
       query.value = '';
-      const firstEnabled = commands.findIndex((cmd) => !cmd.disabled);
-      activeIndex.value = firstEnabled === -1 ? 0 : firstEnabled;
+      activeIndex.value = commands.findIndex((cmd) => !cmd.disabled);
       previouslyFocused =
         typeof document !== 'undefined'
           ? (document.activeElement as HTMLElement | null)
@@ -374,7 +395,7 @@ onBeforeUnmount(() => {
               role="combobox"
               aria-autocomplete="list"
               :aria-expanded="filteredCommands.length > 0"
-              :aria-controls="listboxId"
+              :aria-controls="filteredCommands.length > 0 ? listboxId : undefined"
               :aria-activedescendant="activeOptionId"
               class="ocr-input ocr-cmd-input ocr-focus-ring"
               :placeholder="placeholder ?? t.palette.placeholder"
@@ -383,6 +404,7 @@ onBeforeUnmount(() => {
           </div>
 
           <div
+            ref="bodyEl"
             role="region"
             aria-label="Command results"
             tabindex="0"
@@ -411,7 +433,8 @@ onBeforeUnmount(() => {
                 }"
                 :aria-selected="idx === activeIndex"
                 :aria-disabled="cmd.disabled ? 'true' : undefined"
-                @mouseenter="activeIndex = idx"
+                @mouseenter="!cmd.disabled ? (activeIndex = idx) : undefined"
+                @mousedown.prevent
                 @click="executeCommand(cmd)"
               >
                 <div class="ocr-cmd-option-main">

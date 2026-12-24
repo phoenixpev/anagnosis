@@ -6,7 +6,9 @@
 
 import {
   computed,
+  getCurrentInstance,
   getCurrentScope,
+  onMounted,
   onScopeDispose,
   readonly,
   ref,
@@ -89,6 +91,21 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 
 function isTerminalStatus(status: OcrExtractionItem['status']): boolean {
   return status === 'committed' || status === 'rejected';
+}
+
+function mergeExtractionPreservingDisplay(
+  existing: OcrExtractionItem | undefined,
+  incoming: OcrExtractionItem,
+): OcrExtractionItem {
+  if (existing === undefined) {
+    return incoming;
+  }
+
+  return {
+    ...incoming,
+    original_filename: incoming.original_filename ?? existing.original_filename,
+    average_confidence: incoming.average_confidence ?? existing.average_confidence,
+  };
 }
 
 function parseBatchResponse(
@@ -306,16 +323,26 @@ export function useOcrBatchInbox(
         },
       );
 
-      if (seq !== heartbeatSeq) {
+      if (seq !== heartbeatSeq || heartbeatTargetId !== extractionId) {
+        return;
+      }
+
+      const currentItem = extractions.value.find((entry) => entry.id === extractionId);
+      if (currentItem === undefined || isTerminalStatus(currentItem.status)) {
+        stopHeartbeat();
         return;
       }
 
       replaceExtraction({
-        ...item,
+        ...currentItem,
         locked_at: data.locked_at,
         locked_by_user_id: data.locked_by_user_id,
-        version_lock: data.version_lock,
+        version_lock:
+          typeof data.version_lock === 'number' && data.version_lock >= currentItem.version_lock
+            ? data.version_lock
+            : currentItem.version_lock,
       });
+      isHeartbeatActive.value = true;
     } catch (cause) {
       if (isAbortError(cause) || seq !== heartbeatSeq) {
         return;
@@ -324,7 +351,9 @@ export function useOcrBatchInbox(
         lockConflict.value = extractConflictFromError(extractionId, cause);
         announcement.value = 'Version conflict detected while refreshing lock.';
         stopHeartbeat();
+        return;
       }
+      isHeartbeatActive.value = false;
     } finally {
       if (heartbeatController === controller) {
         heartbeatController = null;
@@ -339,16 +368,22 @@ export function useOcrBatchInbox(
       return;
     }
 
+    const target = extractions.value.find((entry) => entry.id === targetId);
+    if (target === undefined || isTerminalStatus(target.status)) {
+      stopHeartbeat();
+      return;
+    }
+
     if (heartbeatTimer !== null && heartbeatTargetId === targetId) {
       return;
     }
 
     stopHeartbeat();
     heartbeatTargetId = targetId;
-    isHeartbeatActive.value = true;
     heartbeatTimer = setInterval(() => {
       void sendHeartbeatPing(targetId);
     }, heartbeatIntervalMs);
+    void sendHeartbeatPing(targetId);
   };
 
   const openTab = (id: string): void => {
@@ -529,15 +564,18 @@ export function useOcrBatchInbox(
         return null;
       }
 
-      replaceExtraction(data);
+      const existing = extractions.value.find((item) => item.id === targetId);
+      const merged = mergeExtractionPreservingDisplay(existing, data);
+
+      replaceExtraction(merged);
       if (lockConflict.value?.extraction_id === targetId) {
         lockConflict.value = null;
       }
-      if (autoStartHeartbeat && activeExtractionId.value === targetId && !isTerminalStatus(data.status)) {
+      if (autoStartHeartbeat && activeExtractionId.value === targetId && !isTerminalStatus(merged.status)) {
         startHeartbeat(targetId);
       }
-      announcement.value = `Reloaded latest version (v${data.version_lock}).`;
-      return data;
+      announcement.value = `Reloaded latest version (v${merged.version_lock}).`;
+      return merged;
     } catch (cause) {
       if (isAbortError(cause) || seq !== actionSeq) {
         return null;
@@ -741,26 +779,55 @@ export function useOcrBatchInbox(
     error.value = null;
 
     try {
-      const { data } = await ocrFetchJson<
-        ReviewerNote | { note?: ReviewerNote; extraction?: OcrExtractionItem; version_lock?: number }
-      >(joinOcrUrl(prefix, `/extractions/${encodeURIComponent(targetId)}/notes`), {
-        method: 'POST',
-        signal: controller.signal,
-        body: JSON.stringify({
-          field: trimmedField || 'general',
-          note: trimmedNote,
-          version_lock: current.version_lock,
-        }),
-      });
+      const { data } = await ocrFetchJson<unknown>(
+        joinOcrUrl(prefix, `/extractions/${encodeURIComponent(targetId)}/notes`),
+        {
+          method: 'POST',
+          signal: controller.signal,
+          body: JSON.stringify({
+            field: trimmedField || 'general',
+            note: trimmedNote,
+            version_lock: current.version_lock,
+          }),
+        },
+      );
 
       if (seq !== actionSeq) {
         return null;
       }
 
+      const latestCurrent = extractions.value.find((item) => item.id === targetId) ?? current;
+
       if (isPlainRecord(data) && isPlainRecord(data['extraction'])) {
-        const updated = data['extraction'] as unknown as OcrExtractionItem;
+        const updated = mergeExtractionPreservingDisplay(
+          latestCurrent,
+          data['extraction'] as unknown as OcrExtractionItem,
+        );
         replaceExtraction(updated);
         const lastNote = updated.reviewer_notes?.[updated.reviewer_notes.length - 1] ?? null;
+        announcement.value = 'Reviewer note added.';
+        return lastNote;
+      }
+
+      if (isPlainRecord(data) && Array.isArray(data['reviewer_notes'])) {
+        const rawNotes: ReviewerNote[] = [];
+        for (const entry of data['reviewer_notes']) {
+          if (isPlainRecord(entry) && typeof entry['note'] === 'string') {
+            rawNotes.push(entry as unknown as ReviewerNote);
+          }
+        }
+        const updated = mergeExtractionPreservingDisplay(latestCurrent, {
+          ...latestCurrent,
+          ...(data as unknown as Partial<OcrExtractionItem>),
+          id: latestCurrent.id,
+          reviewer_notes: rawNotes,
+          version_lock:
+            typeof data['version_lock'] === 'number'
+              ? data['version_lock']
+              : latestCurrent.version_lock,
+        });
+        replaceExtraction(updated);
+        const lastNote = rawNotes[rawNotes.length - 1] ?? null;
         announcement.value = 'Reviewer note added.';
         return lastNote;
       }
@@ -779,12 +846,12 @@ export function useOcrBatchInbox(
       const nextVersion =
         isPlainRecord(data) && typeof data['version_lock'] === 'number'
           ? data['version_lock']
-          : current.version_lock;
+          : latestCurrent.version_lock;
 
       replaceExtraction({
-        ...current,
+        ...latestCurrent,
         version_lock: nextVersion,
-        reviewer_notes: [...(current.reviewer_notes ?? []), createdNote],
+        reviewer_notes: [...(latestCurrent.reviewer_notes ?? []), createdNote],
       });
       announcement.value = 'Reviewer note added.';
       return createdNote;
@@ -826,7 +893,18 @@ export function useOcrBatchInbox(
     },
   );
 
-  if (getCurrentScope()) {
+  const maybeStartInitialHeartbeat = (): void => {
+    if (
+      autoStartHeartbeat &&
+      activeExtractionId.value !== null &&
+      activeExtraction.value !== null &&
+      !isTerminalStatus(activeExtraction.value.status)
+    ) {
+      startHeartbeat(activeExtractionId.value);
+    }
+  };
+
+  if (getCurrentScope() !== undefined) {
     onScopeDispose(() => {
       stopHeartbeat();
       loadController?.abort();
@@ -834,6 +912,12 @@ export function useOcrBatchInbox(
       actionController?.abort();
       actionController = null;
     });
+  }
+
+  if (getCurrentInstance() !== null) {
+    onMounted(maybeStartInitialHeartbeat);
+  } else if (getCurrentScope() !== undefined) {
+    maybeStartInitialHeartbeat();
   }
 
   return {

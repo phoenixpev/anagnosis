@@ -61,6 +61,7 @@ export interface UseOcrAiOptions {
   prefix?: string;
   capabilities?: MaybeRef<AiCapabilities | null>;
   ocrText?: MaybeRef<string>;
+  selectedText?: MaybeRef<string>;
   initialPiiFindings?: MaybeRef<readonly PiiFinding[]>;
   initialSavedPrompts?: MaybeRef<readonly SavedPrompt[]>;
   defaultScope?: ContextScope;
@@ -158,6 +159,8 @@ export function useOcrAi(
   );
   const isLoadingPrompts = shallowRef<boolean>(false);
   const lastMeta = shallowRef<AiMetaEventData | null>(null);
+  const lastMetaScope = shallowRef<ContextScope | null>(null);
+  const activeSelectedText = shallowRef<string | null>(null);
   const lastDone = shallowRef<AiDoneEventData | null>(null);
   const error = shallowRef<string | null>(null);
 
@@ -174,12 +177,22 @@ export function useOcrAi(
   );
 
   const tokenEstimate = computed<number>(() => {
-    const rawText = options.ocrText !== undefined ? toValue(options.ocrText) : '';
+    const rawText =
+      scope.value === 'selected_excerpt'
+        ? options.selectedText !== undefined
+          ? toValue(options.selectedText)
+          : (activeSelectedText.value ?? '')
+        : options.ocrText !== undefined
+          ? toValue(options.ocrText)
+          : '';
     const localEstimate = estimateUtf8Tokens(rawText);
     if (localEstimate > 0) {
       return localEstimate;
     }
-    return lastMeta.value?.estimated_input_tokens ?? 0;
+    if (lastMetaScope.value === null || lastMetaScope.value === scope.value) {
+      return lastMeta.value?.estimated_input_tokens ?? 0;
+    }
+    return 0;
   });
 
   const estimatedCostUsd = computed<number>(() => {
@@ -203,9 +216,26 @@ export function useOcrAi(
   const confirmedPolicyKeys = new Set<string>();
   let pendingParams: AiAssistParams | null = null;
   let activeController: AbortController | null = null;
-  let promptsController: AbortController | null = null;
+  let capabilitiesController: AbortController | null = null;
+  let promptsLoadController: AbortController | null = null;
+  const promptMutationControllers = new Set<AbortController>();
   let streamSeq = 0;
+  let capabilitiesSeq = 0;
   let promptsSeq = 0;
+  let activePromptRequests = 0;
+  let disposed = false;
+
+  const beginPromptRequest = (): void => {
+    activePromptRequests += 1;
+    isLoadingPrompts.value = true;
+  };
+
+  const endPromptRequest = (): void => {
+    activePromptRequests = Math.max(0, activePromptRequests - 1);
+    if (activePromptRequests === 0) {
+      isLoadingPrompts.value = false;
+    }
+  };
 
   if (options.capabilities !== undefined) {
     watch(
@@ -256,7 +286,7 @@ export function useOcrAi(
     }
   };
 
-  const setCapabilities = (next: AiCapabilities | null): void => {
+  const applyCapabilities = (next: AiCapabilities | null): void => {
     localCapabilities.value = next;
     serverPolicyHashOverride.value = null;
     if (next !== null) {
@@ -264,17 +294,39 @@ export function useOcrAi(
     }
   };
 
+  const setCapabilities = (next: AiCapabilities | null): void => {
+    capabilitiesSeq += 1;
+    capabilitiesController?.abort();
+    capabilitiesController = null;
+    applyCapabilities(next);
+  };
+
   const loadCapabilities = async (): Promise<AiCapabilities | null> => {
+    capabilitiesController?.abort();
+    const seq = ++capabilitiesSeq;
+    const controller = new AbortController();
+    capabilitiesController = controller;
+
     try {
       const { data } = await ocrFetchJson<CapabilitiesPayload>(
         joinOcrUrl(prefix, '/capabilities'),
-        { method: 'GET' },
+        { method: 'GET', signal: controller.signal },
       );
-      setCapabilities(data.ai);
+      if (disposed || seq !== capabilitiesSeq) {
+        return null;
+      }
+      applyCapabilities(data.ai);
       return data.ai;
     } catch (cause) {
+      if (isAbortError(cause) || disposed || seq !== capabilitiesSeq) {
+        return null;
+      }
       error.value = cause instanceof Error ? cause.message : 'Failed to load AI capabilities.';
       return null;
+    } finally {
+      if (capabilitiesController === controller) {
+        capabilitiesController = null;
+      }
     }
   };
 
@@ -325,7 +377,9 @@ export function useOcrAi(
     isStreaming.value = true;
     streamedText.value = '';
     grounding.value = {};
+    diffHunks.value = [];
     lastMeta.value = null;
+    lastMetaScope.value = null;
     lastDone.value = null;
     error.value = null;
 
@@ -343,6 +397,7 @@ export function useOcrAi(
 
             switch (event.event) {
               case 'meta':
+                lastMetaScope.value = effectiveScope;
                 lastMeta.value = event.data;
                 return;
               case 'delta':
@@ -416,6 +471,9 @@ export function useOcrAi(
       return false;
     }
 
+    if (params.selected_text !== undefined) {
+      activeSelectedText.value = params.selected_text ?? null;
+    }
     refreshPiiForParams(params);
 
     const effectiveProvider =
@@ -485,6 +543,8 @@ export function useOcrAi(
     grounding.value = {};
     diffHunks.value = [];
     lastMeta.value = null;
+    lastMetaScope.value = null;
+    activeSelectedText.value = null;
     lastDone.value = null;
     error.value = null;
   };
@@ -566,11 +626,11 @@ export function useOcrAi(
   };
 
   const loadSavedPrompts = async (): Promise<SavedPrompt[]> => {
-    promptsController?.abort();
+    promptsLoadController?.abort();
     const seq = ++promptsSeq;
     const controller = new AbortController();
-    promptsController = controller;
-    isLoadingPrompts.value = true;
+    promptsLoadController = controller;
+    beginPromptRequest();
     error.value = null;
 
     try {
@@ -579,7 +639,7 @@ export function useOcrAi(
         signal: controller.signal,
       });
 
-      if (seq !== promptsSeq) {
+      if (disposed || seq !== promptsSeq) {
         return savedPrompts.value;
       }
 
@@ -594,16 +654,16 @@ export function useOcrAi(
       savedPrompts.value = list;
       return list;
     } catch (cause) {
-      if (isAbortError(cause) || seq !== promptsSeq) {
+      if (isAbortError(cause) || disposed || seq !== promptsSeq) {
         return savedPrompts.value;
       }
       error.value = cause instanceof Error ? cause.message : 'Failed to load saved prompts.';
       return savedPrompts.value;
     } finally {
-      if (promptsController === controller) {
-        promptsController = null;
-        isLoadingPrompts.value = false;
+      if (promptsLoadController === controller) {
+        promptsLoadController = null;
       }
+      endPromptRequest();
     }
   };
 
@@ -615,11 +675,9 @@ export function useOcrAi(
       return null;
     }
 
-    promptsController?.abort();
-    const seq = ++promptsSeq;
     const controller = new AbortController();
-    promptsController = controller;
-    isLoadingPrompts.value = true;
+    promptMutationControllers.add(controller);
+    beginPromptRequest();
     error.value = null;
 
     try {
@@ -636,9 +694,13 @@ export function useOcrAi(
         },
       );
 
-      if (seq !== promptsSeq) {
+      if (disposed || controller.signal.aborted) {
         return null;
       }
+
+      promptsSeq += 1;
+      promptsLoadController?.abort();
+      promptsLoadController = null;
 
       const saved: SavedPrompt =
         isPlainRecord(data) && isPlainRecord(data['prompt'])
@@ -651,16 +713,14 @@ export function useOcrAi(
       ];
       return saved;
     } catch (cause) {
-      if (isAbortError(cause) || seq !== promptsSeq) {
+      if (isAbortError(cause) || disposed) {
         return null;
       }
       error.value = cause instanceof Error ? cause.message : 'Failed to save prompt.';
       return null;
     } finally {
-      if (promptsController === controller) {
-        promptsController = null;
-        isLoadingPrompts.value = false;
-      }
+      promptMutationControllers.delete(controller);
+      endPromptRequest();
     }
   };
 
@@ -669,11 +729,9 @@ export function useOcrAi(
       return false;
     }
 
-    promptsController?.abort();
-    const seq = ++promptsSeq;
     const controller = new AbortController();
-    promptsController = controller;
-    isLoadingPrompts.value = true;
+    promptMutationControllers.add(controller);
+    beginPromptRequest();
     error.value = null;
 
     try {
@@ -682,31 +740,42 @@ export function useOcrAi(
         signal: controller.signal,
       });
 
-      if (seq !== promptsSeq) {
+      if (disposed || controller.signal.aborted) {
         return false;
       }
+
+      promptsSeq += 1;
+      promptsLoadController?.abort();
+      promptsLoadController = null;
 
       savedPrompts.value = savedPrompts.value.filter((item) => item.id !== id);
       return true;
     } catch (cause) {
-      if (isAbortError(cause) || seq !== promptsSeq) {
+      if (isAbortError(cause) || disposed) {
         return false;
       }
       error.value = cause instanceof Error ? cause.message : 'Failed to delete prompt.';
       return false;
     } finally {
-      if (promptsController === controller) {
-        promptsController = null;
-        isLoadingPrompts.value = false;
-      }
+      promptMutationControllers.delete(controller);
+      endPromptRequest();
     }
   };
 
   if (getCurrentScope()) {
     onScopeDispose(() => {
+      disposed = true;
       cancelStream();
-      promptsController?.abort();
-      promptsController = null;
+      capabilitiesSeq += 1;
+      capabilitiesController?.abort();
+      capabilitiesController = null;
+      promptsSeq += 1;
+      promptsLoadController?.abort();
+      promptsLoadController = null;
+      for (const controller of promptMutationControllers) {
+        controller.abort();
+      }
+      promptMutationControllers.clear();
       pendingParams = null;
     });
   }

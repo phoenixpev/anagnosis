@@ -10,6 +10,7 @@ use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
+use Phoenixpev\Anagnosis\Ai\Privacy\AiConsentValidator;
 use Phoenixpev\Anagnosis\Contracts\AuditLogger as AuditLoggerContract;
 use Phoenixpev\Anagnosis\Contracts\TemplateStore;
 use Phoenixpev\Anagnosis\Contracts\WorkspaceStore;
@@ -88,7 +89,7 @@ final class CreateScanAction
             : $this->ocrManager->defaultDriver();
 
         try {
-            $this->ocrManager->resolveDriver($driverName);
+            $resolvedDriver = $this->ocrManager->resolveDriver($driverName);
         } catch (\InvalidArgumentException $e) {
             throw new OcrException(
                 message: $e->getMessage(),
@@ -98,6 +99,16 @@ final class CreateScanAction
                 previous: $e,
             );
         }
+
+        $driverProfile = $resolvedDriver->privacyProfile();
+        if ($driverProfile->requiresConsent) {
+            (new AiConsentValidator)->validate($driverName, $driverProfile, [
+                'ai_consent_confirmed' => filter_var($params['ai_consent_confirmed'] ?? false, FILTER_VALIDATE_BOOLEAN),
+                'ai_consent_provider' => $params['ai_consent_provider'] ?? null,
+                'ai_consent_policy_hash' => $params['ai_consent_policy_hash'] ?? null,
+            ]);
+        }
+
         $profileValue = is_string($params['profile'] ?? null) && trim($params['profile']) !== ''
             ? trim($params['profile'])
             : $this->ocrManager->defaultProfile()->value;

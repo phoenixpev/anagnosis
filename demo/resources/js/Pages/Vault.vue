@@ -2,6 +2,7 @@
 import { Head, Link, usePage } from '@inertiajs/vue3'
 import {
   DEFAULT_OCR_PREFIX,
+  OcrApiError,
   isAbortError,
   joinOcrUrl,
   ocrFetch,
@@ -99,18 +100,21 @@ const redactedBoxCount = shallowRef(0)
 
 const isPdfRedacting = shallowRef(false)
 const pdfRedactResult = shallowRef<PdfRedactionResponse | null>(null)
+const existingRedactedPdfUrl = shallowRef<string | null>(null)
 const pdfRedactError = shallowRef<string | null>(null)
 
 const templateVariants = ref<OcrTemplateVariantData[]>([])
 const templateDriftReport = shallowRef<TemplateDriftReport | null>(null)
 const isDraftingTemplate = shallowRef(false)
 const draftConsentOpen = shallowRef(false)
+const draftPseudonymizePii = shallowRef(false)
 
 const statusMessage = shallowRef<string | null>(null)
 const localError = shallowRef<string | null>(null)
 
 const packInputId = useId()
 const builderSectionRef = useTemplateRef<HTMLElement>('builderSectionEl')
+const redactionSectionRef = useTemplateRef<HTMLElement>('redactionSectionEl')
 const packFileInputRef = useTemplateRef<HTMLInputElement>('packFileInputEl')
 const deleteTriggerRefs = new Map<string, HTMLButtonElement>()
 const deleteConfirmRefs = new Map<string, HTMLButtonElement>()
@@ -119,7 +123,8 @@ let sampleAbortController: AbortController | null = null
 let redactAbortController: AbortController | null = null
 let pdfRedactAbortController: AbortController | null = null
 let draftAbortController: AbortController | null = null
-let variantActionAbortController: AbortController | null = null
+let variantCreateAbortController: AbortController | null = null
+const variantDeleteAbortControllers = new Map<string, AbortController>()
 let revokeDownloadTimer: ReturnType<typeof setTimeout> | null = null
 let pendingDownloadUrl: string | null = null
 
@@ -175,16 +180,58 @@ const isAiDraftEnabled = computed<boolean>(
   () => inertiaCapabilities.value.aiEnabled && ocrCapabilities.value?.ai.enabled === true,
 )
 
-const isActiveScanPdf = computed<boolean>(() => {
-  const scan = activeScan.value
-  if (scan === null) {
-    return false
-  }
+function isPdfScan(scan: ScanResponse): boolean {
   const selectedFile = selectedFiles.value[0]
   if (selectedFile?.type === 'application/pdf') {
     return true
   }
   return scan.original_filename.toLowerCase().endsWith('.pdf')
+}
+
+function applyExistingRedactedUrls(scan: ScanResponse): void {
+  const pageEntry = Object.entries(scan.redacted_preview_urls).find(
+    ([key, url]) => key !== 'document' && url.length > 0,
+  )
+  const documentUrl = scan.redacted_preview_urls['document'] ?? null
+  if (isPdfScan(scan)) {
+    redactedPreviewUrl.value = pageEntry?.[1] ?? null
+    existingRedactedPdfUrl.value = pageEntry === undefined ? documentUrl : null
+    return
+  }
+  redactedPreviewUrl.value = pageEntry?.[1] ?? documentUrl
+  existingRedactedPdfUrl.value = null
+}
+
+function abortVariantMutations(): void {
+  variantCreateAbortController?.abort()
+  variantCreateAbortController = null
+  for (const controller of variantDeleteAbortControllers.values()) {
+    controller.abort()
+  }
+  variantDeleteAbortControllers.clear()
+}
+
+const isActiveScanPdf = computed<boolean>(() => {
+  const scan = activeScan.value
+  return scan !== null && isPdfScan(scan)
+})
+
+const verifiedPdfResult = computed<PdfRedactionResponse | null>(() => {
+  const result = pdfRedactResult.value
+  if (result === null || !result.verified || result.remaining_glyph_count !== 0) {
+    return null
+  }
+  return result
+})
+
+const activeRedactedPdfUrl = computed<string | null>(
+  () => verifiedPdfResult.value?.redacted_preview_url ?? existingRedactedPdfUrl.value,
+)
+
+const redactedPdfDownloadName = computed<string>(() => {
+  const baseName =
+    activeScan.value?.original_filename.replace(/\.pdf$/i, '').trim() || 'document'
+  return `${baseName}-redacted.pdf`
 })
 
 const draftPayloadPreview = computed<string>(() => activeScan.value?.result?.text ?? '')
@@ -249,10 +296,15 @@ watch(
 
 watch(
   () => [demoState.value.ocrDriver, demoState.value.aiProvider] as const,
-  () => {
+  ([reqDriver, reqProvider]) => {
     void ocr.refreshCapabilities().then((loaded) => {
-      if (loaded !== null) {
+      if (
+        loaded !== null &&
+        demoState.value.ocrDriver === reqDriver &&
+        demoState.value.aiProvider === reqProvider
+      ) {
         ocrCapabilities.value = loaded
+        draftPseudonymizePii.value = loaded.ai.pseudonymize_pii_default
       }
     })
   },
@@ -273,6 +325,7 @@ watch(
     onCleanup(() => {
       active = false
       controller.abort()
+      abortVariantMutations()
     })
 
     const encodedId = encodeURIComponent(templateId)
@@ -368,6 +421,7 @@ async function loadSample(sample: DemoSampleItem, templateId?: string): Promise<
   redactedVerified.value = false
   redactedBoxCount.value = 0
   pdfRedactResult.value = null
+  existingRedactedPdfUrl.value = null
   pdfRedactError.value = null
   statusMessage.value = `Loading "${sample.title}"...`
 
@@ -405,11 +459,7 @@ async function loadSample(sample: DemoSampleItem, templateId?: string): Promise<
 
     if (result !== null) {
       activeScan.value = result
-      const existingRedacted =
-        result.redacted_preview_urls['document'] ??
-        Object.values(result.redacted_preview_urls)[0] ??
-        null
-      redactedPreviewUrl.value = existingRedacted
+      applyExistingRedactedUrls(result)
       const matchName = result.result?.template_match?.applied_template_name
       statusMessage.value = matchName
         ? `Matched template "${matchName}" on "${sample.title}".`
@@ -456,12 +506,9 @@ function handleScanned(scan: ScanResponse): void {
   redactedVerified.value = false
   redactedBoxCount.value = 0
   pdfRedactResult.value = null
+  existingRedactedPdfUrl.value = null
   pdfRedactError.value = null
-  const existingRedacted =
-    scan.redacted_preview_urls['document'] ??
-    Object.values(scan.redacted_preview_urls)[0] ??
-    null
-  redactedPreviewUrl.value = existingRedacted
+  applyExistingRedactedUrls(scan)
   statusMessage.value = `Scanned "${scan.original_filename}".`
 }
 
@@ -556,9 +603,9 @@ async function handleCreateVariant(label: string): Promise<void> {
     return
   }
 
-  variantActionAbortController?.abort()
+  variantCreateAbortController?.abort()
   const controller = new AbortController()
-  variantActionAbortController = controller
+  variantCreateAbortController = controller
   localError.value = null
 
   try {
@@ -573,33 +620,32 @@ async function handleCreateVariant(label: string): Promise<void> {
         }),
       },
     )
-    if (controller.signal.aborted) {
+    if (controller.signal.aborted || editingTemplate.value?.id !== tplId) {
       return
     }
     templateVariants.value = [...templateVariants.value, data]
     statusMessage.value = `Created template variant "${data.label}".`
   } catch (cause) {
-    if (isAbortError(cause)) {
+    if (isAbortError(cause) || controller.signal.aborted || editingTemplate.value?.id !== tplId) {
       return
     }
     localError.value =
       cause instanceof Error ? cause.message : 'Unable to create template variant.'
   } finally {
-    if (variantActionAbortController === controller) {
-      variantActionAbortController = null
+    if (variantCreateAbortController === controller) {
+      variantCreateAbortController = null
     }
   }
 }
 
 async function handleDeleteVariant(variantId: string): Promise<void> {
   const tplId = editingTemplate.value?.id
-  if (!tplId) {
+  if (!tplId || variantDeleteAbortControllers.has(variantId)) {
     return
   }
 
-  variantActionAbortController?.abort()
   const controller = new AbortController()
-  variantActionAbortController = controller
+  variantDeleteAbortControllers.set(variantId, controller)
   localError.value = null
 
   try {
@@ -610,25 +656,28 @@ async function handleDeleteVariant(variantId: string): Promise<void> {
       ),
       { method: 'DELETE', signal: controller.signal },
     )
-    if (controller.signal.aborted) {
+    if (controller.signal.aborted || editingTemplate.value?.id !== tplId) {
       return
     }
     templateVariants.value = templateVariants.value.filter((item) => item.id !== variantId)
     statusMessage.value = 'Deleted template variant.'
   } catch (cause) {
-    if (isAbortError(cause)) {
+    if (isAbortError(cause) || controller.signal.aborted || editingTemplate.value?.id !== tplId) {
       return
     }
     localError.value =
       cause instanceof Error ? cause.message : 'Unable to delete template variant.'
   } finally {
-    if (variantActionAbortController === controller) {
-      variantActionAbortController = null
+    if (variantDeleteAbortControllers.get(variantId) === controller) {
+      variantDeleteAbortControllers.delete(variantId)
     }
   }
 }
 
-async function executeTemplateDraft(consentConfirmed: boolean): Promise<void> {
+async function executeTemplateDraft(
+  consentConfirmed: boolean,
+  pseudonymizePii = draftPseudonymizePii.value,
+): Promise<void> {
   const scan = activeScan.value
   const aiCaps = ocrCapabilities.value?.ai
   if (scan === null || !aiCaps?.enabled) {
@@ -650,6 +699,7 @@ async function executeTemplateDraft(consentConfirmed: boolean): Promise<void> {
       target_key: editingTemplate.value?.target_key ?? undefined,
       provider: aiCaps.active_provider ?? undefined,
       redaction_zones: redactionCandidateBoxes.value,
+      pseudonymize_pii: pseudonymizePii,
     }
     if (consentConfirmed && aiCaps.active_provider && aiCaps.consent_policy_hash) {
       body['ai_consent_confirmed'] = true
@@ -676,6 +726,51 @@ async function executeTemplateDraft(consentConfirmed: boolean): Promise<void> {
     if (isAbortError(cause) || activeScan.value?.scan_id !== requestScanId) {
       return
     }
+    if (cause instanceof OcrApiError && cause.status === 428) {
+      const freshProvider =
+        typeof cause.payload?.required_provider === 'string' &&
+        cause.payload.required_provider.length > 0
+          ? cause.payload.required_provider
+          : null
+      const freshHash =
+        typeof cause.payload?.consent_policy_hash === 'string' &&
+        cause.payload.consent_policy_hash.length > 0
+          ? cause.payload.consent_policy_hash
+          : null
+
+      if (ocrCapabilities.value !== null && (freshHash !== null || freshProvider !== null)) {
+        ocrCapabilities.value = {
+          ...ocrCapabilities.value,
+          ai: {
+            ...ocrCapabilities.value.ai,
+            active_provider: freshProvider ?? ocrCapabilities.value.ai.active_provider,
+            consent_policy_hash: freshHash ?? ocrCapabilities.value.ai.consent_policy_hash,
+          },
+        }
+      }
+
+      if (freshHash === null) {
+        const reqDriver = demoState.value.ocrDriver
+        const reqProvider = demoState.value.aiProvider
+        const loaded = await ocr.refreshCapabilities()
+        if (
+          controller.signal.aborted ||
+          activeScan.value?.scan_id !== requestScanId ||
+          demoState.value.ocrDriver !== reqDriver ||
+          demoState.value.aiProvider !== reqProvider
+        ) {
+          return
+        }
+        if (loaded !== null) {
+          ocrCapabilities.value = loaded
+        }
+      }
+
+      localError.value = cause.message
+      statusMessage.value = null
+      draftConsentOpen.value = true
+      return
+    }
     localError.value =
       cause instanceof Error ? cause.message : 'AI template drafting failed.'
     statusMessage.value = null
@@ -699,16 +794,32 @@ function handleAiDraft(): void {
     draftConsentOpen.value = true
     return
   }
-  void executeTemplateDraft(false)
+  void executeTemplateDraft(false, draftPseudonymizePii.value)
 }
 
-function handleDraftConsentConfirm(): void {
+function handleDraftConsentConfirm(payload: { pseudonymizePii: boolean }): void {
+  draftPseudonymizePii.value = payload.pseudonymizePii
   draftConsentOpen.value = false
-  void executeTemplateDraft(true)
+  void executeTemplateDraft(true, payload.pseudonymizePii)
 }
 
 function handleDraftConsentCancel(): void {
   draftConsentOpen.value = false
+}
+
+function handleOpenRedactionFromConsent(): void {
+  draftConsentOpen.value = false
+  void nextTick(() => {
+    const heading = document.getElementById('redaction-preview-heading')
+    const target = redactionSectionRef.value ?? heading
+    target?.scrollIntoView({
+      behavior: preferredScrollBehavior(),
+      block: 'start',
+    })
+    if (heading instanceof HTMLElement) {
+      heading.focus({ preventScroll: true })
+    }
+  })
 }
 
 async function handleBurnedInPdfRedact(): Promise<void> {
@@ -749,13 +860,9 @@ async function handleBurnedInPdfRedact(): Promise<void> {
     }
 
     pdfRedactResult.value = data
-    if (data.redacted_preview_url) {
-      redactedPreviewUrl.value = data.redacted_preview_url
-    }
 
     if (data.verified && data.remaining_glyph_count === 0) {
-      redactedVerified.value = true
-      redactedBoxCount.value = data.redacted_box_count
+      existingRedactedPdfUrl.value = null
       statusMessage.value = `Burned-in PDF redaction verified: 0 surviving glyphs across ${data.redacted_box_count} masked zone${data.redacted_box_count === 1 ? '' : 's'}.`
     } else {
       pdfRedactError.value = `Verification failed: ${data.remaining_glyph_count} glyph${data.remaining_glyph_count === 1 ? '' : 's'} may still remain in the PDF stream.`
@@ -935,9 +1042,12 @@ async function handleGenerateRedactedPreview(): Promise<void> {
       return
     }
 
+    const pageRasterUrl = Object.entries(data.redacted_preview_urls).find(
+      ([key, url]) => key !== 'document' && url.length > 0,
+    )?.[1]
     redactedPreviewUrl.value =
+      pageRasterUrl ??
       data.redacted_preview_url ??
-      Object.values(data.redacted_preview_urls)[0] ??
       null
     redactedVerified.value = data.verified
     redactedBoxCount.value = data.box_count
@@ -966,8 +1076,7 @@ onBeforeUnmount(() => {
   pdfRedactAbortController = null
   draftAbortController?.abort()
   draftAbortController = null
-  variantActionAbortController?.abort()
-  variantActionAbortController = null
+  abortVariantMutations()
   deleteTriggerRefs.clear()
   deleteConfirmRefs.clear()
   revokeDownloadUrl()
@@ -1366,12 +1475,17 @@ onBeforeUnmount(() => {
     </section>
 
     <!-- Auto-Redaction Preview -->
-    <section aria-labelledby="redaction-preview-heading" class="demo-workspace-surface p-5">
+    <section
+      ref="redactionSectionEl"
+      aria-labelledby="redaction-preview-heading"
+      class="demo-workspace-surface p-5"
+    >
       <div class="flex flex-wrap items-start justify-between gap-3 border-b border-(--demo-border) pb-4">
         <div>
           <h2
             id="redaction-preview-heading"
-            class="text-base font-semibold tracking-tight text-slate-900 dark:text-slate-50"
+            tabindex="-1"
+            class="text-base font-semibold tracking-tight text-slate-900 outline-none dark:text-slate-50"
           >
             Auto-redaction preview
           </h2>
@@ -1418,26 +1532,26 @@ onBeforeUnmount(() => {
       </div>
 
       <div
-        v-else-if="pdfRedactResult && pdfRedactResult.verified && pdfRedactResult.remaining_glyph_count === 0"
+        v-else-if="verifiedPdfResult"
         role="status"
         class="ocr-confidence-high mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg px-3.5 py-2.5 text-xs"
       >
         <div class="flex flex-wrap items-center gap-2">
           <span class="font-semibold">PDF redaction verified — 0 surviving glyphs</span>
           <span class="tabular-nums opacity-90">
-            {{ pdfRedactResult.redacted_box_count }} box{{ pdfRedactResult.redacted_box_count === 1 ? '' : 'es' }} ·
-            {{ pdfRedactResult.stripped_operator_count }} operator{{ pdfRedactResult.stripped_operator_count === 1 ? '' : 's' }} stripped ·
-            {{ pdfRedactResult.removed_annotation_count }} annotation{{ pdfRedactResult.removed_annotation_count === 1 ? '' : 's' }} removed
+            {{ verifiedPdfResult.redacted_box_count }} box{{ verifiedPdfResult.redacted_box_count === 1 ? '' : 'es' }} ·
+            {{ verifiedPdfResult.stripped_operator_count }} operator{{ verifiedPdfResult.stripped_operator_count === 1 ? '' : 's' }} stripped ·
+            {{ verifiedPdfResult.removed_annotation_count }} annotation{{ verifiedPdfResult.removed_annotation_count === 1 ? '' : 's' }} removed
           </span>
         </div>
         <a
-          v-if="pdfRedactResult.redacted_preview_url"
-          :href="pdfRedactResult.redacted_preview_url"
+          v-if="verifiedPdfResult.redacted_preview_url"
+          :href="verifiedPdfResult.redacted_preview_url"
           target="_blank"
           rel="noopener noreferrer"
           class="ocr-focus-ring rounded border border-current/50 px-2.5 py-1 font-medium underline underline-offset-2"
         >
-          Open redacted PDF (opens in a new tab)
+          Open redacted PDF<span class="sr-only"> (opens in a new tab)</span>
         </a>
       </div>
 
@@ -1490,7 +1604,68 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <div class="lg:col-span-7">
+        <div class="flex flex-col gap-3 lg:col-span-7">
+          <div
+            v-if="activeRedactedPdfUrl"
+            class="flex flex-col gap-3 rounded-lg border border-(--demo-border) bg-(--demo-surface-inset) p-4"
+          >
+            <div class="flex flex-wrap items-start justify-between gap-3">
+              <div class="flex items-start gap-3">
+                <span
+                  class="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-(--demo-border) bg-(--demo-surface) text-teal-800 dark:text-teal-300"
+                  aria-hidden="true"
+                >
+                  <svg class="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                    <path d="M14 2v6h6" />
+                    <path d="m9 15 2 2 4-4" />
+                  </svg>
+                </span>
+                <div>
+                  <span
+                    class="inline-flex rounded px-2 py-0.5 text-xs font-semibold tabular-nums"
+                    :class="verifiedPdfResult ? 'ocr-confidence-high' : 'ocr-severity-warning'"
+                  >
+                    {{ verifiedPdfResult ? 'Verified redacted PDF ready' : 'Redacted PDF ready' }}
+                  </span>
+                  <p class="mt-1.5 font-mono text-xs text-slate-800 dark:text-slate-100">
+                    {{ redactedPdfDownloadName }}
+                  </p>
+                  <p
+                    v-if="verifiedPdfResult"
+                    class="mt-1 text-xs tabular-nums text-slate-600 dark:text-slate-300"
+                  >
+                    0 surviving glyphs ·
+                    {{ verifiedPdfResult.redacted_box_count }} box{{ verifiedPdfResult.redacted_box_count === 1 ? '' : 'es' }} ·
+                    {{ verifiedPdfResult.stripped_operator_count }} operator{{ verifiedPdfResult.stripped_operator_count === 1 ? '' : 's' }} stripped ·
+                    {{ verifiedPdfResult.removed_annotation_count }} annotation{{ verifiedPdfResult.removed_annotation_count === 1 ? '' : 's' }} removed
+                  </p>
+                  <p v-else class="mt-1 text-xs text-slate-600 dark:text-slate-300">
+                    PDF artifacts open or download via the signed link instead of rendering inline as an image.
+                  </p>
+                </div>
+              </div>
+
+              <div class="flex flex-wrap items-center gap-2">
+                <a
+                  :href="activeRedactedPdfUrl"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="ocr-focus-ring inline-flex items-center rounded-lg border border-(--demo-control-border) bg-(--demo-surface) px-3 py-1.5 text-xs font-medium text-teal-800 hover:bg-teal-50 dark:text-teal-200 dark:hover:bg-teal-950/60"
+                >
+                  Open redacted PDF<span class="sr-only"> (opens in a new tab)</span>
+                </a>
+                <a
+                  :href="activeRedactedPdfUrl"
+                  :download="redactedPdfDownloadName"
+                  class="ocr-focus-ring inline-flex items-center rounded-lg bg-teal-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 dark:bg-teal-500 dark:text-slate-950 dark:hover:bg-teal-400"
+                >
+                  Download redacted PDF
+                </a>
+              </div>
+            </div>
+          </div>
+
           <div
             v-if="redactedPreviewUrl"
             class="flex flex-col gap-2.5 rounded-lg border border-(--demo-border) bg-(--demo-surface-inset) p-3.5"
@@ -1509,7 +1684,7 @@ onBeforeUnmount(() => {
                 rel="noopener noreferrer"
                 class="ocr-focus-ring rounded border border-(--demo-control-border) bg-(--demo-surface) px-2.5 py-1 text-xs font-medium text-teal-800 hover:bg-teal-50 dark:text-teal-200 dark:hover:bg-teal-950/60"
               >
-                Open signed preview (opens in a new tab)
+                Open signed preview<span class="sr-only"> (opens in a new tab)</span>
               </a>
             </div>
             <div class="overflow-hidden rounded-md border border-(--demo-border) bg-white dark:bg-slate-900">
@@ -1522,7 +1697,7 @@ onBeforeUnmount(() => {
           </div>
 
           <div
-            v-else
+            v-if="!activeRedactedPdfUrl && !redactedPreviewUrl"
             class="flex h-full min-h-40 flex-col items-center justify-center rounded-lg border border-dashed border-(--demo-border) bg-(--demo-surface-inset) px-6 py-8 text-center"
           >
             <p class="text-sm font-semibold text-slate-900 dark:text-slate-100">
@@ -1579,9 +1754,10 @@ onBeforeUnmount(() => {
       :payload-preview="draftPayloadPreview"
       :payload-bytes="draftPayloadBytes"
       :estimated-tokens="draftEstimatedTokens"
+      :pseudonymize-pii="draftPseudonymizePii"
       @confirm="handleDraftConsentConfirm"
       @cancel="handleDraftConsentCancel"
-      @open-redaction="handleDraftConsentCancel"
+      @open-redaction="handleOpenRedactionFromConsent"
     />
   </div>
 </template>

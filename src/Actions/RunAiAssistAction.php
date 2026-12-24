@@ -120,7 +120,7 @@ final class RunAiAssistAction
         $sensitiveValues = $this->collectSensitiveValues($targetKey, $result, $params);
         $redactionZones = $this->collectRedactionZones($meta, $params);
         $consentMeta = [
-            'ai_consent_confirmed' => ($params['ai_consent_confirmed'] ?? false) === true,
+            'ai_consent_confirmed' => filter_var($params['ai_consent_confirmed'] ?? false, FILTER_VALIDATE_BOOLEAN),
             'ai_consent_provider' => $params['ai_consent_provider'] ?? null,
             'ai_consent_policy_hash' => $params['ai_consent_policy_hash'] ?? null,
         ];

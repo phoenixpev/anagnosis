@@ -36,6 +36,8 @@ const emit = defineEmits<{
 
 const noteFieldId = useId();
 const noteTextId = useId();
+const tabsIdPrefix = useId();
+const detailPanelId = useId();
 const t = computed(() => resolveTranslations(translations));
 
 const inbox = useOcrBatchInbox(computed(() => batchId), {
@@ -52,6 +54,8 @@ const inbox = useOcrBatchInbox(computed(() => batchId), {
 const noteFieldInput = shallowRef<string>('general');
 const noteTextInput = shallowRef<string>('');
 const tablistRef = useTemplateRef<HTMLDivElement>('tablist');
+const queueRef = useTemplateRef<HTMLElement>('queueEl');
+const headingRef = useTemplateRef<HTMLHeadingElement>('headingEl');
 
 const activeItem = computed(() => inbox.activeExtraction.value);
 
@@ -62,6 +66,40 @@ const activeTab = computed<OcrExtractionItem | null>(() => {
   }
   return inbox.openTabs.value.find((tab) => tab.id === activeId) ?? null;
 });
+
+function tabDomId(tabId: string): string {
+  return `${tabsIdPrefix}-tab-${tabId.replace(/[^a-zA-Z0-9_-]/g, '-')}`;
+}
+
+const rovingTabId = computed<string | null>(() => {
+  const activeId = inbox.activeExtractionId.value;
+  if (activeId !== null && inbox.openTabs.value.some((tab) => tab.id === activeId)) {
+    return activeId;
+  }
+  return inbox.openTabs.value[0]?.id ?? null;
+});
+
+const activeTabDomId = computed<string | undefined>(() => {
+  const tab = activeTab.value;
+  return tab !== null ? tabDomId(tab.id) : undefined;
+});
+
+const canApproveActive = computed<boolean>(() => {
+  const item = activeItem.value;
+  if (item === null) {
+    return false;
+  }
+  return (
+    !inbox.isSaving.value &&
+    inbox.lockConflict.value === null &&
+    item.status !== 'committed' &&
+    item.status !== 'rejected'
+  );
+});
+
+const canDeleteActive = computed<boolean>(
+  () => activeItem.value !== null && !inbox.isSaving.value && inbox.lockConflict.value === null,
+);
 
 const activeTabCloseLabel = computed<string>(() => {
   const tab = activeTab.value;
@@ -156,20 +194,74 @@ function onInboxKeydown(event: KeyboardEvent): void {
   } else if (key === 'k') {
     event.preventDefault();
     inbox.selectPrevious();
-  } else if (key === 'a' && activeItem.value !== null && !inbox.isSaving.value) {
+  } else if (key === 'a' && canApproveActive.value) {
     event.preventDefault();
     void inbox.approveAndNext();
   }
 }
 
-async function onTabKeydown(event: KeyboardEvent, tabId: string): Promise<void> {
-  if (event.ctrlKey || event.metaKey || event.altKey || event.key !== 'Delete') {
-    return;
-  }
-  event.preventDefault();
+async function closeTabAndRestoreFocus(tabId: string): Promise<void> {
   inbox.closeTab(tabId);
   await nextTick();
-  tablistRef.value?.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')?.focus();
+  const nextActiveTab = tablistRef.value?.querySelector<HTMLButtonElement>(
+    '[role="tab"][aria-selected="true"]',
+  );
+  if (nextActiveTab !== null && nextActiveTab !== undefined) {
+    nextActiveTab.focus();
+    return;
+  }
+  const firstQueueBtn = queueRef.value?.querySelector<HTMLButtonElement>('.ocr-inbox-queue-btn');
+  if (firstQueueBtn !== null && firstQueueBtn !== undefined) {
+    firstQueueBtn.focus();
+    return;
+  }
+  headingRef.value?.focus();
+}
+
+async function onTabKeydown(event: KeyboardEvent, tabId: string): Promise<void> {
+  if (event.ctrlKey || event.metaKey || event.altKey) {
+    return;
+  }
+
+  if (event.key === 'Delete') {
+    event.preventDefault();
+    await closeTabAndRestoreFocus(tabId);
+    return;
+  }
+
+  const tabs = inbox.openTabs.value;
+  const currentIdx = tabs.findIndex((tab) => tab.id === tabId);
+  if (tabs.length === 0 || currentIdx === -1) {
+    return;
+  }
+
+  let targetIdx = -1;
+  if (event.key === 'ArrowRight') {
+    targetIdx = (currentIdx + 1) % tabs.length;
+  } else if (event.key === 'ArrowLeft') {
+    targetIdx = (currentIdx - 1 + tabs.length) % tabs.length;
+  } else if (event.key === 'Home') {
+    targetIdx = 0;
+  } else if (event.key === 'End') {
+    targetIdx = tabs.length - 1;
+  }
+
+  if (targetIdx === -1) {
+    return;
+  }
+
+  const targetTab = tabs[targetIdx];
+  if (targetTab === undefined) {
+    return;
+  }
+
+  event.preventDefault();
+  inbox.selectExtraction(targetTab.id);
+  await nextTick();
+  const nextBtn = document.getElementById(tabDomId(targetTab.id));
+  if (nextBtn instanceof HTMLElement) {
+    nextBtn.focus();
+  }
 }
 
 async function handleReloadLatest(): Promise<void> {
@@ -177,10 +269,16 @@ async function handleReloadLatest(): Promise<void> {
 }
 
 async function handleApproveAndNext(): Promise<void> {
+  if (!canApproveActive.value) {
+    return;
+  }
   await inbox.approveAndNext();
 }
 
 async function handleDeleteAndNext(): Promise<void> {
+  if (!canDeleteActive.value) {
+    return;
+  }
   await inbox.deleteAndNext();
 }
 
@@ -205,7 +303,7 @@ async function handleSubmitNote(): Promise<void> {
   >
     <header class="ocr-inbox-header">
       <div class="ocr-inbox-heading">
-        <h3 class="ocr-inbox-title">{{ t.batch.title }}</h3>
+        <h3 ref="headingEl" tabindex="-1" class="ocr-inbox-title ocr-focus-ring">{{ t.batch.title }}</h3>
         <span class="ocr-pill ocr-surface-subtle ocr-mono">{{ batchId }}</span>
         <span v-if="inbox.batch.value" class="ocr-pill ocr-confidence-high">
           {{ inbox.batch.value.status }}
@@ -238,12 +336,15 @@ async function handleSubmitNote(): Promise<void> {
       >
         <button
           v-for="tab in inbox.openTabs.value"
+          :id="tabDomId(tab.id)"
           :key="`tab-${tab.id}`"
           type="button"
           role="tab"
           class="ocr-inbox-tab-btn ocr-focus-ring"
           :class="{ 'ocr-inbox-tab-active': tab.id === inbox.activeExtractionId.value }"
           :aria-selected="tab.id === inbox.activeExtractionId.value"
+          :aria-controls="tab.id === inbox.activeExtractionId.value && activeItem ? detailPanelId : undefined"
+          :tabindex="tab.id === rovingTabId ? 0 : -1"
           @click="inbox.selectExtraction(tab.id)"
           @keydown="onTabKeydown($event, tab.id)"
         >
@@ -256,7 +357,7 @@ async function handleSubmitNote(): Promise<void> {
         class="ocr-inbox-tab-close ocr-focus-ring"
         :aria-label="activeTabCloseLabel"
         :title="activeTabCloseLabel"
-        @click="inbox.closeTab(activeTab.id)"
+        @click="closeTabAndRestoreFocus(activeTab.id)"
       >
         <span aria-hidden="true">×</span>
       </button>
@@ -324,7 +425,7 @@ async function handleSubmitNote(): Promise<void> {
 
     <!-- Split queue + active extraction pane -->
     <div v-else class="ocr-inbox-grid">
-      <aside class="ocr-inbox-queue" aria-label="Extraction queue">
+      <aside ref="queueEl" class="ocr-inbox-queue" aria-label="Extraction queue">
         <ul class="ocr-inbox-queue-list">
           <li
             v-for="item in inbox.extractions.value"
@@ -357,7 +458,13 @@ async function handleSubmitNote(): Promise<void> {
         </ul>
       </aside>
 
-      <div v-if="activeItem" class="ocr-inbox-detail">
+      <div
+        v-if="activeItem"
+        :id="detailPanelId"
+        class="ocr-inbox-detail"
+        :role="activeTabDomId !== undefined ? 'tabpanel' : undefined"
+        :aria-labelledby="activeTabDomId"
+      >
         <div class="ocr-inbox-detail-head">
           <div>
             <h4 class="ocr-inbox-detail-title">
@@ -386,7 +493,7 @@ async function handleSubmitNote(): Promise<void> {
             <button
               type="button"
               class="ocr-btn ocr-btn-primary ocr-btn-sm ocr-focus-ring"
-              :disabled="inbox.isSaving.value"
+              :disabled="!canApproveActive"
               @click="handleApproveAndNext"
             >
               {{ t.batch.approve_and_next }}
@@ -394,7 +501,7 @@ async function handleSubmitNote(): Promise<void> {
             <button
               type="button"
               class="ocr-btn ocr-btn-danger ocr-btn-sm ocr-focus-ring"
-              :disabled="inbox.isSaving.value"
+              :disabled="!canDeleteActive"
               @click="handleDeleteAndNext"
             >
               {{ t.batch.delete_and_next }}
@@ -489,6 +596,12 @@ async function handleSubmitNote(): Promise<void> {
             </div>
           </form>
         </div>
+      </div>
+
+      <div v-else class="ocr-inbox-detail ocr-inbox-detail-empty ocr-muted">
+        <p class="ocr-inbox-empty-inline">
+          Select an extraction from the queue to review its fields and notes.
+        </p>
       </div>
     </div>
   </section>
@@ -699,6 +812,13 @@ async function handleSubmitNote(): Promise<void> {
   display: flex;
   flex-direction: column;
   gap: 0.75rem;
+}
+
+.ocr-inbox-detail-empty {
+  justify-content: center;
+  align-items: center;
+  text-align: center;
+  min-height: 10rem;
 }
 
 .ocr-inbox-detail-head {
