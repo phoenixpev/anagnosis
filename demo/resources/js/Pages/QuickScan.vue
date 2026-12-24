@@ -80,14 +80,82 @@ interface HandoffLinkSummary {
   maxUploads: number | null
 }
 
+interface ExportFormatDescriptor {
+  format: ExportFormat
+  label?: string
+  mime_type?: string
+  extension?: string
+  version?: 'v1.0' | 'v2.0'
+  available?: boolean
+}
+
+interface AiCompareProviderDescriptor {
+  key: string
+  label?: string
+  locality?: string
+  requires_consent?: boolean
+  endpoint_region?: string | null
+  privacy_policy_url?: string | null
+  pricing_hint?: string | null
+  consent_policy_hash?: string | null
+}
+
+function extractExportFormatKeys(
+  entries: readonly (ExportFormat | ExportFormatDescriptor)[],
+): Set<string> {
+  const allowed = new Set<string>()
+  for (const entry of entries) {
+    if (typeof entry === 'string') {
+      const format = entry.trim()
+      if (format.length > 0) {
+        allowed.add(format)
+      }
+      continue
+    }
+    if (
+      entry !== null &&
+      typeof entry === 'object' &&
+      entry.available !== false &&
+      typeof entry.format === 'string'
+    ) {
+      const format = entry.format.trim()
+      if (format.length > 0) {
+        allowed.add(format)
+      }
+    }
+  }
+  return allowed
+}
+
+function extractAiCompareProviderKeys(
+  entries: readonly (string | AiCompareProviderDescriptor)[],
+): string[] {
+  const seen = new Set<string>()
+  const keys: string[] = []
+  for (const entry of entries) {
+    const raw =
+      typeof entry === 'string'
+        ? entry
+        : entry !== null && typeof entry === 'object' && typeof entry.key === 'string'
+          ? entry.key
+          : ''
+    const key = raw.trim()
+    if (key.length > 0 && !seen.has(key)) {
+      seen.add(key)
+      keys.push(key)
+    }
+  }
+  return keys
+}
+
 const {
   availableExportFormats = undefined,
   zeroServerImageDefault = false,
   aiCompareProviders = undefined,
 } = defineProps<{
-  availableExportFormats?: readonly ExportFormat[]
+  availableExportFormats?: readonly (ExportFormat | ExportFormatDescriptor)[]
   zeroServerImageDefault?: boolean
-  aiCompareProviders?: readonly string[]
+  aiCompareProviders?: readonly (string | AiCompareProviderDescriptor)[]
 }>()
 
 const page = usePage<DemoPageProps>()
@@ -192,7 +260,10 @@ const effectiveAiCapabilities = computed<AiCapabilities | null>(() => {
     return null
   }
   if (aiCompareProviders !== undefined && aiCompareProviders.length > 0) {
-    const mergedProviders = Array.from(new Set([...base.providers, ...aiCompareProviders]))
+    const mergedProviders = extractAiCompareProviderKeys([
+      ...base.providers,
+      ...aiCompareProviders,
+    ])
     return {
       ...base,
       providers: mergedProviders,
@@ -205,7 +276,7 @@ const exportFormatOptions = computed<readonly ExportFormatOption[]>(() => {
   if (availableExportFormats === undefined || availableExportFormats.length === 0) {
     return ALL_EXPORT_FORMAT_OPTIONS
   }
-  const allowed = new Set<ExportFormat>(availableExportFormats)
+  const allowed = extractExportFormatKeys(availableExportFormats)
   const filtered = ALL_EXPORT_FORMAT_OPTIONS.filter((opt) => allowed.has(opt.format))
   return filtered.length > 0 ? filtered : ALL_EXPORT_FORMAT_OPTIONS
 })
