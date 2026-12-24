@@ -188,7 +188,7 @@ test.describe('Accessibility (axe-core WCAG 2.2 AA)', () => {
 
         const aiPanel = page.getByRole('region', { name: 'AI assistance panel' })
         await expect(aiPanel).toBeVisible()
-        await aiPanel.getByLabel('Prompt').fill('Check statement summary.')
+        await aiPanel.getByRole('textbox', { name: 'Prompt', exact: true }).fill('Check statement summary.')
         await aiPanel.getByRole('button', { name: 'Run prompt' }).click()
 
         const dialog = page.getByRole('dialog', { name: /External AI Processing Consent/i })
