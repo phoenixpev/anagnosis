@@ -37,6 +37,10 @@ use Phoenixpev\Anagnosis\Targets\OcrTargetRegistry;
  */
 final class DraftTemplateWithAiAction
 {
+    private const int MAX_TARGET_SCHEMA_BYTES = 16384;
+
+    private const int MAX_TARGET_SCHEMA_DEPTH = 8;
+
     public function __construct(
         private readonly OcrAiManager $aiManager,
         private readonly WorkspaceStore $workspaceStore,
@@ -125,19 +129,28 @@ final class DraftTemplateWithAiAction
 
         $profile = $provider->privacyProfile();
         $consentMeta = [
-            'ai_consent_confirmed' => ($params['ai_consent_confirmed'] ?? false) === true,
+            'ai_consent_confirmed' => filter_var($params['ai_consent_confirmed'] ?? false, FILTER_VALIDATE_BOOLEAN),
             'ai_consent_provider' => $params['ai_consent_provider'] ?? null,
             'ai_consent_policy_hash' => $params['ai_consent_policy_hash'] ?? null,
         ];
         $consent = $this->consentValidator->validate($effectiveProviderKey, $profile, $consentMeta);
 
+        $rawTargetSchema = $params['target_schema'] ?? null;
+        if ($rawTargetSchema !== null) {
+            $this->assertTargetSchemaBounds($rawTargetSchema);
+        }
+
         $targetKey = is_string($params['target_key'] ?? null) && trim($params['target_key']) !== ''
             ? trim($params['target_key'])
             : (is_string($meta['targetKey'] ?? null) ? $meta['targetKey'] : null);
-        $targetSchema = $this->resolveTargetSchema($targetKey, $params['target_schema'] ?? null, $user);
+        $targetSchema = $this->resolveTargetSchema($targetKey, $rawTargetSchema, $user);
 
         $sensitiveValues = $this->collectSensitiveValues($targetKey, $result, $params);
         $redactionZones = $this->collectRedactionZones($meta, $params);
+        $pseudonymize = filter_var(
+            $params['pseudonymize_pii'] ?? config('ocr.ai.pseudonymize_pii_default', false),
+            FILTER_VALIDATE_BOOLEAN,
+        );
 
         $stripped = $this->payloadStripper->strip(
             request: new AiRequest(
@@ -150,10 +163,15 @@ final class DraftTemplateWithAiAction
             redactionZones: $redactionZones,
             ocrResult: $result,
             profile: $profile,
+            pseudonymizePii: $pseudonymize,
         );
 
+        $serializedSchema = json_encode(
+            $targetSchema,
+            JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE,
+        );
         $budgetRequest = new AiRequest(
-            prompt: $stripped['request']->prompt,
+            prompt: $stripped['request']->prompt."\n\nTarget schema:\n".$serializedSchema,
             systemPrompt: 'Draft deterministic OCR extraction templates.',
             actionKey: 'draft_template',
             scope: ContextScope::TextOnly,
@@ -168,6 +186,7 @@ final class DraftTemplateWithAiAction
             sensitiveValues: $sensitiveValues,
             redactionZones: $redactionZones,
             profile: $profile,
+            pseudonymizePii: $pseudonymize,
         );
 
         $userId = $this->resolveUserId($user);
@@ -230,6 +249,7 @@ final class DraftTemplateWithAiAction
                 'action_key' => 'draft_template',
                 'scan_id' => $scanId,
                 'stripped_sensitive_count' => count($stripped['stripped_keys']),
+                'pseudonymized_count' => $stripped['pseudonymized_count'],
             ],
         );
 
@@ -249,6 +269,7 @@ final class DraftTemplateWithAiAction
         array $sensitiveValues,
         array $redactionZones,
         PrivacyProfile $profile,
+        bool $pseudonymizePii = false,
     ): OcrResult {
         $sanitizedText = $this->payloadStripper->strip(
             request: new AiRequest(prompt: '', documentText: $result->text),
@@ -256,6 +277,7 @@ final class DraftTemplateWithAiAction
             redactionZones: $redactionZones,
             ocrResult: $result,
             profile: $profile,
+            pseudonymizePii: $pseudonymizePii,
         )['request']->documentText ?? '';
 
         $sanitizedPages = [];
@@ -268,6 +290,7 @@ final class DraftTemplateWithAiAction
                     redactionZones: $redactionZones,
                     ocrResult: $result,
                     profile: $profile,
+                    pseudonymizePii: $pseudonymizePii,
                 )['request']->documentText ?? '';
 
                 $sanitizedLines[] = new OcrLine(
@@ -492,5 +515,35 @@ final class DraftTemplateWithAiAction
         $id = $user?->getAuthIdentifier();
 
         return is_string($id) || is_int($id) ? (string) $id : null;
+    }
+
+    private function assertTargetSchemaBounds(mixed $rawSchema): void
+    {
+        if (! is_array($rawSchema)) {
+            throw new OcrException(
+                message: 'The target_schema field must be an object or array.',
+                errorCode: 'invalid_target_schema',
+                httpStatus: 422,
+            );
+        }
+
+        try {
+            $encoded = json_encode($rawSchema, JSON_THROW_ON_ERROR, self::MAX_TARGET_SCHEMA_DEPTH);
+        } catch (\JsonException $e) {
+            throw new OcrException(
+                message: 'The target_schema field exceeds maximum nesting depth or contains invalid JSON data.',
+                errorCode: 'invalid_target_schema',
+                httpStatus: 422,
+                previous: $e,
+            );
+        }
+
+        if (strlen($encoded) > self::MAX_TARGET_SCHEMA_BYTES) {
+            throw new OcrException(
+                message: 'The target_schema field must not exceed '.self::MAX_TARGET_SCHEMA_BYTES.' bytes when serialized.',
+                errorCode: 'invalid_target_schema',
+                httpStatus: 422,
+            );
+        }
     }
 }

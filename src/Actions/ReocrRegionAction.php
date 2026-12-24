@@ -38,6 +38,7 @@ final class ReocrRegionAction
      *     bbox: array{x: float, y: float, w: float, h: float},
      *     text: string,
      *     confidence: float,
+     *     average_confidence: float,
      *     words: list<array<string, mixed>>,
      *     duration_ms: float,
      *     driver: string
@@ -169,13 +170,15 @@ final class ReocrRegionAction
             }
 
             $durationMs = round((hrtime(true) - $startedAt) / 1_000_000.0, 2);
+            $confidence = $pageResult !== null ? $pageResult->averageConfidence : 0.0;
 
             return [
                 'scan_id' => $scanId,
                 'page' => $page,
                 'bbox' => $region->toArray(),
                 'text' => $pageResult !== null ? $pageResult->text() : '',
-                'confidence' => $pageResult !== null ? $pageResult->averageConfidence : 0.0,
+                'confidence' => $confidence,
+                'average_confidence' => $confidence,
                 'words' => $pageResult !== null
                     ? array_map(static fn (OcrWord $word): array => $word->toArray(), $pageResult->words)
                     : [],

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, shallowRef, useId, watch } from 'vue';
+import { computed, nextTick, onMounted, shallowRef, useId, useTemplateRef, watch } from 'vue';
 import { useOcrAi } from '../composables/useOcrAi';
 import type { AiAssistParams } from '../composables/useOcrAi';
 import type {
@@ -53,6 +53,7 @@ const scopeId = useId();
 const pseudoId = useId();
 const savedPromptSelectId = useId();
 const promptLabelId = useId();
+const savedPromptSelectRef = useTemplateRef<HTMLSelectElement>('savedPromptSelectEl');
 
 const t = computed(() => resolveTranslations(translations));
 
@@ -60,6 +61,7 @@ const ai = useOcrAi(computed(() => scanId), {
   prefix,
   capabilities: capabilities !== undefined ? computed(() => capabilities ?? null) : undefined,
   ocrText: computed(() => ocrText),
+  selectedText: computed(() => selectedText),
   initialPiiFindings: computed(() => piiFindings),
   initialSavedPrompts: savedPrompts !== undefined ? computed(() => savedPrompts) : undefined,
 });
@@ -241,6 +243,8 @@ async function handleDeleteSavedPrompt(): Promise<void> {
   if (deleted) {
     selectedSavedPromptId.value = '';
     streamStatusAnnouncement.value = 'Deleted saved prompt.';
+    await nextTick();
+    savedPromptSelectRef.value?.focus();
   }
 }
 
@@ -464,6 +468,7 @@ function handleDiscardDraft(): void {
           <label :for="savedPromptSelectId" class="ocr-sr-only">{{ t.ai.saved_prompts }}</label>
           <select
             :id="savedPromptSelectId"
+            ref="savedPromptSelectEl"
             class="ocr-select ocr-ai-select ocr-focus-ring"
             :value="selectedSavedPromptId"
             :disabled="ai.isLoadingPrompts.value"
@@ -862,6 +867,7 @@ function handleDiscardDraft(): void {
 
 .ocr-ai-prompt-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.5rem;
 }

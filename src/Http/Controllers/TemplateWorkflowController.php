@@ -43,10 +43,9 @@ final class TemplateWorkflowController extends Controller
     ): JsonResponse {
         $rawRecords = $request->input('records', []);
         $records = $this->normalizeDriftRecords($rawRecords);
-        $dispatchEvent = (bool) $request->boolean('dispatch_event', false);
 
         try {
-            $payload = $action->drift($template, $records, $dispatchEvent, $request->user());
+            $payload = $action->drift($template, $records, false, $request->user());
         } catch (OcrException $e) {
             return response()->json($e->toArray(), $e->httpStatus);
         }
@@ -103,11 +102,14 @@ final class TemplateWorkflowController extends Controller
             if (is_string($entry['field_key'] ?? null) && $entry['field_key'] !== '') {
                 $record['field_key'] = $entry['field_key'];
             }
-            if (is_int($entry['page'] ?? null) && $entry['page'] > 0) {
-                $record['page'] = $entry['page'];
+            $rawPage = $entry['page'] ?? null;
+            if (is_int($rawPage) && $rawPage > 0) {
+                $record['page'] = $rawPage;
+            } elseif (is_string($rawPage) && ctype_digit($rawPage) && (int) $rawPage > 0) {
+                $record['page'] = (int) $rawPage;
             }
             if (array_key_exists('overridden', $entry)) {
-                $record['overridden'] = (bool) $entry['overridden'];
+                $record['overridden'] = filter_var($entry['overridden'], FILTER_VALIDATE_BOOLEAN);
             }
             if (array_key_exists('original_bbox', $entry)) {
                 $record['original_bbox'] = $this->normalizeBbox($entry['original_bbox']);

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, shallowRef } from 'vue';
+import { computed, nextTick, onBeforeUnmount, shallowRef } from 'vue';
 import type { TriagePageItem } from '../types';
 import { resolveTranslations } from '../utils/i18n';
 import type { PartialOcrTranslations } from '../utils/i18n';
@@ -24,6 +24,29 @@ const emit = defineEmits<{
 
 const t = computed(() => resolveTranslations(translations));
 const announcement = shallowRef<string>('');
+const moveLeftRefs = new Map<number, HTMLButtonElement>();
+const moveRightRefs = new Map<number, HTMLButtonElement>();
+const thumbRefs = new Map<number, HTMLButtonElement>();
+let collateCount = 0;
+let splitCount = 0;
+
+function setButtonRef(
+  map: Map<number, HTMLButtonElement>,
+  pageNumber: number,
+  el: unknown,
+): void {
+  if (el instanceof HTMLButtonElement) {
+    map.set(pageNumber, el);
+  } else {
+    map.delete(pageNumber);
+  }
+}
+
+onBeforeUnmount(() => {
+  moveLeftRefs.clear();
+  moveRightRefs.clear();
+  thumbRefs.clear();
+});
 
 const blankCandidateCount = computed(
   () => pages.filter((p) => p.is_blank_candidate === true).length,
@@ -41,8 +64,9 @@ function formatConfidence(value: number | null | undefined): string | null {
 }
 
 function handleSelect(pageNumber: number): void {
+  const pos = pages.findIndex((p) => p.page_number === pageNumber) + 1;
   emit('select', pageNumber);
-  announcement.value = `Selected page ${pageNumber}.`;
+  announcement.value = `Selected page ${pageNumber} (position ${pos} of ${pages.length}).`;
 }
 
 function handleMove(index: number, delta: -1 | 1): void {
@@ -60,25 +84,50 @@ function handleMove(index: number, delta: -1 | 1): void {
 
   order[index] = neighbor;
   order[targetIdx] = current;
+  const orderSummary = order.join(', ');
+  const movedToBoundary =
+    (delta === -1 && targetIdx === 0) ||
+    (delta === 1 && targetIdx === pages.length - 1);
+
   emit('reorder', order);
-  announcement.value = `Moved page ${current} to position ${targetIdx + 1}.`;
+  announcement.value = `Moved page ${current} to position ${targetIdx + 1} of ${order.length} (order: ${orderSummary}).`;
+
+  if (movedToBoundary) {
+    void nextTick(() => {
+      const clickedBtn = (delta === -1 ? moveLeftRefs : moveRightRefs).get(current);
+      if (clickedBtn !== undefined && !clickedBtn.disabled) {
+        return;
+      }
+      const oppositeBtn = (delta === -1 ? moveRightRefs : moveLeftRefs).get(current);
+      if (oppositeBtn !== undefined && !oppositeBtn.disabled) {
+        oppositeBtn.focus();
+        return;
+      }
+      thumbRefs.get(current)?.focus();
+    });
+  }
 }
 
 function handleSplit(afterPage: number): void {
+  splitCount += 1;
   emit('split', afterPage);
-  announcement.value = `Requested document split after page ${afterPage}.`;
+  announcement.value = `Requested document split (${splitCount}) after page ${afterPage} of ${pages.length}.`;
 }
 
 function handleCollateDuplex(): void {
+  collateCount += 1;
+  const orderSummary = pages.map((p) => p.page_number).join(', ');
   emit('collate-duplex');
-  announcement.value = 'Requested duplex collation.';
+  announcement.value = `Requested duplex collation (${collateCount}) for ${pages.length} pages (order: ${orderSummary}).`;
 }
 
 function handleToggleBlank(page: TriagePageItem): void {
+  const nextSkipped = !page.skipped;
+  const nextSkippedCount = Math.max(0, skippedCount.value + (nextSkipped ? 1 : -1));
   emit('toggle-blank', page.page_number);
-  announcement.value = page.skipped
-    ? `Included page ${page.page_number}.`
-    : `Skipped page ${page.page_number}.`;
+  announcement.value = nextSkipped
+    ? `Skipped page ${page.page_number} (${nextSkippedCount} of ${pages.length} skipped).`
+    : `Included page ${page.page_number} (${nextSkippedCount} of ${pages.length} skipped).`;
 }
 </script>
 
@@ -128,6 +177,7 @@ function handleToggleBlank(page: TriagePageItem): void {
         }"
       >
         <button
+          :ref="(el) => setButtonRef(thumbRefs, page.page_number, el)"
           type="button"
           class="ocr-triage-thumb-btn ocr-focus-ring"
           :aria-current="page.page_number === activePage ? 'page' : undefined"
@@ -167,6 +217,7 @@ function handleToggleBlank(page: TriagePageItem): void {
 
         <div class="ocr-triage-controls">
           <button
+            :ref="(el) => setButtonRef(moveLeftRefs, page.page_number, el)"
             type="button"
             class="ocr-btn ocr-btn-sm ocr-triage-target ocr-focus-ring"
             :disabled="idx === 0"
@@ -178,6 +229,7 @@ function handleToggleBlank(page: TriagePageItem): void {
           </button>
 
           <button
+            :ref="(el) => setButtonRef(moveRightRefs, page.page_number, el)"
             type="button"
             class="ocr-btn ocr-btn-sm ocr-triage-target ocr-focus-ring"
             :disabled="idx === pages.length - 1"
@@ -303,7 +355,7 @@ function handleToggleBlank(page: TriagePageItem): void {
   width: 100%;
   min-height: 2rem;
   padding: 0.25rem;
-  border: 1px solid var(--ocr-border-subtle);
+  border: 1px solid var(--ocr-control-border);
   border-radius: var(--ocr-radius-sm);
   background-color: var(--ocr-surface-muted);
   color: var(--ocr-text);

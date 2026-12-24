@@ -343,6 +343,12 @@ final class FallbackChainExtractor
                 unset($merged['fallbacks']);
 
                 if ($isZonalReocr) {
+                    foreach (['pattern', 'capture_group', 'anchor_text', 'direction', 'max_distance'] as $strategyKey) {
+                        if (! array_key_exists($strategyKey, $override)) {
+                            unset($merged[$strategyKey]);
+                        }
+                    }
+
                     $hasExplicitZonalReocr = true;
                     $steps[] = [
                         'strategy' => 'zonal_reocr',
@@ -353,8 +359,22 @@ final class FallbackChainExtractor
                 }
 
                 $strategyName = $this->resolveStrategyName($merged, $zoneType);
-                if ($strategyName === ExtractionStrategy::Regex->value && ! array_key_exists('bbox', $override)) {
+                if (
+                    in_array($strategyName, [ExtractionStrategy::Regex->value, ExtractionStrategy::AnchorRelative->value], true)
+                    && ! array_key_exists('bbox', $override)
+                ) {
                     unset($merged['bbox']);
+                }
+
+                $unrelatedKeys = match ($strategyName) {
+                    ExtractionStrategy::Regex->value => ['anchor_text', 'direction', 'max_distance'],
+                    ExtractionStrategy::AnchorRelative->value => ['pattern', 'capture_group'],
+                    default => ['pattern', 'capture_group', 'anchor_text', 'direction', 'max_distance'],
+                };
+                foreach ($unrelatedKeys as $strategyKey) {
+                    if (! array_key_exists($strategyKey, $override)) {
+                        unset($merged[$strategyKey]);
+                    }
                 }
 
                 $steps[] = [

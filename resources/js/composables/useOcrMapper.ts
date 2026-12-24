@@ -64,6 +64,14 @@ export interface UseOcrMapperOptions {
   initialValues?: Record<string, unknown>;
 }
 
+export interface SetValuesOptions {
+  persistDraft?: boolean;
+}
+
+export interface ResetMapperOptions {
+  clearSavedDraft?: boolean;
+}
+
 export interface UseOcrMapperReturn {
   schema: DeepReadonly<Ref<OcrTargetSchema | null>>;
   values: DeepReadonly<Ref<Record<string, unknown>>>;
@@ -90,7 +98,7 @@ export interface UseOcrMapperReturn {
   loadSchema: (overrideTargetKey?: string) => Promise<OcrTargetSchema | null>;
   setActiveField: (fieldPath: string | null) => void;
   setFieldValue: (fieldPath: string, value: unknown, markVerified?: boolean) => void;
-  setValues: (nextValues: Record<string, unknown>) => void;
+  setValues: (nextValues: Record<string, unknown>, setOptions?: SetValuesOptions) => void;
   bindBoxToField: (
     fieldPath: string,
     wordOrBbox: OcrWord | BindableBoxInput,
@@ -112,7 +120,7 @@ export interface UseOcrMapperReturn {
   saveDraftNow: () => Promise<void>;
   restoreDraft: () => Promise<boolean>;
   clearDraft: () => Promise<void>;
-  reset: () => void;
+  reset: (resetOptions?: ResetMapperOptions) => void;
 }
 
 const FORBIDDEN_PATH_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -306,6 +314,8 @@ export function useOcrMapper(
     : null;
   let draftTimer: ReturnType<typeof setTimeout> | null = null;
   let draftCheckSeq = 0;
+  let draftSaveSeq = 0;
+  let draftRestoreSeq = 0;
   let activeDraftKey: string | null = null;
 
   const getDraftKey = (): string | null => {
@@ -333,6 +343,7 @@ export function useOcrMapper(
     if (key === null) {
       return;
     }
+    const seq = ++draftSaveSeq;
     const updatedAt = new Date().toISOString();
     const payload: MapperDraftPayload = {
       key,
@@ -345,6 +356,9 @@ export function useOcrMapper(
       updated_at: updatedAt,
     };
     await draftStore.set(key, payload);
+    if (seq !== draftSaveSeq || getDraftKey() !== key) {
+      return;
+    }
     activeDraftKey = key;
     hasDraft.value = true;
     draftUpdatedAt.value = updatedAt;
@@ -374,7 +388,7 @@ export function useOcrMapper(
     const seq = ++draftCheckSeq;
     try {
       const existing = await draftStore.get<MapperDraftPayload>(key);
-      if (seq !== draftCheckSeq) {
+      if (seq !== draftCheckSeq || getDraftKey() !== key) {
         return;
       }
       if (existing !== null && isPlainRecord(existing.values)) {
@@ -402,9 +416,14 @@ export function useOcrMapper(
     if (key === null) {
       return false;
     }
+    const seq = ++draftRestoreSeq;
     try {
       const existing = await draftStore.get<MapperDraftPayload>(key);
+      if (seq !== draftRestoreSeq || getDraftKey() !== key) {
+        return false;
+      }
       if (existing === null || !isPlainRecord(existing.values)) {
+        activeDraftKey = key;
         hasDraft.value = false;
         draftUpdatedAt.value = null;
         return false;
@@ -420,6 +439,7 @@ export function useOcrMapper(
           : [],
       );
       parsedValues.value = {};
+      activeDraftKey = key;
       hasDraft.value = true;
       draftUpdatedAt.value = typeof existing.updated_at === 'string' ? existing.updated_at : null;
       return true;
@@ -431,6 +451,8 @@ export function useOcrMapper(
   const clearDraft = async (overrideKey?: string | null): Promise<void> => {
     cancelDraftTimer();
     draftCheckSeq += 1;
+    draftSaveSeq += 1;
+    draftRestoreSeq += 1;
     hasDraft.value = false;
     draftUpdatedAt.value = null;
     if (draftStore === null) {
@@ -438,6 +460,9 @@ export function useOcrMapper(
     }
     const key = overrideKey !== undefined ? overrideKey : (activeDraftKey ?? getDraftKey());
     if (key !== null) {
+      if (key === activeDraftKey) {
+        activeDraftKey = null;
+      }
       await draftStore.delete(key);
     }
   };
@@ -556,10 +581,15 @@ export function useOcrMapper(
     scheduleDraftSave();
   };
 
-  const setValues = (nextValues: Record<string, unknown>): void => {
+  const setValues = (
+    nextValues: Record<string, unknown>,
+    setOptions: SetValuesOptions = {},
+  ): void => {
     values.value = { ...nextValues };
     parsedValues.value = {};
-    scheduleDraftSave();
+    if (setOptions.persistDraft !== false) {
+      scheduleDraftSave();
+    }
   };
 
   const bindBoxToField = (
@@ -958,12 +988,19 @@ export function useOcrMapper(
     }
   };
 
-  const reset = (): void => {
+  const reset = (resetOptions: ResetMapperOptions = {}): void => {
     abortAll();
-    if (autosaveEnabled) {
+    draftSaveSeq += 1;
+    draftRestoreSeq += 1;
+    if (resetOptions.clearSavedDraft === true && autosaveEnabled) {
       void clearDraft();
     } else {
       cancelDraftTimer();
+      if (activeDraftKey !== null && activeDraftKey !== getDraftKey()) {
+        activeDraftKey = null;
+        hasDraft.value = false;
+        draftUpdatedAt.value = null;
+      }
     }
     isLoadingSchema.value = false;
     isValidating.value = false;
@@ -988,6 +1025,9 @@ export function useOcrMapper(
 
   if (getCurrentScope()) {
     onScopeDispose(() => {
+      draftCheckSeq += 1;
+      draftSaveSeq += 1;
+      draftRestoreSeq += 1;
       cancelDraftTimer();
       abortAll();
     });

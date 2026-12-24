@@ -136,7 +136,6 @@ final class ProcessWatchedFolderFile implements ShouldQueue
                 'file' => basename($realPath),
                 'error' => (new LogRedactor)->redactString($e->getMessage()),
             ]);
-            $this->moveAtomically($realPath, $this->failedDirectory);
 
             throw $e;
         }
@@ -148,6 +147,21 @@ final class ProcessWatchedFolderFile implements ShouldQueue
             'file' => basename($this->filePath),
             'error' => (new LogRedactor)->redactString($e->getMessage()),
         ]);
+
+        if ($this->filePath === '' || str_contains($this->filePath, "\0")) {
+            return;
+        }
+
+        $realPath = realpath($this->filePath);
+        if ($realPath === false || ! is_file($realPath) || is_link($this->filePath)) {
+            return;
+        }
+
+        if ($this->baseDirectory !== null && $this->baseDirectory !== '' && ! $this->isContainedWithin($realPath, $this->baseDirectory)) {
+            return;
+        }
+
+        $this->moveAtomically($realPath, $this->failedDirectory);
     }
 
     private function finalizeSuccess(string $realPath): void

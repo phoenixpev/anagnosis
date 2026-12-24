@@ -76,7 +76,7 @@ Route::post('/scans/{scan}/reocr-region', [ScanController::class, 'reocrRegion']
     ->middleware(['throttle:ocr', VerifyScanOwnership::class])
     ->name('ocr.scans.reocr_region');
 
-Route::post('/scans/{scan}/apply-template', [ScanController::class, 'applyTemplate'])
+Route::post('/scans/{scan}/apply-template/{template?}', [ScanController::class, 'applyTemplate'])
     ->middleware(['throttle:ocr', VerifyScanOwnership::class])
     ->name('ocr.scans.apply_template');
 
