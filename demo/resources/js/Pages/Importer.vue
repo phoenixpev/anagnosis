@@ -79,6 +79,53 @@ const ALL_EXPORT_FORMAT_OPTIONS: readonly ExportFormatOption[] = [
 
 const VOICE_RATE_OPTIONS: readonly number[] = [0.75, 1, 1.25, 1.5, 2]
 
+interface ExportFormatDescriptor {
+  format: ExportFormat
+  label?: string
+  mime_type?: string
+  extension?: string
+  version?: 'v1.0' | 'v2.0'
+  available?: boolean
+}
+
+interface AiCompareProviderDescriptor {
+  key: string
+  label?: string
+  locality?: string
+  requires_consent?: boolean
+  endpoint_region?: string | null
+  privacy_policy_url?: string | null
+  pricing_hint?: string | null
+  consent_policy_hash?: string | null
+}
+
+function extractExportFormatKeys(
+  entries: readonly (ExportFormat | ExportFormatDescriptor)[],
+): Set<string> {
+  const allowed = new Set<string>()
+  for (const entry of entries) {
+    if (typeof entry === 'string') {
+      const format = entry.trim()
+      if (format.length > 0) {
+        allowed.add(format)
+      }
+      continue
+    }
+    if (
+      entry !== null &&
+      typeof entry === 'object' &&
+      entry.available !== false &&
+      typeof entry.format === 'string'
+    ) {
+      const format = entry.format.trim()
+      if (format.length > 0) {
+        allowed.add(format)
+      }
+    }
+  }
+  return allowed
+}
+
 const {
   targetKey = 'invoice',
   templates = [],
@@ -86,7 +133,8 @@ const {
 } = defineProps<{
   targetKey?: string
   templates?: DemoTemplateItem[]
-  availableExportFormats?: readonly ExportFormat[]
+  availableExportFormats?: readonly (ExportFormat | ExportFormatDescriptor)[]
+  aiCompareProviders?: readonly (string | AiCompareProviderDescriptor)[]
 }>()
 
 const voice = useOcrVoiceProofread()
@@ -221,7 +269,7 @@ const exportFormatOptions = computed<readonly ExportFormatOption[]>(() => {
   if (availableExportFormats === undefined || availableExportFormats.length === 0) {
     return ALL_EXPORT_FORMAT_OPTIONS
   }
-  const allowed = new Set<ExportFormat>(availableExportFormats)
+  const allowed = extractExportFormatKeys(availableExportFormats)
   const filtered = ALL_EXPORT_FORMAT_OPTIONS.filter((opt) => allowed.has(opt.format))
   return filtered.length > 0 ? filtered : ALL_EXPORT_FORMAT_OPTIONS
 })
