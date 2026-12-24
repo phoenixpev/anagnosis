@@ -848,7 +848,9 @@ export interface ChunkUploadProgress {
 
 export interface ReviewerNote {
   id?: string;
-  field: string;
+  field?: string;
+  type?: string;
+  user_id?: string | number | null;
   note: string;
   author_id?: string | number | null;
   author_name?: string | null;
@@ -883,7 +885,10 @@ export interface OcrExtractionItem {
   locked_at: string | null;
   version_lock: number;
   committed_by_user_id: string | number | null;
+  committed_by_name?: string | null;
   approved_by_user_id: string | number | null;
+  approved_by_name?: string | null;
+  can_current_user_approve?: boolean;
   approved_at: string | null;
   committed_model_type?: string | null;
   committed_model_id?: string | number | null;
@@ -1113,6 +1118,8 @@ export interface OfflineQueueItem {
   status: OfflineQueueItemStatus;
   attempts: number;
   last_error: string | null;
+  next_retry_at?: string | null;
+  queue_seq?: number;
   created_at: string;
   expires_at: string;
 }
@@ -1146,7 +1153,7 @@ export interface FourEyesActionPayload {
 export interface HandoffLinkResponse {
   id: string;
   token?: string;
-  url: string | null;
+  url?: string | null;
   qr_url?: string | null;
   upload_url: string | null;
   target_key: string | null;
@@ -1160,7 +1167,7 @@ export interface HandoffLinkResponse {
 export interface DropLinkResponse {
   id: string;
   token?: string;
-  url: string | null;
+  url?: string | null;
   upload_url: string | null;
   target_key: string | null;
   max_uploads: number;
@@ -1401,6 +1408,15 @@ export interface OcrTranslations {
     compare_tokens?: string;
     compare_stripped?: string;
     compare_apply?: string;
+    compare_review_consent_retry?: string;
+    compare_max_providers?: string;
+    compare_action_label?: string;
+    compare_action_none?: string;
+    compare_closed?: string;
+    compare_applied?: string;
+    compare_no_results?: string;
+    compare_completed_one?: string;
+    compare_completed_many?: string;
   };
   viewer?: {
     line_strips: string;
@@ -1438,6 +1454,11 @@ export interface OcrTranslations {
     metrics_sharpness: string;
     metrics_glare: string;
     selected_frame: string;
+    retry_camera?: string;
+    preview_active?: string;
+    preview_label?: string;
+    cancelled?: string;
+    photo_selected?: string;
   };
   inspector?: {
     title: string;
@@ -1456,6 +1477,12 @@ export interface OcrTranslations {
     snapshot_toggle: string;
     snapshot_hide: string;
     snapshot_preview_alt: string;
+    status_cached?: string;
+    status_skipped?: string;
+    status_failed?: string;
+    status_completed?: string;
+    snapshot_collapsed?: string;
+    snapshot_expanded?: string;
   };
   voice?: {
     play: string;
@@ -1467,11 +1494,16 @@ export interface OcrTranslations {
     speaking: string;
     paused: string;
     idle: string;
+    pause_error?: string;
+    resume_error?: string;
+    start_error?: string;
+    synthesis_error?: string;
   };
   capture?: {
     qr_handoff: string;
     zero_server_image: string;
     zero_server_image_hint: string;
+    zero_server_image_browser_notice?: string;
   };
 }
 
@@ -1483,10 +1515,10 @@ export interface ResolvedOcrTranslations extends OcrTranslations {
   ai: Required<NonNullable<OcrTranslations['ai']>>;
   viewer: NonNullable<OcrTranslations['viewer']>;
   mapper: NonNullable<OcrTranslations['mapper']>;
-  camera: NonNullable<OcrTranslations['camera']>;
-  inspector: NonNullable<OcrTranslations['inspector']>;
-  voice: NonNullable<OcrTranslations['voice']>;
-  capture: NonNullable<OcrTranslations['capture']>;
+  camera: Required<NonNullable<OcrTranslations['camera']>>;
+  inspector: Required<NonNullable<OcrTranslations['inspector']>>;
+  voice: Required<NonNullable<OcrTranslations['voice']>>;
+  capture: Required<NonNullable<OcrTranslations['capture']>>;
 }
 
 // ---------------------------------------------------------------------------

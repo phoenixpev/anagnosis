@@ -554,7 +554,7 @@ async function handleSubmitNote(): Promise<void> {
               :key="note.id ?? `note-${idx}`"
               class="ocr-inbox-note-item"
             >
-              <span class="ocr-pill ocr-surface-subtle ocr-mono">{{ note.field }}</span>
+              <span class="ocr-pill ocr-surface-subtle ocr-mono">{{ note.field ?? note.type ?? 'general' }}</span>
               <span class="ocr-inbox-note-body">{{ note.note }}</span>
               <span v-if="note.author_name" class="ocr-subtle ocr-inbox-note-author">
                 {{ note.author_name }}

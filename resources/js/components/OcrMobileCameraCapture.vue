@@ -11,7 +11,6 @@ import {
 import type { CameraCaptureQualityMeta, CameraQualityMetrics } from '../types';
 import {
   evaluateCameraQuality,
-  selectSharpestFrame,
 } from '../utils/cameraQuality';
 import { formatTranslation, resolveTranslations } from '../utils/i18n';
 import type { PartialOcrTranslations } from '../utils/i18n';
@@ -45,8 +44,9 @@ const effectiveBurstFrames = computed<number>(() => {
   return Math.min(10, Math.max(1, Math.round(burstFrames)));
 });
 
-const cameraState = shallowRef<'starting' | 'active' | 'unavailable' | 'denied'>('starting');
+const cameraState = shallowRef<'starting' | 'active' | 'captured' | 'stopped' | 'unavailable' | 'denied'>('starting');
 const activeFacingMode = shallowRef<'environment' | 'user'>(facingMode);
+const hasActiveStream = shallowRef<boolean>(false);
 const isCapturing = shallowRef<boolean>(false);
 const liveMetrics = shallowRef<CameraQualityMetrics | null>(null);
 const statusAnnouncement = shallowRef<string>('');
@@ -56,7 +56,10 @@ let activeStream: MediaStream | null = null;
 let analysisTimer: ReturnType<typeof setInterval> | null = null;
 let burstWaitTimer: ReturnType<typeof setTimeout> | null = null;
 let burstWaitResolver: (() => void) | null = null;
+let liveAnalysisCanvas: HTMLCanvasElement | null = null;
+let liveAnalysisCtx: CanvasRenderingContext2D | null = null;
 let streamSeq = 0;
+let fallbackSeq = 0;
 let captureAborted = false;
 let unmounted = false;
 
@@ -160,14 +163,45 @@ function stopTracks(stream: MediaStream | null): void {
   });
 }
 
+function releaseCanvas(canvas: HTMLCanvasElement | null): void {
+  if (canvas === null) {
+    return;
+  }
+  canvas.width = 0;
+  canvas.height = 0;
+}
+
+function getReusableAnalysisCanvas(
+  width: number,
+  height: number,
+): { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D } | null {
+  if (typeof document === 'undefined') {
+    return null;
+  }
+  if (liveAnalysisCanvas === null) {
+    liveAnalysisCanvas = document.createElement('canvas');
+    liveAnalysisCtx = liveAnalysisCanvas.getContext('2d', { willReadFrequently: true });
+  }
+  if (liveAnalysisCtx === null) {
+    return null;
+  }
+  if (liveAnalysisCanvas.width !== width || liveAnalysisCanvas.height !== height) {
+    liveAnalysisCanvas.width = width;
+    liveAnalysisCanvas.height = height;
+  }
+  return { canvas: liveAnalysisCanvas, ctx: liveAnalysisCtx };
+}
+
 function stopCamera(): void {
   streamSeq += 1;
+  fallbackSeq += 1;
   captureAborted = true;
   clearAnalysisTimer();
   cancelBurstWait();
 
   stopTracks(activeStream);
   activeStream = null;
+  hasActiveStream.value = false;
 
   const video = videoRef.value;
   if (video !== null) {
@@ -175,26 +209,22 @@ function stopCamera(): void {
   }
 }
 
-function sampleVideoFrame(
+function drawVideoToCanvas(
+  video: HTMLVideoElement,
+  canvas: HTMLCanvasElement,
   maxWidth: number,
-): { canvas: HTMLCanvasElement; imageData: ImageData } | null {
-  const video = videoRef.value;
-  if (
-    video === null ||
-    typeof document === 'undefined' ||
-    video.readyState < 2 ||
-    video.videoWidth <= 0 ||
-    video.videoHeight <= 0
-  ) {
+): { width: number; height: number } | null {
+  if (video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) {
     return null;
   }
 
   const scale = video.videoWidth > maxWidth ? maxWidth / video.videoWidth : 1;
   const targetWidth = Math.max(3, Math.round(video.videoWidth * scale));
   const targetHeight = Math.max(3, Math.round(video.videoHeight * scale));
-  const canvas = document.createElement('canvas');
-  canvas.width = targetWidth;
-  canvas.height = targetHeight;
+  if (canvas.width !== targetWidth || canvas.height !== targetHeight) {
+    canvas.width = targetWidth;
+    canvas.height = targetHeight;
+  }
 
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (ctx === null) {
@@ -202,20 +232,32 @@ function sampleVideoFrame(
   }
 
   ctx.drawImage(video, 0, 0, targetWidth, targetHeight);
-  const imageData = ctx.getImageData(0, 0, targetWidth, targetHeight);
-  return { canvas, imageData };
+  return { width: targetWidth, height: targetHeight };
 }
 
 function runLiveQualitySample(): void {
-  if (isCapturing.value || cameraState.value !== 'active') {
+  if (
+    isCapturing.value ||
+    cameraState.value !== 'active' ||
+    (typeof document !== 'undefined' && document.hidden)
+  ) {
+    return;
+  }
+  const video = videoRef.value;
+  if (video === null || video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) {
     return;
   }
   try {
-    const frame = sampleVideoFrame(320);
-    if (frame === null) {
+    const scale = video.videoWidth > 320 ? 320 / video.videoWidth : 1;
+    const width = Math.max(3, Math.round(video.videoWidth * scale));
+    const height = Math.max(3, Math.round(video.videoHeight * scale));
+    const analysis = getReusableAnalysisCanvas(width, height);
+    if (analysis === null) {
       return;
     }
-    liveMetrics.value = evaluateCameraQuality(frame.imageData, { stride: 2 });
+    analysis.ctx.drawImage(video, 0, 0, width, height);
+    const imageData = analysis.ctx.getImageData(0, 0, width, height);
+    liveMetrics.value = evaluateCameraQuality(imageData, { stride: 2 });
   } catch {
     // Ignore transient frame read failures while video metadata settles.
   }
@@ -237,7 +279,7 @@ async function startCamera(): Promise<void> {
   ) {
     cameraState.value = 'unavailable';
     errorMessage.value = t.value.camera.unavailable;
-    statusAnnouncement.value = t.value.camera.unavailable;
+    statusAnnouncement.value = '';
     return;
   }
 
@@ -261,6 +303,7 @@ async function startCamera(): Promise<void> {
     }
 
     activeStream = stream;
+    hasActiveStream.value = true;
     const video = videoRef.value;
     if (video !== null) {
       video.srcObject = stream;
@@ -272,12 +315,19 @@ async function startCamera(): Promise<void> {
     }
 
     if (unmounted || seq !== streamSeq) {
-      stopCamera();
+      stopTracks(stream);
+      if (activeStream === stream) {
+        activeStream = null;
+        hasActiveStream.value = false;
+      }
+      if (video !== null && video.srcObject === stream) {
+        video.srcObject = null;
+      }
       return;
     }
 
     cameraState.value = 'active';
-    statusAnnouncement.value = 'Camera preview active.';
+    statusAnnouncement.value = t.value.camera.preview_active;
     clearAnalysisTimer();
     analysisTimer = setInterval(runLiveQualitySample, 600);
     runLiveQualitySample();
@@ -294,11 +344,11 @@ async function startCamera(): Promise<void> {
     if (isPermissionError) {
       cameraState.value = 'denied';
       errorMessage.value = t.value.camera.permission_denied;
-      statusAnnouncement.value = t.value.camera.permission_denied;
+      statusAnnouncement.value = '';
     } else {
       cameraState.value = 'unavailable';
       errorMessage.value = t.value.camera.unavailable;
-      statusAnnouncement.value = t.value.camera.unavailable;
+      statusAnnouncement.value = '';
     }
   }
 }
@@ -339,7 +389,7 @@ function canvasToBlob(canvas: HTMLCanvasElement): Promise<Blob | null> {
 }
 
 async function handleCapture(): Promise<void> {
-  if (isCapturing.value || cameraState.value !== 'active') {
+  if (isCapturing.value || cameraState.value !== 'active' || !hasActiveStream.value) {
     return;
   }
 
@@ -348,17 +398,65 @@ async function handleCapture(): Promise<void> {
   errorMessage.value = null;
   statusAnnouncement.value = t.value.camera.capturing;
 
+  let bestCanvas: HTMLCanvasElement | null = null;
+  let scratchCanvas: HTMLCanvasElement | null = null;
+
   try {
+    const video = videoRef.value;
+    if (video === null || typeof document === 'undefined') {
+      errorMessage.value = t.value.camera.unavailable;
+      statusAnnouncement.value = '';
+      return;
+    }
+
     const count = effectiveBurstFrames.value;
-    const sampled: Array<{ canvas: HTMLCanvasElement; imageData: ImageData }> = [];
+    let evaluatedCount = 0;
+    let bestIndex = 0;
+    let bestMetrics: CameraQualityMetrics | null = null;
+    let bestRankScore = -Infinity;
+    let bestGlare = Infinity;
 
     for (let i = 0; i < count; i += 1) {
       if (captureAborted || unmounted) {
         return;
       }
-      const frame = sampleVideoFrame(1920);
-      if (frame !== null) {
-        sampled.push(frame);
+      if (scratchCanvas === null) {
+        scratchCanvas = document.createElement('canvas');
+      }
+      const dims = drawVideoToCanvas(video, scratchCanvas, 1920);
+      if (dims !== null) {
+        const analysisScale = dims.width > 320 ? 320 / dims.width : 1;
+        const analysisWidth = Math.max(3, Math.round(dims.width * analysisScale));
+        const analysisHeight = Math.max(3, Math.round(dims.height * analysisScale));
+        const analysis = getReusableAnalysisCanvas(analysisWidth, analysisHeight);
+
+        if (analysis !== null) {
+          analysis.ctx.drawImage(scratchCanvas, 0, 0, analysisWidth, analysisHeight);
+          const imageData = analysis.ctx.getImageData(0, 0, analysisWidth, analysisHeight);
+          const metrics = evaluateCameraQuality(imageData, { stride: 2 });
+          const frameMetrics: CameraQualityMetrics = {
+            ...metrics,
+            width: dims.width,
+            height: dims.height,
+          };
+          const glareFactor = 1 - Math.min(0.6, frameMetrics.glare_ratio * 2);
+          const rankScore = frameMetrics.laplacian_variance * glareFactor;
+
+          if (
+            bestCanvas === null ||
+            rankScore > bestRankScore ||
+            (rankScore === bestRankScore && frameMetrics.glare_ratio < bestGlare)
+          ) {
+            const previousBest = bestCanvas;
+            bestCanvas = scratchCanvas;
+            scratchCanvas = previousBest;
+            bestIndex = evaluatedCount;
+            bestMetrics = frameMetrics;
+            bestRankScore = rankScore;
+            bestGlare = frameMetrics.glare_ratio;
+          }
+          evaluatedCount += 1;
+        }
       }
       if (i < count - 1) {
         await waitAbortable(80);
@@ -369,55 +467,49 @@ async function handleCapture(): Promise<void> {
       return;
     }
 
-    if (sampled.length === 0) {
+    if (evaluatedCount === 0 || bestCanvas === null || bestMetrics === null) {
       errorMessage.value = t.value.camera.unavailable;
-      statusAnnouncement.value = t.value.camera.unavailable;
+      statusAnnouncement.value = '';
       return;
     }
 
-    const selection = selectSharpestFrame(
-      sampled.map((entry) => entry.imageData),
-      { stride: 2 },
-    );
-    const chosenIndex = selection?.index ?? 0;
-    const chosenCanvas = sampled[chosenIndex]?.canvas ?? sampled[0]?.canvas;
-    if (chosenCanvas === undefined || selection === null) {
-      errorMessage.value = t.value.camera.unavailable;
-      return;
-    }
-
-    const blob = await canvasToBlob(chosenCanvas);
+    const blob = await canvasToBlob(bestCanvas);
     if (captureAborted || unmounted) {
       return;
     }
 
     if (blob === null) {
       errorMessage.value = t.value.camera.unavailable;
+      statusAnnouncement.value = '';
       return;
     }
 
     const qualityMeta: CameraCaptureQualityMeta = {
-      ...selection.metrics,
-      burst_frames_evaluated: sampled.length,
-      selected_frame_index: chosenIndex,
-      source: sampled.length > 1 ? 'camera_burst' : 'camera_single',
+      ...bestMetrics,
+      burst_frames_evaluated: evaluatedCount,
+      selected_frame_index: bestIndex,
+      source: evaluatedCount > 1 ? 'camera_burst' : 'camera_single',
     };
 
-    liveMetrics.value = selection.metrics;
+    liveMetrics.value = bestMetrics;
     statusAnnouncement.value = formatTranslation(t.value.camera.selected_frame, {
-      index: chosenIndex + 1,
-      total: sampled.length,
+      index: bestIndex + 1,
+      total: evaluatedCount,
     });
     stopCamera();
+    cameraState.value = 'captured';
     emit('captured', blob, qualityMeta);
   } finally {
+    releaseCanvas(scratchCanvas);
+    releaseCanvas(bestCanvas);
     isCapturing.value = false;
   }
 }
 
 function handleCancel(): void {
   stopCamera();
-  statusAnnouncement.value = 'Camera capture cancelled.';
+  cameraState.value = 'stopped';
+  statusAnnouncement.value = t.value.camera.cancelled;
   emit('cancel');
 }
 
@@ -451,12 +543,13 @@ async function evaluateFallbackFile(file: File): Promise<CameraCaptureQualityMet
   }
 
   let bitmap: ImageBitmap | null = null;
+  let canvas: HTMLCanvasElement | null = null;
   try {
     bitmap = await createImageBitmap(file);
     const scale = bitmap.width > 960 ? 960 / bitmap.width : 1;
     const width = Math.max(3, Math.round(bitmap.width * scale));
     const height = Math.max(3, Math.round(bitmap.height * scale));
-    const canvas = document.createElement('canvas');
+    canvas = document.createElement('canvas');
     canvas.width = width;
     canvas.height = height;
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
@@ -477,6 +570,7 @@ async function evaluateFallbackFile(file: File): Promise<CameraCaptureQualityMet
   } catch {
     return defaultMeta;
   } finally {
+    releaseCanvas(canvas);
     bitmap?.close();
   }
 }
@@ -494,11 +588,13 @@ async function onFallbackFileChange(event: Event): Promise<void> {
   }
 
   stopCamera();
+  const seq = ++fallbackSeq;
   const qualityMeta = await evaluateFallbackFile(file);
-  if (unmounted) {
+  if (unmounted || seq !== fallbackSeq) {
     return;
   }
-  statusAnnouncement.value = 'Photo selected.';
+  cameraState.value = 'captured';
+  statusAnnouncement.value = t.value.camera.photo_selected;
   emit('captured', file, qualityMeta);
 }
 
@@ -507,7 +603,7 @@ watch(
   (next) => {
     if (next !== activeFacingMode.value) {
       activeFacingMode.value = next;
-      if (cameraState.value === 'active') {
+      if (cameraState.value === 'active' || cameraState.value === 'starting') {
         void startCamera();
       }
     }
@@ -521,6 +617,9 @@ onMounted(() => {
 onBeforeUnmount(() => {
   unmounted = true;
   stopCamera();
+  releaseCanvas(liveAnalysisCanvas);
+  liveAnalysisCanvas = null;
+  liveAnalysisCtx = null;
 });
 </script>
 
@@ -528,6 +627,7 @@ onBeforeUnmount(() => {
   <section
     class="ocr-root ocr-panel ocr-camera-shell"
     :aria-labelledby="titleId"
+    @keydown.escape="handleCancel"
   >
     <header class="ocr-camera-header">
       <div class="ocr-camera-heading-group">
@@ -547,6 +647,15 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
+    <!-- Inline error alert while preview remains active -->
+    <div
+      v-if="errorMessage && cameraState === 'active'"
+      class="ocr-banner ocr-severity-error ocr-camera-inline-error"
+      role="alert"
+    >
+      {{ errorMessage }}
+    </div>
+
     <!-- Live viewport + quad guide overlay -->
     <div
       v-if="cameraState === 'active' || cameraState === 'starting'"
@@ -558,7 +667,7 @@ onBeforeUnmount(() => {
         autoplay
         playsinline
         muted
-        aria-label="Live camera preview"
+        :aria-label="t.camera.preview_label"
       />
 
       <!-- Document quad framing guide -->
@@ -590,20 +699,56 @@ onBeforeUnmount(() => {
 
     <!-- Fallback when camera unavailable or denied -->
     <div
-      v-else
+      v-else-if="cameraState === 'unavailable' || cameraState === 'denied'"
       class="ocr-banner ocr-severity-warning ocr-camera-fallback"
       role="alert"
     >
       <p class="ocr-camera-fallback-text">
         {{ errorMessage ?? t.camera.unavailable }}
       </p>
-      <button
-        type="button"
-        class="ocr-btn ocr-btn-primary ocr-camera-btn ocr-focus-ring"
-        @click="openFallbackPicker"
-      >
-        {{ t.camera.fallback_upload }}
-      </button>
+      <div class="ocr-camera-fallback-actions">
+        <button
+          type="button"
+          class="ocr-btn ocr-btn-primary ocr-camera-btn ocr-focus-ring"
+          @click="openFallbackPicker"
+        >
+          {{ t.camera.fallback_upload }}
+        </button>
+        <button
+          type="button"
+          class="ocr-btn ocr-camera-btn ocr-focus-ring"
+          @click="startCamera"
+        >
+          {{ t.camera.retry_camera }}
+        </button>
+      </div>
+    </div>
+
+    <!-- Idle state after capture or manual stop -->
+    <div
+      v-else
+      class="ocr-banner ocr-banner-info ocr-camera-fallback"
+      role="status"
+    >
+      <p class="ocr-camera-fallback-text">
+        {{ cameraState === 'captured' ? t.camera.photo_selected : t.camera.cancelled }}
+      </p>
+      <div class="ocr-camera-fallback-actions">
+        <button
+          type="button"
+          class="ocr-btn ocr-camera-btn ocr-focus-ring"
+          @click="startCamera"
+        >
+          {{ t.camera.retry_camera }}
+        </button>
+        <button
+          type="button"
+          class="ocr-btn ocr-camera-btn ocr-focus-ring"
+          @click="openFallbackPicker"
+        >
+          {{ t.camera.fallback_upload }}
+        </button>
+      </div>
     </div>
 
     <!-- Hidden file input fallback -->
@@ -624,7 +769,7 @@ onBeforeUnmount(() => {
       <button
         type="button"
         class="ocr-btn ocr-btn-primary ocr-camera-btn ocr-focus-ring"
-        :disabled="cameraState !== 'active' || isCapturing"
+        :disabled="cameraState !== 'active' || !hasActiveStream || isCapturing"
         :aria-busy="isCapturing ? 'true' : undefined"
         @click="handleCapture"
       >
@@ -789,6 +934,18 @@ onBeforeUnmount(() => {
 }
 
 .ocr-camera-fallback-text {
+  margin: 0;
+  font-size: 0.875rem;
+}
+
+.ocr-camera-fallback-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.ocr-camera-inline-error {
   margin: 0;
   font-size: 0.875rem;
 }

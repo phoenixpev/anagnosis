@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, shallowRef, useId, useSlots } from 'vue';
+import { computed, ref, shallowRef, useId, useSlots, watch } from 'vue';
 import type { ExecutionTrace, PipelineStageSnapshot } from '../types';
 import { formatTranslation, resolveTranslations } from '../utils/i18n';
 import type { PartialOcrTranslations } from '../utils/i18n';
@@ -25,7 +25,15 @@ const announcement = shallowRef<string>('');
 const t = computed(() => resolveTranslations(translations));
 
 const hasDebugSlot = computed<boolean>(() => Boolean(slots['debug']));
-const isVisible = computed<boolean>(() => (debugEnabled === true || hasDebugSlot.value) && Boolean(trace));
+const isVisible = computed<boolean>(() => debugEnabled === true && Boolean(trace));
+
+watch(
+  () => trace,
+  () => {
+    expandedStages.value = [];
+    announcement.value = '';
+  },
+);
 
 interface WaterfallRow {
   key: string;
@@ -87,14 +95,14 @@ function resolveStatusClass(status: WaterfallRow['status']): string {
 function resolveStatusLabel(status: WaterfallRow['status']): string {
   switch (status) {
     case 'cached':
-      return 'Cached';
+      return t.value.inspector.status_cached;
     case 'skipped':
-      return 'Skipped';
+      return t.value.inspector.status_skipped;
     case 'failed':
-      return 'Failed';
+      return t.value.inspector.status_failed;
     case 'completed':
     default:
-      return 'Completed';
+      return t.value.inspector.status_completed;
   }
 }
 
@@ -182,7 +190,7 @@ const preparedSnapshots = computed<PreparedSnapshot[]>(() =>
         : [];
 
     return {
-      key: snap.stage,
+      key: `${snap.stage}-${index}`,
       title: label,
       durationText: formatDuration(sanitizeDuration(snap.duration_ms)),
       status,
@@ -203,10 +211,10 @@ function isSnapshotExpanded(stageKey: string): boolean {
 function toggleSnapshot(stageKey: string, title: string): void {
   if (isSnapshotExpanded(stageKey)) {
     expandedStages.value = expandedStages.value.filter((entry) => entry !== stageKey);
-    announcement.value = `Collapsed snapshot ${title}.`;
+    announcement.value = formatTranslation(t.value.inspector.snapshot_collapsed, { stage: title });
   } else {
     expandedStages.value = [...expandedStages.value, stageKey];
-    announcement.value = `Expanded snapshot ${title}.`;
+    announcement.value = formatTranslation(t.value.inspector.snapshot_expanded, { stage: title });
   }
 }
 </script>
@@ -324,10 +332,10 @@ function toggleSnapshot(stageKey: string, title: string): void {
               type="button"
               class="ocr-btn ocr-btn-sm ocr-focus-ring"
               :aria-expanded="isSnapshotExpanded(snap.key)"
-              :aria-controls="snap.panelId"
+              :aria-controls="isSnapshotExpanded(snap.key) ? snap.panelId : undefined"
               @click="toggleSnapshot(snap.key, snap.title)"
             >
-              {{ isSnapshotExpanded(snap.key) ? t.inspector.snapshot_hide : t.inspector.snapshot_toggle }}
+              {{ isSnapshotExpanded(snap.key) ? t.inspector.snapshot_hide : t.inspector.snapshot_toggle }}<span class="ocr-sr-only"> — {{ snap.title }}</span>
             </button>
           </div>
 

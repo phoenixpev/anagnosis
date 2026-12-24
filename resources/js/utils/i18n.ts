@@ -202,6 +202,15 @@ export const DEFAULT_OCR_TRANSLATIONS: ResolvedOcrTranslations = {
     compare_tokens: ':in in / :out out tokens',
     compare_stripped: 'Stripped: :fields',
     compare_apply: 'Apply',
+    compare_review_consent_retry: 'Review consent & retry',
+    compare_max_providers: 'Select up to :max providers to compare.',
+    compare_action_label: 'Compare action',
+    compare_action_none: 'Use prompt',
+    compare_closed: 'Provider comparison closed.',
+    compare_applied: 'Applied comparison result.',
+    compare_no_results: 'Comparison returned no results.',
+    compare_completed_one: 'Comparison completed for :count provider.',
+    compare_completed_many: 'Comparison completed for :count providers.',
   },
   viewer: {
     line_strips: 'Line strips',
@@ -239,6 +248,11 @@ export const DEFAULT_OCR_TRANSLATIONS: ResolvedOcrTranslations = {
     metrics_sharpness: 'Sharpness: :value',
     metrics_glare: 'Glare: :percent%',
     selected_frame: 'Selected frame :index of :total',
+    retry_camera: 'Retry camera',
+    preview_active: 'Camera preview active.',
+    preview_label: 'Live camera preview',
+    cancelled: 'Camera capture cancelled.',
+    photo_selected: 'Photo selected.',
   },
   inspector: {
     title: 'Pipeline Inspector',
@@ -257,6 +271,12 @@ export const DEFAULT_OCR_TRANSLATIONS: ResolvedOcrTranslations = {
     snapshot_toggle: 'Show details',
     snapshot_hide: 'Hide details',
     snapshot_preview_alt: 'Preview snapshot for :stage',
+    status_cached: 'Cached',
+    status_skipped: 'Skipped',
+    status_failed: 'Failed',
+    status_completed: 'Completed',
+    snapshot_collapsed: 'Collapsed snapshot :stage.',
+    snapshot_expanded: 'Expanded snapshot :stage.',
   },
   voice: {
     play: 'Read aloud',
@@ -268,11 +288,17 @@ export const DEFAULT_OCR_TRANSLATIONS: ResolvedOcrTranslations = {
     speaking: 'Reading aloud',
     paused: 'Paused',
     idle: 'Stopped',
+    pause_error: 'Unable to pause speech synthesis.',
+    resume_error: 'Unable to resume speech synthesis.',
+    start_error: 'Unable to start speech synthesis.',
+    synthesis_error: 'Speech synthesis error: :code.',
   },
   capture: {
     qr_handoff: 'Scan from mobile',
     zero_server_image: 'Zero-server-image mode',
     zero_server_image_hint: 'Keep source images on this device and avoid server image storage.',
+    zero_server_image_browser_notice:
+      'Zero-server-image mode routes scans through on-device Browser WASM so raw images never leave your browser.',
   },
 };
 
