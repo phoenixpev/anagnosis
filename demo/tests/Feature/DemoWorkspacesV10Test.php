@@ -119,8 +119,18 @@ it('loads both seeded templates in /vault and auto-matches utility-bill and acme
             ->assertJsonPath('result.template_match.applied_template_name', 'Acme Standard Invoice')
             ->assertJsonPath('result.extracted_fields.invoice_number', 'INV-2026-002');
 
-        expect((float) $tiltedResponse->json('result.template_match.shift.dx'))->toBeGreaterThan(0.01);
-        expect((float) $tiltedResponse->json('result.template_match.shift.dy'))->toBeGreaterThan(0.01);
+        // Rotated cm matrix (1.6 deg around PDF origin + tx=16, ty=-12) shifts the rendered header left at y=768pt.
+        $dx = (float) $tiltedResponse->json('result.template_match.shift.dx');
+        $dy = (float) $tiltedResponse->json('result.template_match.shift.dy');
+        $sx = (float) $tiltedResponse->json('result.template_match.shift.sx');
+        $sy = (float) $tiltedResponse->json('result.template_match.shift.sy');
+
+        expect(abs($dx))->toBeGreaterThan(0.001);
+        expect(abs($dy))->toBeGreaterThan(0.001);
+        expect($dx)->toBeLessThan(0.0)->toBeGreaterThan(-0.02);
+        expect($dy)->toBeLessThan(0.0)->toBeGreaterThan(-0.02);
+        expect($sx)->toBeGreaterThan(0.95)->toBeLessThan(1.05);
+        expect($sy)->toBeGreaterThan(1.0)->toBeLessThan(1.2);
     } finally {
         @unlink((string) $acme2Upload->getRealPath());
     }

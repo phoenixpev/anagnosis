@@ -125,7 +125,18 @@ it('renders /playground and returns decision, shift, and per-candidate score bre
         ->assertJsonPath('decision', 'auto_applied');
 
     expect((int) $response->json('candidate_count'))->toBeGreaterThanOrEqual(1);
-    expect((float) $response->json('shift.dx'))->toBeGreaterThan(0.01);
+    // Rotated cm matrix (1.6 deg around PDF origin + tx=16, ty=-12) shifts the rendered header left at y=768pt.
+    $dx = (float) $response->json('shift.dx');
+    $dy = (float) $response->json('shift.dy');
+    $sx = (float) $response->json('shift.sx');
+    $sy = (float) $response->json('shift.sy');
+
+    expect(abs($dx))->toBeGreaterThan(0.001);
+    expect(abs($dy))->toBeGreaterThan(0.001);
+    expect($dx)->toBeLessThan(0.0)->toBeGreaterThan(-0.02);
+    expect($dy)->toBeLessThan(0.0)->toBeGreaterThan(-0.02);
+    expect($sx)->toBeGreaterThan(0.95)->toBeLessThan(1.05);
+    expect($sy)->toBeGreaterThan(1.0)->toBeLessThan(1.2);
 
     // Unknown sample fails closed with 404.
     $this->postJson('/demo/playground/debug-match', [
