@@ -14,6 +14,7 @@ import {
   useOcr,
 } from '@phoenixpev/anagnosis'
 import type {
+  AutoFlattenMethod,
   BoundingBox,
   OcrLine,
   OcrPageResult,
@@ -43,6 +44,7 @@ defineOptions({ layout: DemoLayout })
 
 type WorkflowStep = 'upload' | 'edit' | 'preview'
 type DocKind = 'invoice' | 'receipt'
+type DewarpMethod = AutoFlattenMethod | 'perspective'
 
 interface LineItemDraft {
   id: string
@@ -107,6 +109,9 @@ interface PreprocessPreviewApiResponse {
   before_score?: number | null
   after_score?: number | null
   confidence_delta?: number | null
+  width_px?: number | null
+  height_px?: number | null
+  applied_stages?: readonly string[]
 }
 
 const DEWARP_CORNER_LABELS: readonly [string, string, string, string] = [
@@ -264,6 +269,9 @@ const isPerspectiveMode = shallowRef(false)
 const isRescanningDewarped = shallowRef(false)
 const dewarpQuad = shallowRef<QuadPoints>(defaultQuadForRect(1, 1))
 const comparePercent = shallowRef(50)
+const dewarpMethod = shallowRef<DewarpMethod | null>(null)
+const dewarpedImageSize = shallowRef<{ width: number; height: number } | null>(null)
+const hasRescannedDewarped = shallowRef(false)
 const dewarpNotice = shallowRef<string | null>(null)
 const dewarpError = shallowRef<string | null>(null)
 const dewarpedPreviewUrlsByPage = shallowRef<Record<string, string>>({})
@@ -384,6 +392,24 @@ const activePreviewUrl = computed<string | null>(
   () => activeDewarpedUrl.value ?? basePreviewUrl.value,
 )
 
+const isCroppedFlatbedDewarp = computed(
+  () => dewarpMethod.value === 'coons_patch' || dewarpMethod.value === 'both',
+)
+
+const shouldHidePreFlattenOverlays = computed(() => {
+  if (
+    !activePageIsDewarped.value ||
+    !isCroppedFlatbedDewarp.value ||
+    hasRescannedDewarped.value
+  ) {
+    return false
+  }
+  if (step.value === 'preview') {
+    return true
+  }
+  return comparePercent.value >= 95
+})
+
 const showDewarpCompare = computed(
   () =>
     step.value === 'edit' &&
@@ -400,12 +426,25 @@ const dewarpPolygonSvg = computed(() =>
     .join(' '),
 )
 
+const useNeutralFlatbedCanvas = computed(
+  () => activePageIsDewarped.value && isCroppedFlatbedDewarp.value && !isPerspectiveMode.value,
+)
+
 const dewarpAfterClipStyle = computed<Record<string, string>>(() => ({
-  objectFit: 'fill',
+  objectFit: isCroppedFlatbedDewarp.value ? 'contain' : 'fill',
   clipPath: `inset(0 ${100 - clamp(comparePercent.value, 0, 100)}% 0 0)`,
 }))
 
 const frameAspectRatio = computed(() => {
+  const dewarpedNat = dewarpedImageSize.value
+  const showFlatbedAspect =
+    activePageIsDewarped.value &&
+    isCroppedFlatbedDewarp.value &&
+    !isPerspectiveMode.value &&
+    (step.value === 'preview' || comparePercent.value >= 95)
+  if (showFlatbedAspect && dewarpedNat !== null && dewarpedNat.width > 0 && dewarpedNat.height > 0) {
+    return `${dewarpedNat.width} / ${dewarpedNat.height}`
+  }
   const nat = naturalImageSize.value
   if (nat !== null && nat.width > 0 && nat.height > 0) {
     return `${nat.width} / ${nat.height}`
@@ -498,6 +537,10 @@ const visibleFieldOverlays = computed(() => {
   }
   return entries
 })
+
+const displayedFieldOverlays = computed(() =>
+  shouldHidePreFlattenOverlays.value ? [] : visibleFieldOverlays.value,
+)
 
 const activeSelectionBox = computed<BoundingBox | null>(() => {
   if (isPointerDragging.value && dragBox.value !== null) {
@@ -1160,6 +1203,9 @@ function resetDewarpState(clearPreviews = true): void {
   isPerspectiveMode.value = false
   dewarpQuad.value = defaultQuadForRect(1, 1)
   comparePercent.value = 50
+  dewarpMethod.value = null
+  dewarpedImageSize.value = null
+  hasRescannedDewarped.value = false
   dewarpNotice.value = null
   dewarpError.value = null
   if (clearPreviews) {
@@ -1559,7 +1605,25 @@ function handlePreviewImageLoad(event: Event): void {
     return
   }
   if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-    naturalImageSize.value = {
+    const size = {
+      width: img.naturalWidth,
+      height: img.naturalHeight,
+    }
+    if (activePageIsDewarped.value && !showDewarpCompare.value && !isPerspectiveMode.value) {
+      dewarpedImageSize.value = size
+    } else {
+      naturalImageSize.value = size
+    }
+  }
+}
+
+function handleDewarpedImageLoad(event: Event): void {
+  const img = event.currentTarget
+  if (!(img instanceof HTMLImageElement)) {
+    return
+  }
+  if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+    dewarpedImageSize.value = {
       width: img.naturalWidth,
       height: img.naturalHeight,
     }
@@ -1572,6 +1636,9 @@ function changePage(delta: number): void {
     cancelPendingDewarpOperations()
     isPerspectiveMode.value = false
     dewarpQuad.value = defaultQuadForRect(1, 1)
+    dewarpMethod.value = null
+    dewarpedImageSize.value = null
+    hasRescannedDewarped.value = false
     dewarpNotice.value = null
     dewarpError.value = null
     activePage.value = next
@@ -1763,7 +1830,7 @@ function toggleDewarpMode(): void {
   dewarpError.value = null
   isDewarpMode.value = true
   statusAnnouncement.value =
-    'Dewarp tools opened. Auto-flatten curved book lines or adjust 4-corner perspective handles. Press Escape to close.'
+    'Dewarp tools opened. Auto-flatten sheet boundaries and curved lines, or adjust 4-corner perspective handles. Press Escape to close.'
 }
 
 function closeDewarpMode(restoreFocus: boolean): void {
@@ -1920,15 +1987,15 @@ function setDewarpedPageUrl(pageKey: string, nextUrl: string, blob: Blob | null)
 async function applyClientDewarp(
   sourceUrl: string,
   pageKey: string,
-  mode: 'auto_book' | 'perspective',
+  mode: 'auto_flatten' | 'perspective',
   quad: QuadPoints,
   seq: number,
   signal: AbortSignal,
 ): Promise<void> {
   const result = await dewarpImageFromUrl(
     sourceUrl,
-    mode === 'auto_book'
-      ? { mode: 'auto_book', maxSide: 1600, mimeType: 'image/jpeg', quality: 0.9 }
+    mode === 'auto_flatten'
+      ? { mode: 'auto_flatten', maxSide: 1600, mimeType: 'image/jpeg', quality: 0.9 }
       : { mode: 'perspective', quad, maxSide: 1600, mimeType: 'image/jpeg', quality: 0.9 },
   )
 
@@ -1938,21 +2005,37 @@ async function applyClientDewarp(
   }
 
   setDewarpedPageUrl(pageKey, result.previewUrl, result.blob)
-  comparePercent.value = 50
+  dewarpedImageSize.value =
+    result.width > 0 && result.height > 0 ? { width: result.width, height: result.height } : null
+  hasRescannedDewarped.value = false
   isPerspectiveMode.value = false
   stopCornerPointerTracking()
 
-  if (mode === 'auto_book' && 'applied' in result) {
-    dewarpNotice.value = result.applied
-      ? `Book-curve dewarp applied (max shift ${Math.round(result.maxShiftPx)} px).`
-      : 'Page appears flat — no curve shift needed.'
+  if (mode === 'auto_flatten' && 'method' in result) {
+    dewarpMethod.value = result.method
+    if (result.method === 'coons_patch') {
+      comparePercent.value = 100
+      dewarpNotice.value =
+        'Auto-flattened sheet boundaries (Coons patch) — cropped desk and straightened curved edges.'
+    } else if (result.method === 'both') {
+      comparePercent.value = 100
+      dewarpNotice.value = 'Auto-flattened sheet boundaries + curve refinement.'
+    } else if (result.method === 'book_curve') {
+      comparePercent.value = 50
+      dewarpNotice.value = `Book-curve dewarp applied (max shift ${Math.round(result.maxShiftPx)} px).`
+    } else {
+      comparePercent.value = 50
+      dewarpNotice.value = 'Page appears flat — no flatten needed.'
+    }
   } else {
+    dewarpMethod.value = 'perspective'
+    comparePercent.value = 50
     dewarpNotice.value = '4-corner perspective dewarp applied.'
   }
   statusAnnouncement.value = dewarpNotice.value
 }
 
-async function runDewarp(mode: 'auto_book' | 'perspective'): Promise<void> {
+async function runDewarp(mode: 'auto_flatten' | 'perspective'): Promise<void> {
   const scan = activeScan.value
   const sourceUrl = basePreviewUrl.value
   if (scan === null || sourceUrl === null || isDewarping.value) {
@@ -1962,7 +2045,7 @@ async function runDewarp(mode: 'auto_book' | 'perspective'): Promise<void> {
   const pageNumber = activePage.value
   const pageKey = String(pageNumber)
   const requestScanId = scan.scan_id
-  const profile: OcrProfile = mode === 'auto_book' ? 'book_page' : 'mobile_photo'
+  const profile: OcrProfile = mode === 'auto_flatten' ? 'book_page' : 'mobile_photo'
   const quadSnapshot = cloneQuad(dewarpQuad.value)
 
   dewarpSeq += 1
@@ -1974,7 +2057,7 @@ async function runDewarp(mode: 'auto_book' | 'perspective'): Promise<void> {
   isDewarping.value = true
   dewarpError.value = null
   dewarpNotice.value =
-    mode === 'auto_book' ? 'Flattening curved lines...' : 'Applying perspective warp...'
+    mode === 'auto_flatten' ? 'Auto-flattening document...' : 'Applying perspective warp...'
   statusAnnouncement.value = dewarpNotice.value
 
   const isClientDewarpSample =
@@ -2021,13 +2104,43 @@ async function runDewarp(mode: 'auto_book' | 'perspective'): Promise<void> {
 
     if (typeof data.after_preview_url === 'string' && data.after_preview_url.length > 0) {
       setDewarpedPageUrl(pageKey, data.after_preview_url, null)
-      comparePercent.value = 50
+      const nextWidth = typeof data.width_px === 'number' && data.width_px > 0 ? data.width_px : null
+      const nextHeight =
+        typeof data.height_px === 'number' && data.height_px > 0 ? data.height_px : null
+      dewarpedImageSize.value =
+        nextWidth !== null && nextHeight !== null ? { width: nextWidth, height: nextHeight } : null
+      hasRescannedDewarped.value = false
       isPerspectiveMode.value = false
       stopCornerPointerTracking()
-      dewarpNotice.value =
-        mode === 'auto_book'
-          ? 'Book-curve dewarp applied via server pipeline.'
-          : '4-corner perspective dewarp applied via server pipeline.'
+
+      if (mode === 'auto_flatten') {
+        const appliedStages = Array.isArray(data.applied_stages) ? data.applied_stages : []
+        const hasAutoFlatten = appliedStages.includes('auto_flatten')
+        const orig = naturalImageSize.value
+        const aspectChanged =
+          orig !== null &&
+          nextWidth !== null &&
+          nextHeight !== null &&
+          orig.width > 0 &&
+          orig.height > 0 &&
+          Math.abs(nextWidth / nextHeight / (orig.width / orig.height) - 1) > 0.03
+        if (hasAutoFlatten && aspectChanged) {
+          dewarpMethod.value = 'coons_patch'
+          comparePercent.value = 100
+          dewarpNotice.value =
+            'Auto-flattened sheet boundaries (Coons patch) — cropped desk and straightened curved edges.'
+        } else {
+          dewarpMethod.value = 'book_curve'
+          comparePercent.value = 50
+          dewarpNotice.value = hasAutoFlatten
+            ? 'Auto-flatten pipeline applied (sheet + book-curve stages) via server.'
+            : 'Book-curve dewarp applied via server pipeline.'
+        }
+      } else {
+        dewarpMethod.value = 'perspective'
+        comparePercent.value = 50
+        dewarpNotice.value = '4-corner perspective dewarp applied via server pipeline.'
+      }
       statusAnnouncement.value = dewarpNotice.value
       return
     }
@@ -2094,6 +2207,9 @@ function revertDewarp(): void {
 
   isPerspectiveMode.value = false
   comparePercent.value = 50
+  dewarpMethod.value = null
+  dewarpedImageSize.value = null
+  hasRescannedDewarped.value = false
   dewarpError.value = null
   dewarpNotice.value = 'Reverted to original page image.'
   statusAnnouncement.value = dewarpNotice.value
@@ -2173,6 +2289,7 @@ async function rescanDewarped(): Promise<void> {
     if (isBookSampleActive.value) {
       isRawTextOpen.value = true
     }
+    hasRescannedDewarped.value = true
 
     const wordCount = result.text.trim().length > 0 ? result.text.trim().split(/\s+/).length : 0
     dewarpNotice.value = `Re-scanned dewarped image (${wordCount} word${wordCount === 1 ? '' : 's'} extracted).`
@@ -3334,7 +3451,7 @@ onBeforeUnmount(() => {
           role="note"
           class="rounded-xl border border-teal-300 bg-teal-50/90 px-4 py-3 text-xs font-medium text-teal-950 dark:border-teal-600/60 dark:bg-teal-950/50 dark:text-teal-100"
         >
-          Extreme perspective + wave sample loaded — click <strong>Dewarp</strong> to try Auto-flatten or drag the 4-corner perspective handles onto the receipt corners.
+          Extreme perspective + wave sample loaded — click <strong>Dewarp</strong> → <strong>Auto-flatten</strong> to remove the desk, skew, and wave curl automatically.
         </div>
 
         <div class="grid grid-cols-1 items-start gap-6 xl:grid-cols-12">
@@ -3411,7 +3528,7 @@ onBeforeUnmount(() => {
               Drag corner handles 1–4 or use arrow keys (Shift for 5%), then apply perspective. Press Escape to exit.
             </template>
             <template v-else-if="isDewarpMode">
-              Flatten curved book lines automatically or adjust 4-corner perspective handles. Press Escape to close.
+              Auto-flatten sheet boundaries and curved lines, or adjust 4-corner perspective handles. Press Escape to close.
             </template>
             <template v-else-if="isDrawMode">
               Drag on the document to read text inside a box. Press Escape to exit drawing mode.
@@ -3433,9 +3550,9 @@ onBeforeUnmount(() => {
                 type="button"
                 :disabled="isDewarping || isRescanningDewarped || basePreviewUrl === null"
                 class="ocr-focus-ring inline-flex min-h-[30px] items-center rounded-md bg-teal-700 px-2.5 py-1 text-xs font-semibold text-white transition-colors hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-55 dark:bg-teal-400 dark:text-slate-950 dark:hover:bg-teal-300"
-                @click="runDewarp('auto_book')"
+                @click="runDewarp('auto_flatten')"
               >
-                {{ isDewarping ? 'Dewarping...' : 'Auto-flatten (book curve)' }}
+                {{ isDewarping ? 'Dewarping...' : 'Auto-flatten' }}
               </button>
 
               <button
@@ -3553,8 +3670,11 @@ onBeforeUnmount(() => {
             <div
               v-if="activePreviewUrl !== null"
               ref="previewFrame"
-              class="relative mx-auto w-full select-none overflow-hidden rounded bg-white shadow-sm"
-              :class="isDrawMode && !isDewarpMode ? 'cursor-crosshair touch-none' : ''"
+              class="relative mx-auto w-full select-none overflow-hidden rounded shadow-sm"
+              :class="[
+                isDrawMode && !isDewarpMode ? 'cursor-crosshair touch-none' : '',
+                useNeutralFlatbedCanvas ? 'bg-slate-200/70 dark:bg-slate-800/80' : 'bg-white',
+              ]"
               :style="{ aspectRatio: frameAspectRatio }"
               @pointerdown="handlePreviewPointerDown"
               @pointermove="handlePreviewPointerMove"
@@ -3566,7 +3686,7 @@ onBeforeUnmount(() => {
                 :alt="`Page ${activePage} preview of ${activeFilename || 'document'}`"
                 draggable="false"
                 class="block h-full w-full select-none"
-                style="object-fit: fill"
+                :style="{ objectFit: useNeutralFlatbedCanvas ? 'contain' : 'fill' }"
                 @load="handlePreviewImageLoad"
               />
 
@@ -3579,8 +3699,10 @@ onBeforeUnmount(() => {
                   class="pointer-events-none absolute inset-0 block h-full w-full select-none"
                   :style="dewarpAfterClipStyle"
                   aria-hidden="true"
+                  @load="handleDewarpedImageLoad"
                 />
                 <div
+                  v-if="comparePercent > 0 && comparePercent < 100"
                   class="pointer-events-none absolute inset-y-0 z-20 w-0.5 bg-teal-600 shadow"
                   :style="{ left: `${comparePercent}%` }"
                   aria-hidden="true"
@@ -3608,7 +3730,7 @@ onBeforeUnmount(() => {
                 aria-hidden="true"
               >
                 <div
-                  v-for="overlay in visibleFieldOverlays"
+                  v-for="overlay in displayedFieldOverlays"
                   :key="overlay.key"
                   class="absolute rounded-[2px] border transition-colors"
                   :class="
@@ -4193,7 +4315,8 @@ onBeforeUnmount(() => {
           <div class="max-h-[72vh] overflow-auto rounded-lg border border-(--demo-border) bg-slate-100 p-2 dark:bg-slate-900">
             <div
               v-if="activePreviewUrl !== null"
-              class="relative mx-auto w-full overflow-hidden rounded bg-white shadow-sm"
+              class="relative mx-auto w-full overflow-hidden rounded shadow-sm"
+              :class="useNeutralFlatbedCanvas ? 'bg-slate-200/70 dark:bg-slate-800/80' : 'bg-white'"
               :style="{ aspectRatio: frameAspectRatio }"
             >
               <img
@@ -4201,12 +4324,12 @@ onBeforeUnmount(() => {
                 :alt="`Source page ${activePage} of ${activeFilename || 'document'}`"
                 draggable="false"
                 class="block h-full w-full select-none"
-                style="object-fit: fill"
+                :style="{ objectFit: useNeutralFlatbedCanvas ? 'contain' : 'fill' }"
                 @load="handlePreviewImageLoad"
               />
               <div class="pointer-events-none absolute inset-0" aria-hidden="true">
                 <div
-                  v-for="overlay in visibleFieldOverlays"
+                  v-for="overlay in displayedFieldOverlays"
                   :key="overlay.key"
                   class="absolute rounded-[2px] border transition-colors"
                   :class="
