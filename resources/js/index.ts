@@ -216,6 +216,8 @@ export type { FlattenRedactionOptions, RedactionImageSource } from './utils/canv
 
 export {
   autoDewarpBookPage,
+  autoFlattenDocument,
+  detectDocumentSheet,
   dewarpImageFromUrl,
   estimateBookCurvatureField,
   isIdentityQuad,
@@ -224,9 +226,13 @@ export {
 export type {
   AutoDewarpOptions,
   AutoDewarpResult,
+  AutoFlattenMethod,
+  AutoFlattenOptions,
+  AutoFlattenResult,
   BookCurvatureBand,
   BookCurvatureField,
   BookCurvatureFieldOptions,
+  CoonsSheet,
   DewarpFromUrlOptions,
   DewarpFromUrlResult,
   PerspectiveWarpOptions,

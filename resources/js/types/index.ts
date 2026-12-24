@@ -1434,6 +1434,7 @@ export interface OcrTranslations {
     reocr_cancel_drawing?: string;
     reocr_clear_box?: string;
     dewarp_toggle?: string;
+    dewarp_auto_flatten?: string;
     dewarp_auto_book?: string;
     dewarp_perspective?: string;
     dewarp_apply?: string;
