@@ -95,6 +95,7 @@ export function createDraftStore(options: IndexedDbDraftStoreOptions = {}): Draf
   let usingFallback = !isIndexedDbAvailable();
   let dbInstance: IDBDatabase | null = null;
   let openPromise: Promise<IDBDatabase | null> | null = null;
+  let closed = false;
 
   const pruneMemory = (): void => {
     for (const [key, entry] of memoryFallback.entries()) {
@@ -119,8 +120,36 @@ export function createDraftStore(options: IndexedDbDraftStoreOptions = {}): Draf
     }
   };
 
+  const pruneStoreInTx = (store: IDBObjectStore): void => {
+    if (!store.indexNames.contains('updated_at')) {
+      return;
+    }
+
+    const index = store.index('updated_at');
+    const cursorReq = index.openCursor(null, 'prev');
+    let kept = 0;
+
+    cursorReq.onsuccess = () => {
+      const cursor = cursorReq.result;
+      if (cursor === null) {
+        return;
+      }
+
+      const raw: unknown = cursor.value;
+      if (!isEnvelope(raw) || isExpired(raw.updated_at, ttlMs)) {
+        cursor.delete();
+      } else if (kept >= maxEntries) {
+        cursor.delete();
+      } else {
+        kept += 1;
+      }
+
+      cursor.continue();
+    };
+  };
+
   const openDb = (): Promise<IDBDatabase | null> => {
-    if (usingFallback) {
+    if (usingFallback || closed) {
       return Promise.resolve(null);
     }
 
@@ -153,6 +182,12 @@ export function createDraftStore(options: IndexedDbDraftStoreOptions = {}): Draf
 
       request.onsuccess = () => {
         const db = request.result;
+        if (closed) {
+          db.close();
+          openPromise = null;
+          resolve(null);
+          return;
+        }
         db.onversionchange = () => {
           db.close();
           if (dbInstance === db) {
@@ -165,13 +200,17 @@ export function createDraftStore(options: IndexedDbDraftStoreOptions = {}): Draf
       };
 
       request.onerror = () => {
-        usingFallback = true;
+        if (!closed) {
+          usingFallback = true;
+        }
         openPromise = null;
         resolve(null);
       };
 
       request.onblocked = () => {
-        usingFallback = true;
+        if (!closed) {
+          usingFallback = true;
+        }
         openPromise = null;
         resolve(null);
       };
@@ -250,6 +289,7 @@ export function createDraftStore(options: IndexedDbDraftStoreOptions = {}): Draf
         const tx = db.transaction(storeName, 'readwrite');
         const store = tx.objectStore(storeName);
         store.put(envelope);
+        pruneStoreInTx(store);
 
         tx.oncomplete = () => {
           memoryFallback.set(key, envelope);
@@ -327,19 +367,27 @@ export function createDraftStore(options: IndexedDbDraftStoreOptions = {}): Draf
       try {
         const tx = db.transaction(storeName, 'readonly');
         const store = tx.objectStore(storeName);
-        const req = store.getAllKeys();
+        const req = store.getAll();
 
         req.onsuccess = () => {
-          const keys = (req.result ?? []).filter((k): k is string => typeof k === 'string');
+          const rawItems: unknown[] = Array.isArray(req.result) ? req.result : [];
+          const keys: string[] = [];
+          for (const item of rawItems) {
+            if (isEnvelope(item) && !isExpired(item.updated_at, ttlMs)) {
+              keys.push(item.key);
+            }
+          }
           resolve(filter(keys));
         };
 
         req.onerror = () => {
           usingFallback = true;
+          pruneMemory();
           resolve(filter(Array.from(memoryFallback.keys())));
         };
       } catch {
         usingFallback = true;
+        pruneMemory();
         resolve(filter(Array.from(memoryFallback.keys())));
       }
     });
@@ -376,6 +424,7 @@ export function createDraftStore(options: IndexedDbDraftStoreOptions = {}): Draf
   };
 
   const close = (): void => {
+    closed = true;
     if (dbInstance !== null) {
       dbInstance.close();
       dbInstance = null;
