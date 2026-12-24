@@ -11,9 +11,12 @@ use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
+use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\URL;
 use Inertia\Inertia;
 use Inertia\Response;
+use Phoenixpev\Anagnosis\Contracts\WorkspaceStore;
 
 class DemoRecordsController extends Controller
 {
@@ -79,6 +82,8 @@ class DemoRecordsController extends Controller
         $address = $invoice->relationLoaded('address') ? $invoice->address : null;
         $items = $invoice->relationLoaded('items') ? $invoice->items : null;
         $tags = $invoice->relationLoaded('tags') ? $invoice->tags : null;
+        $sourceScanId = self::extractSourceScanId($invoice->ocr_provenance);
+        $previewUrl = $sourceScanId !== null ? self::resolvePreviewUrl($sourceScanId, $invoice->ocr_provenance) : null;
 
         return [
             'id' => (int) $invoice->getKey(),
@@ -95,6 +100,8 @@ class DemoRecordsController extends Controller
             'status' => (string) $invoice->status,
             'notes' => $invoice->notes,
             'ocr_provenance' => $invoice->ocr_provenance,
+            'source_scan_id' => $sourceScanId,
+            'preview_url' => $previewUrl,
             'vendor' => $vendor !== null ? [
                 'id' => (int) $vendor->getKey(),
                 'name' => (string) $vendor->name,
@@ -135,5 +142,79 @@ class DemoRecordsController extends Controller
     public static function userCanViewRecords(mixed $user): bool
     {
         return $user instanceof User && Gate::forUser($user)->allows('viewAny', Invoice::class);
+    }
+
+    private static function extractSourceScanId(mixed $provenance): ?string
+    {
+        if (! is_array($provenance)) {
+            return null;
+        }
+
+        $sourceScanIds = $provenance['source_scan_ids'] ?? null;
+
+        if (! is_array($sourceScanIds)) {
+            return null;
+        }
+
+        foreach ($sourceScanIds as $candidate) {
+            if (is_string($candidate) && trim($candidate) !== '') {
+                return trim($candidate);
+            }
+        }
+
+        return null;
+    }
+
+    private static function extractFirstProvenancePage(mixed $provenance): int
+    {
+        if (! is_array($provenance) || ! is_array($provenance['fields'] ?? null)) {
+            return 1;
+        }
+
+        $minPage = null;
+
+        foreach ($provenance['fields'] as $entry) {
+            if (! is_array($entry)) {
+                continue;
+            }
+
+            $page = $entry['page'] ?? null;
+
+            if (is_int($page) && $page >= 1 && ($minPage === null || $page < $minPage)) {
+                $minPage = $page;
+            }
+        }
+
+        return $minPage ?? 1;
+    }
+
+    private static function resolvePreviewUrl(string $scanId, mixed $provenance): ?string
+    {
+        $pageRouteName = Route::has('ocr.scans.page.preview')
+            ? 'ocr.scans.page.preview'
+            : (Route::has('api.ocr.scans.page.preview') ? 'api.ocr.scans.page.preview' : null);
+
+        if ($pageRouteName === null) {
+            return null;
+        }
+
+        $page = self::extractFirstProvenancePage($provenance);
+
+        if (app()->bound(WorkspaceStore::class)) {
+            $workspaceStore = app(WorkspaceStore::class);
+
+            if ($workspaceStore instanceof WorkspaceStore && $workspaceStore->getPagePreview($scanId, $page) === null) {
+                return null;
+            }
+        }
+
+        $rawTtl = config('ocr.routes.signed_preview_ttl_minutes', 15);
+        $ttlMinutes = is_int($rawTtl) || is_numeric($rawTtl) ? max(1, (int) $rawTtl) : 15;
+
+        return URL::temporarySignedRoute(
+            $pageRouteName,
+            now()->addMinutes($ttlMinutes),
+            ['scan' => $scanId, 'page' => $page],
+        );
     }
 }

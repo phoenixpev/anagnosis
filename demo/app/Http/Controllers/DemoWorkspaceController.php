@@ -77,14 +77,6 @@ class DemoWorkspaceController extends Controller
             'ai_provider' => is_string($request->query('ai_provider')) ? $request->query('ai_provider') : null,
         ];
 
-        $auditLogs = [];
-        $auditLogsMeta = [
-            'current_page' => 1,
-            'last_page' => 1,
-            'per_page' => 25,
-            'total' => 0,
-        ];
-
         try {
             $paginator = $listAuditLogs->execute(
                 user: $request->user(),
@@ -92,17 +84,23 @@ class DemoWorkspaceController extends Controller
                 perPage: $request->integer('per_page', 25),
                 page: $request->integer('page', 1),
             );
+        } catch (OcrException $e) {
+            $status = $e->httpStatus >= 400 && $e->httpStatus < 600 ? $e->httpStatus : 500;
 
-            $auditLogs = AuditLogResource::collection($paginator)->resolve($request);
-            $auditLogsMeta = [
-                'current_page' => $paginator->currentPage(),
-                'last_page' => $paginator->lastPage(),
-                'per_page' => $paginator->perPage(),
-                'total' => $paginator->total(),
-            ];
-        } catch (OcrException) {
-            // Gracefully render an empty ledger if audit logs cannot be accessed.
+            if ($status >= 500) {
+                report($e);
+            }
+
+            abort($status, $e->getMessage());
         }
+
+        $auditLogs = AuditLogResource::collection($paginator)->resolve($request);
+        $auditLogsMeta = [
+            'current_page' => $paginator->currentPage(),
+            'last_page' => $paginator->lastPage(),
+            'per_page' => $paginator->perPage(),
+            'total' => $paginator->total(),
+        ];
 
         return Inertia::render('AuditLogs', [
             'auditLogs' => array_values($auditLogs),

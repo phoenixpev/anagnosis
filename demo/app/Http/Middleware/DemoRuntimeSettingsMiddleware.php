@@ -48,7 +48,11 @@ class DemoRuntimeSettingsMiddleware
     public function handle(Request $request, Closure $next): Response
     {
         $originalDriver = config('ocr.default');
+        $originalAiConfig = config('ocr.ai');
         $originalAiProvider = config('ocr.ai.default');
+        $originalAiProviders = config('ocr.ai.providers');
+        $hadAllowedAiProviders = is_array($originalAiConfig) && array_key_exists('allowed_providers', $originalAiConfig);
+        $originalAllowedAiProviders = $hadAllowedAiProviders ? $originalAiConfig['allowed_providers'] : null;
         $sandboxMode = (bool) config('demo.sandbox_mode', true);
 
         $effectiveDriver = is_string($originalDriver) && in_array($originalDriver, self::ALLOWED_OCR_DRIVERS, true)
@@ -79,12 +83,51 @@ class DemoRuntimeSettingsMiddleware
         config()->set('ocr.default', $effectiveDriver);
         config()->set('ocr.ai.default', $effectiveAiProvider);
 
+        if ($sandboxMode) {
+            config()->set('ocr.ai.providers', $this->pruneAiProviders($originalAiProviders));
+            config()->set('ocr.ai.allowed_providers', self::SANDBOX_AI_PROVIDERS);
+        }
+
         try {
             return $next($request);
         } finally {
             config()->set('ocr.default', $originalDriver);
             config()->set('ocr.ai.default', $originalAiProvider);
+
+            if ($sandboxMode) {
+                config()->set('ocr.ai.providers', $originalAiProviders);
+
+                if ($hadAllowedAiProviders) {
+                    config()->set('ocr.ai.allowed_providers', $originalAllowedAiProviders);
+                } else {
+                    $currentAiConfig = config('ocr.ai');
+                    if (is_array($currentAiConfig)) {
+                        unset($currentAiConfig['allowed_providers']);
+                        config()->set('ocr.ai', $currentAiConfig);
+                    }
+                }
+            }
         }
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function pruneAiProviders(mixed $providers): array
+    {
+        if (! is_array($providers)) {
+            return [];
+        }
+
+        $pruned = [];
+
+        foreach (self::SANDBOX_AI_PROVIDERS as $allowedProvider) {
+            if (array_key_exists($allowedProvider, $providers)) {
+                $pruned[$allowedProvider] = $providers[$allowedProvider];
+            }
+        }
+
+        return $pruned;
     }
 
     private function sanitizeAiProvider(mixed $value, bool $sandboxMode): ?string
