@@ -30,11 +30,8 @@ final class GdprController extends Controller
 
     public function erase(GdprEraseRequest $request, GdprAction $action): JsonResponse
     {
-        $validated = $request->validated();
-        $confirmed = ($validated['confirm'] ?? false) === true;
-        $anonymizeAuditLogs = array_key_exists('anonymize_audit_logs', $validated)
-            ? (bool) $validated['anonymize_audit_logs']
-            : true;
+        $confirmed = $request->boolean('confirm');
+        $anonymizeAuditLogs = true;
 
         try {
             $payload = $action->eraseUserData($request->user(), $confirmed, $anonymizeAuditLogs);

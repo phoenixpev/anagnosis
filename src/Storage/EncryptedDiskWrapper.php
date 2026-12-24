@@ -223,15 +223,25 @@ final class EncryptedDiskWrapper
     {
         if ($this->secret !== null) {
             $kek = $this->deriveKek($this->secret);
-            $nonce = random_bytes(self::NONCE_BYTES);
-            $tag = '';
-            $wrapped = openssl_encrypt($dek, 'aes-256-gcm', $kek, OPENSSL_RAW_DATA, $nonce, $tag, 'anagnosis-dek-v1', self::TAG_BYTES);
+            try {
+                $nonce = random_bytes(self::NONCE_BYTES);
+                $tag = '';
+                $wrapped = openssl_encrypt($dek, 'aes-256-gcm', $kek, OPENSSL_RAW_DATA, $nonce, $tag, 'anagnosis-dek-v1', self::TAG_BYTES);
 
-            if (! is_string($wrapped) || strlen($tag) !== self::TAG_BYTES) {
-                throw new OcrException('Failed to wrap data encryption key.', 'encryption_failed', 500);
+                if (! is_string($wrapped) || strlen($tag) !== self::TAG_BYTES) {
+                    throw new OcrException('Failed to wrap data encryption key.', 'encryption_failed', 500);
+                }
+
+                return ['secret', base64_encode($nonce.$tag.$wrapped)];
+            } finally {
+                if (function_exists('sodium_memzero')) {
+                    try {
+                        sodium_memzero($kek);
+                    } catch (\Throwable) {
+                        // Best-effort memory wipe.
+                    }
+                }
             }
-
-            return ['secret', base64_encode($nonce.$tag.$wrapped)];
         }
 
         $encrypter = $this->resolveEncrypter();
@@ -247,15 +257,25 @@ final class EncryptedDiskWrapper
         $appKey = $this->resolveAppKeySecret();
         if ($appKey !== null) {
             $kek = $this->deriveKek($appKey);
-            $nonce = random_bytes(self::NONCE_BYTES);
-            $tag = '';
-            $wrapped = openssl_encrypt($dek, 'aes-256-gcm', $kek, OPENSSL_RAW_DATA, $nonce, $tag, 'anagnosis-dek-v1', self::TAG_BYTES);
+            try {
+                $nonce = random_bytes(self::NONCE_BYTES);
+                $tag = '';
+                $wrapped = openssl_encrypt($dek, 'aes-256-gcm', $kek, OPENSSL_RAW_DATA, $nonce, $tag, 'anagnosis-dek-v1', self::TAG_BYTES);
 
-            if (! is_string($wrapped) || strlen($tag) !== self::TAG_BYTES) {
-                throw new OcrException('Failed to wrap data encryption key.', 'encryption_failed', 500);
+                if (! is_string($wrapped) || strlen($tag) !== self::TAG_BYTES) {
+                    throw new OcrException('Failed to wrap data encryption key.', 'encryption_failed', 500);
+                }
+
+                return ['secret', base64_encode($nonce.$tag.$wrapped)];
+            } finally {
+                if (function_exists('sodium_memzero')) {
+                    try {
+                        sodium_memzero($kek);
+                    } catch (\Throwable) {
+                        // Best-effort memory wipe.
+                    }
+                }
             }
-
-            return ['secret', base64_encode($nonce.$tag.$wrapped)];
         }
 
         throw new OcrException('No encryption secret or Laravel app key is configured for EncryptedDiskWrapper.', 'encryption_key_missing', 500);
@@ -263,6 +283,14 @@ final class EncryptedDiskWrapper
 
     private function unwrapDek(string $kekMode, string $wrappedDek): string
     {
+        if ($this->secret !== null && $kekMode !== 'secret') {
+            throw new SecurityViolationException('Encrypted payload key wrapping mode does not match configured secret mode.', 'decryption_invalid_envelope');
+        }
+
+        if ($this->secret === null && $this->encrypter !== null && $kekMode !== 'laravel_crypt') {
+            throw new SecurityViolationException('Encrypted payload key wrapping mode does not match configured encrypter mode.', 'decryption_invalid_envelope');
+        }
+
         if ($kekMode === 'laravel_crypt') {
             $encrypter = $this->resolveEncrypter();
             if ($encrypter === null) {
@@ -304,7 +332,18 @@ final class EncryptedDiskWrapper
         $cipher = substr($raw, self::NONCE_BYTES + self::TAG_BYTES);
         $kek = $this->deriveKek($master);
 
-        $dek = openssl_decrypt($cipher, 'aes-256-gcm', $kek, OPENSSL_RAW_DATA, $nonce, $tag, 'anagnosis-dek-v1');
+        try {
+            $dek = openssl_decrypt($cipher, 'aes-256-gcm', $kek, OPENSSL_RAW_DATA, $nonce, $tag, 'anagnosis-dek-v1');
+        } finally {
+            if (function_exists('sodium_memzero')) {
+                try {
+                    sodium_memzero($kek);
+                } catch (\Throwable) {
+                    // Best-effort memory wipe.
+                }
+            }
+        }
+
         if (! is_string($dek) || strlen($dek) !== self::DEK_BYTES) {
             throw new SecurityViolationException('Data encryption key authentication failed.', 'decryption_failed');
         }

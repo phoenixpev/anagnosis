@@ -192,8 +192,9 @@ final class GdprManager
             }
 
             if (isset($available[self::TABLE_DROP_LINKS]) && $columnUserId !== null) {
-                $dropLinkQuery = $this->dropLinksQuery($subject['owner_type'], $columnUserId, $ownedBatchIds);
-                $deleted['drop_links'] = $dropLinkQuery->delete();
+                $deleted['drop_links'] = $this->ownedDropLinksQuery($subject['owner_type'], $columnUserId, $ownedBatchIds)->delete();
+                $this->nonOwnedCreatedDropLinksQuery($subject['owner_type'], $columnUserId)
+                    ->update(['created_by_user_id' => null]);
             }
 
             if (isset($available[self::TABLE_DOCUMENTS]) && $ownedDocumentIds !== []) {
@@ -316,13 +317,23 @@ final class GdprManager
             }
         }
 
+        $ownedDocumentIdMap = array_fill_keys($ownedDocumentIds, true);
+        $ownedBatchIdMap = array_fill_keys($ownedBatchIds, true);
+
         $extractions = [];
-        $relatedExtractionIds = [];
+        $ownedExtractionIds = [];
         if (isset($available[self::TABLE_EXTRACTIONS]) && $columnUserId !== null) {
             $models = $this->allRelatedExtractionsQuery($columnUserId, $ownedDocumentIds, $ownedBatchIds)->get();
             foreach ($models as $model) {
-                $relatedExtractionIds[] = $model->id;
-                $extractions[] = $model->toArray();
+                $isOwned = isset($ownedDocumentIdMap[$model->document_id])
+                    || ($model->batch_id !== null && isset($ownedBatchIdMap[$model->batch_id]));
+
+                if ($isOwned) {
+                    $ownedExtractionIds[] = $model->id;
+                    $extractions[] = $model->toArray();
+                } else {
+                    $extractions[] = $this->serializeRelatedExtractionMetadata($model, $columnUserId);
+                }
             }
         }
 
@@ -342,14 +353,31 @@ final class GdprManager
 
         $dropLinks = [];
         if (isset($available[self::TABLE_DROP_LINKS]) && $columnUserId !== null) {
-            foreach ($this->dropLinksQuery($subject['owner_type'], $columnUserId, $ownedBatchIds)->get() as $model) {
+            $ownedDropLinkIds = [];
+            foreach ($this->ownedDropLinksQuery($subject['owner_type'], $columnUserId, $ownedBatchIds)->get() as $model) {
+                $ownedDropLinkIds[$model->id] = true;
                 $dropLinks[] = $model->toArray();
+            }
+
+            foreach ($this->nonOwnedCreatedDropLinksQuery($subject['owner_type'], $columnUserId)->get() as $model) {
+                if (isset($ownedDropLinkIds[$model->id])) {
+                    continue;
+                }
+
+                $dropLinks[] = [
+                    'id' => $model->id,
+                    'created_by_user_id' => $model->created_by_user_id,
+                    'expires_at' => $model->expires_at->toIso8601String(),
+                    'created_at' => $model->created_at?->toIso8601String(),
+                    'updated_at' => $model->updated_at?->toIso8601String(),
+                    'is_creator' => true,
+                ];
             }
         }
 
         $dateTriggers = [];
         if (isset($available[self::TABLE_DATE_TRIGGERS]) && $columnUserId !== null) {
-            foreach ($this->dateTriggersQuery($subject['owner_type'], $columnUserId, $ownedDocumentIds, $relatedExtractionIds)->get() as $model) {
+            foreach ($this->dateTriggersQuery($subject['owner_type'], $columnUserId, $ownedDocumentIds, $ownedExtractionIds)->get() as $model) {
                 $dateTriggers[] = $model->toArray();
             }
         }
@@ -646,10 +674,42 @@ final class GdprManager
     }
 
     /**
+     * Export only the subject's own action metadata for extractions owned by another owner/tenant.
+     *
+     * @return array{
+     *     id: string,
+     *     status: string,
+     *     created_at: ?string,
+     *     updated_at: ?string,
+     *     locked_at: ?string,
+     *     approved_at: ?string,
+     *     was_locked_by_user: bool,
+     *     was_committed_by_user: bool,
+     *     was_approved_by_user: bool
+     * }
+     */
+    private function serializeRelatedExtractionMetadata(OcrExtraction $model, string|int $columnUserId): array
+    {
+        $userIdStr = (string) $columnUserId;
+
+        return [
+            'id' => $model->id,
+            'status' => $model->status->value,
+            'created_at' => $model->created_at?->toIso8601String(),
+            'updated_at' => $model->updated_at?->toIso8601String(),
+            'locked_at' => $model->locked_at?->toIso8601String(),
+            'approved_at' => $model->approved_at?->toIso8601String(),
+            'was_locked_by_user' => $model->locked_by_user_id !== null && (string) $model->locked_by_user_id === $userIdStr,
+            'was_committed_by_user' => $model->committed_by_user_id !== null && (string) $model->committed_by_user_id === $userIdStr,
+            'was_approved_by_user' => $model->approved_by_user_id !== null && (string) $model->approved_by_user_id === $userIdStr,
+        ];
+    }
+
+    /**
      * @param  list<string>  $ownedBatchIds
      * @return Builder<OcrDropLink>
      */
-    private function dropLinksQuery(?string $ownerType, string|int|null $columnUserId, array $ownedBatchIds): Builder
+    private function ownedDropLinksQuery(?string $ownerType, string|int|null $columnUserId, array $ownedBatchIds): Builder
     {
         return OcrDropLink::query()->where(static function (Builder $nested) use ($ownerType, $columnUserId, $ownedBatchIds): void {
             $hasCondition = false;
@@ -662,7 +722,7 @@ final class GdprManager
                     } else {
                         $owner->where('owner_id', $columnUserId);
                     }
-                })->orWhere('created_by_user_id', $columnUserId);
+                });
                 $hasCondition = true;
             }
 
@@ -670,6 +730,23 @@ final class GdprManager
                 $hasCondition
                     ? $nested->orWhereIn('batch_id', $ownedBatchIds)
                     : $nested->whereIn('batch_id', $ownedBatchIds);
+            }
+        });
+    }
+
+    /**
+     * @return Builder<OcrDropLink>
+     */
+    private function nonOwnedCreatedDropLinksQuery(?string $ownerType, string|int $columnUserId): Builder
+    {
+        return OcrDropLink::query()->where(static function (Builder $nested) use ($ownerType, $columnUserId): void {
+            $nested->where('created_by_user_id', $columnUserId);
+
+            if ($ownerType !== null) {
+                $nested->where(static function (Builder $typeScope) use ($ownerType): void {
+                    $typeScope->where('owner_type', $ownerType)
+                        ->orWhereNull('owner_type');
+                });
             }
         });
     }
@@ -721,15 +798,22 @@ final class GdprManager
     private function auditLogsQuery(?string $ownerType, string|int $columnUserId): Builder
     {
         return OcrAuditLog::query()->where(static function (Builder $nested) use ($ownerType, $columnUserId): void {
-            $nested->where('user_id', $columnUserId)
-                ->orWhere(static function (Builder $owner) use ($ownerType, $columnUserId): void {
-                    if ($ownerType !== null) {
-                        $owner->where('owner_type', $ownerType)
-                            ->where('owner_id', $columnUserId);
-                    } else {
-                        $owner->where('owner_id', $columnUserId);
-                    }
-                });
+            $nested->where(static function (Builder $userScope) use ($ownerType, $columnUserId): void {
+                $userScope->where('user_id', $columnUserId);
+                if ($ownerType !== null) {
+                    $userScope->where(static function (Builder $typeScope) use ($ownerType): void {
+                        $typeScope->where('owner_type', $ownerType)
+                            ->orWhereNull('owner_type');
+                    });
+                }
+            })->orWhere(static function (Builder $owner) use ($ownerType, $columnUserId): void {
+                if ($ownerType !== null) {
+                    $owner->where('owner_type', $ownerType)
+                        ->where('owner_id', $columnUserId);
+                } else {
+                    $owner->where('owner_id', $columnUserId);
+                }
+            });
         });
     }
 

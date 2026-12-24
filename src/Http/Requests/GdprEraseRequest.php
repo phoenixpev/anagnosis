@@ -20,7 +20,6 @@ final class GdprEraseRequest extends FormRequest
     {
         return [
             'confirm' => ['required', 'boolean'],
-            'anonymize_audit_logs' => ['nullable', 'boolean'],
         ];
     }
 }
