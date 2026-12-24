@@ -28,6 +28,7 @@ import {
   onBeforeUnmount,
   ref,
   shallowRef,
+  useId,
   useTemplateRef,
   watch,
 } from 'vue'
@@ -66,20 +67,34 @@ const statusMessage = shallowRef<string | null>(null)
 const exportingFormat = shallowRef<ExportFormat | null>(null)
 const localPreviewUrl = shallowRef<string | null>(null)
 
-const quickFillValues = ref<Record<string, string>>({
-  name: '',
-  email: '',
-  phone: '',
-  company: '',
-  notes: '',
-})
+const QUICK_FILL_LABELS: Readonly<Record<string, string>> = {
+  name: 'Name',
+  email: 'Email',
+  tax_ref: 'Tax reference',
+  country_code: 'Country code',
+}
+
+function createEmptyQuickFillValues(): Record<string, string> {
+  return {
+    name: '',
+    email: '',
+    tax_ref: '',
+    country_code: '',
+  }
+}
+
+const quickFillValues = ref<Record<string, string>>(createEmptyQuickFillValues())
 const quickFillProvenance = ref<Record<string, ProvenanceEntry>>({})
 const quickFillNotice = shallowRef<string | null>(null)
+const pdfPassword = shallowRef('')
 
+const samplePasswordInputId = useId()
+const samplePasswordInputRef = useTemplateRef<HTMLInputElement>('samplePasswordInputEl')
 const preprocessSectionRef = useTemplateRef<HTMLElement>('preprocessSectionEl')
 
 let sampleAbortController: AbortController | null = null
 let revokeDownloadTimer: ReturnType<typeof setTimeout> | null = null
+let pendingDownloadUrl: string | null = null
 let lastFailedSample: DemoSampleItem | null = null
 
 const driverLocality = computed(() => getDriverLocality(demoState.value.ocrDriver))
@@ -129,9 +144,34 @@ const quickFillProvenanceCount = computed(() => Object.keys(quickFillProvenance.
 const hasSamples = computed(() => demoState.value.samples.length > 0)
 
 function formatFieldLabel(key: string): string {
+  const known = QUICK_FILL_LABELS[key]
+  if (known !== undefined) {
+    return known
+  }
   return key
     .replace(/[_-]+/g, ' ')
     .replace(/^\w/, (ch) => ch.toUpperCase())
+}
+
+function preferredScrollBehavior(): ScrollBehavior {
+  if (
+    typeof window !== 'undefined' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  ) {
+    return 'auto'
+  }
+  return 'smooth'
+}
+
+function revokeDownloadUrl(): void {
+  if (revokeDownloadTimer !== null) {
+    clearTimeout(revokeDownloadTimer)
+    revokeDownloadTimer = null
+  }
+  if (pendingDownloadUrl !== null) {
+    URL.revokeObjectURL(pendingDownloadUrl)
+    pendingDownloadUrl = null
+  }
 }
 
 function revokeLocalPreview(): void {
@@ -181,6 +221,19 @@ watch(
   },
 )
 
+watch(
+  () => ocr.requiresPassword.value,
+  (needed) => {
+    if (needed) {
+      void nextTick(() => {
+        samplePasswordInputRef.value?.focus()
+      })
+    } else {
+      pdfPassword.value = ''
+    }
+  },
+)
+
 function cloneScanWithText(scan: ScanResponse, nextText: string): ScanResponse {
   if (scan.result === null) {
     return scan
@@ -198,6 +251,9 @@ async function loadSample(sample: DemoSampleItem): Promise<void> {
   if (sampleAbortController !== null) {
     sampleAbortController.abort()
   }
+  ocr.cancel()
+  pdfPassword.value = ''
+
   const controller = new AbortController()
   sampleAbortController = controller
 
@@ -246,7 +302,7 @@ async function loadSample(sample: DemoSampleItem): Promise<void> {
       lastFailedSample = null
       statusMessage.value = `Scanned "${sample.title}" (${result.result?.pages.length ?? 1} page${(result.result?.pages.length ?? 1) === 1 ? '' : 's'}).`
     } else if (ocr.requiresPassword.value) {
-      statusMessage.value = 'This PDF is password protected. Enter the password in the dropzone to continue.'
+      statusMessage.value = 'This PDF is password protected. Enter the password below to continue.'
     } else if (ocr.error.value !== null) {
       localError.value = ocr.error.value
       statusMessage.value = null
@@ -270,6 +326,38 @@ async function loadSample(sample: DemoSampleItem): Promise<void> {
   }
 }
 
+async function handleSamplePasswordSubmit(): Promise<void> {
+  const secret = pdfPassword.value
+  // Clear transient password immediately from reactive state before awaiting network IO.
+  pdfPassword.value = ''
+
+  if (secret.length === 0) {
+    return
+  }
+
+  localError.value = null
+  statusMessage.value = 'Unlocking password-protected PDF...'
+
+  const result = await ocr.submitPassword(secret)
+  if (result !== null && result.status === 'completed' && !result.requires_password) {
+    activeScan.value = result
+    activePage.value = 1
+    lastFailedSample = null
+    statusMessage.value = `Unlocked and scanned "${result.original_filename}".`
+  } else if (ocr.requiresPassword.value) {
+    statusMessage.value = ocr.error.value ?? 'Password required to unlock this PDF. Try again.'
+  } else if (ocr.error.value !== null) {
+    localError.value = ocr.error.value
+    statusMessage.value = null
+  }
+}
+
+function handleCancelSamplePassword(): void {
+  pdfPassword.value = ''
+  ocr.cancel()
+  statusMessage.value = 'Cancelled PDF unlock.'
+}
+
 function handleRetrySample(): void {
   if (lastFailedSample !== null) {
     void loadSample(lastFailedSample)
@@ -277,6 +365,11 @@ function handleRetrySample(): void {
 }
 
 function handleScanned(scan: ScanResponse): void {
+  sampleAbortController?.abort()
+  sampleAbortController = null
+  loadingSampleId.value = null
+  pdfPassword.value = ''
+  ocr.cancel()
   activeScan.value = scan
   activePage.value = 1
   localError.value = null
@@ -338,7 +431,10 @@ function handleSaveAsTemplate(): void {
 function handleOpenRedaction(): void {
   showPreprocess.value = true
   void nextTick(() => {
-    preprocessSectionRef.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    preprocessSectionRef.value?.scrollIntoView({
+      behavior: preferredScrollBehavior(),
+      block: 'start',
+    })
   })
 }
 
@@ -365,7 +461,9 @@ async function handleExport(format: ExportFormat): Promise<void> {
     )
     const response = await ocrFetch(url, { method: 'GET' })
     const blob = await response.blob()
+    revokeDownloadUrl()
     const downloadUrl = URL.createObjectURL(blob)
+    pendingDownloadUrl = downloadUrl
     const safeBase = scan.original_filename.replace(/\.[^.]+$/, '') || 'scan-export'
 
     const anchor = document.createElement('a')
@@ -376,12 +474,8 @@ async function handleExport(format: ExportFormat): Promise<void> {
     anchor.click()
     document.body.removeChild(anchor)
 
-    if (revokeDownloadTimer !== null) {
-      clearTimeout(revokeDownloadTimer)
-    }
     revokeDownloadTimer = setTimeout(() => {
-      URL.revokeObjectURL(downloadUrl)
-      revokeDownloadTimer = null
+      revokeDownloadUrl()
     }, 1500)
 
     statusMessage.value = `Exported ${format.toUpperCase()} artifact.`
@@ -419,24 +513,16 @@ function updateQuickFillField(key: string, event: Event): void {
 }
 
 function clearQuickFill(): void {
-  quickFillValues.value = {
-    name: '',
-    email: '',
-    phone: '',
-    company: '',
-    notes: '',
-  }
+  quickFillValues.value = createEmptyQuickFillValues()
   quickFillProvenance.value = {}
   quickFillNotice.value = null
 }
 
 onBeforeUnmount(() => {
+  pdfPassword.value = ''
   sampleAbortController?.abort()
   sampleAbortController = null
-  if (revokeDownloadTimer !== null) {
-    clearTimeout(revokeDownloadTimer)
-    revokeDownloadTimer = null
-  }
+  revokeDownloadUrl()
   revokeLocalPreview()
   ocr.cancel()
 })
@@ -564,7 +650,7 @@ onBeforeUnmount(() => {
         >
           <button
             type="button"
-            :disabled="loadingSampleId !== null && loadingSampleId !== sample.id"
+            :disabled="loadingSampleId !== null"
             :aria-busy="loadingSampleId === sample.id"
             class="ocr-focus-ring flex w-full flex-col justify-between gap-2 rounded-lg border p-3 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60"
             :class="
@@ -596,6 +682,41 @@ onBeforeUnmount(() => {
           </button>
         </li>
       </ul>
+
+      <form
+        v-if="ocr.requiresPassword.value"
+        class="ocr-severity-warning mt-4 flex flex-col gap-2.5 rounded-lg p-4 text-xs"
+        @submit.prevent="handleSamplePasswordSubmit"
+      >
+        <label :for="samplePasswordInputId" class="font-semibold">
+          This PDF sample is password protected. Enter the password to continue.
+        </label>
+        <div class="flex flex-wrap items-center gap-2">
+          <input
+            :id="samplePasswordInputId"
+            ref="samplePasswordInputEl"
+            v-model="pdfPassword"
+            type="password"
+            autocomplete="off"
+            placeholder="PDF password"
+            class="demo-control-input min-w-52 flex-1 px-3 py-1.5 text-xs"
+          />
+          <button
+            type="submit"
+            :disabled="pdfPassword.length === 0 || ocr.isScanning.value"
+            class="ocr-focus-ring rounded-lg bg-teal-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-60 dark:bg-teal-500 dark:text-slate-950 dark:hover:bg-teal-400"
+          >
+            Unlock PDF
+          </button>
+          <button
+            type="button"
+            class="ocr-focus-ring rounded-lg border border-(--demo-control-border) bg-(--demo-surface) px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800"
+            @click="handleCancelSamplePassword"
+          >
+            Cancel
+          </button>
+        </div>
+      </form>
     </section>
 
     <!-- Upload Dropzone + Quick Fill Contact Demo -->

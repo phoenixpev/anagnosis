@@ -98,6 +98,8 @@ const emit = defineEmits<{
 
 const dialogRef = useTemplateRef<HTMLDivElement>('dialogEl')
 const stepIndex = shallowRef(0)
+const stepAnnouncement = shallowRef('')
+const stepButtonRefs = new Map<number, HTMLButtonElement>()
 
 let previousBodyOverflow: string | null = null
 let listenersAttached = false
@@ -105,6 +107,24 @@ let listenersAttached = false
 const activeStep = computed<TourStep>(() => TOUR_STEPS[stepIndex.value] ?? FIRST_STEP)
 const isFirstStep = computed(() => stepIndex.value <= 0)
 const isLastStep = computed(() => stepIndex.value >= TOUR_STEPS.length - 1)
+
+function shortStepTitle(step: TourStep): string {
+  return step.title.split(' ')[0] ?? step.title
+}
+
+function setStepButtonRef(index: number, el: unknown): void {
+  if (el instanceof HTMLButtonElement) {
+    stepButtonRefs.set(index, el)
+  } else {
+    stepButtonRefs.delete(index)
+  }
+}
+
+function focusActiveStepButton(): void {
+  void nextTick(() => {
+    stepButtonRefs.get(stepIndex.value)?.focus()
+  })
+}
 
 function getFocusableElements(container: HTMLElement): HTMLElement[] {
   const selector = [
@@ -185,6 +205,7 @@ function handleKeydown(event: KeyboardEvent): void {
     if (active instanceof HTMLButtonElement && active.closest('[data-tour-steps]') !== null) {
       event.preventDefault()
       nextStep()
+      focusActiveStepButton()
       return
     }
   }
@@ -194,6 +215,7 @@ function handleKeydown(event: KeyboardEvent): void {
     if (active instanceof HTMLButtonElement && active.closest('[data-tour-steps]') !== null) {
       event.preventDefault()
       prevStep()
+      focusActiveStepButton()
       return
     }
   }
@@ -233,6 +255,14 @@ function handleKeydown(event: KeyboardEvent): void {
   }
 }
 
+watch(stepIndex, (idx) => {
+  if (!open) {
+    return
+  }
+  const step = TOUR_STEPS[idx] ?? FIRST_STEP
+  stepAnnouncement.value = `Step ${idx + 1} of ${TOUR_STEPS.length}: ${step.title}`
+})
+
 watch(
   () => open,
   (isOpen) => {
@@ -242,6 +272,7 @@ watch(
 
     if (isOpen) {
       stepIndex.value = 0
+      stepAnnouncement.value = ''
       if (previousBodyOverflow === null) {
         previousBodyOverflow = document.body.style.overflow
         document.body.style.overflow = 'hidden'
@@ -264,6 +295,7 @@ watch(
         }
       })
     } else {
+      stepAnnouncement.value = ''
       detachListeners()
     }
   },
@@ -271,6 +303,7 @@ watch(
 )
 
 onBeforeUnmount(() => {
+  stepButtonRefs.clear()
   detachListeners()
 })
 </script>
@@ -294,8 +327,12 @@ onBeforeUnmount(() => {
         aria-labelledby="demo-guided-tour-title"
         aria-describedby="demo-guided-tour-description"
         tabindex="-1"
-        class="relative z-10 w-full max-w-xl rounded-xl border border-(--demo-border) bg-(--demo-surface) p-6 shadow-2xl outline-none"
+        class="relative z-10 w-full max-w-xl max-h-[calc(100dvh-2rem)] overflow-y-auto overscroll-contain rounded-xl border border-(--demo-border) bg-(--demo-surface) p-6 shadow-2xl outline-none"
       >
+        <p class="sr-only" aria-live="polite" aria-atomic="true">
+          {{ stepAnnouncement }}
+        </p>
+
         <div class="flex items-start justify-between gap-4">
           <div class="min-w-0">
             <div class="flex flex-wrap items-center gap-2 text-xs">
@@ -317,7 +354,7 @@ onBeforeUnmount(() => {
           <button
             type="button"
             aria-label="Close guided tour"
-            class="ocr-focus-ring inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-(--demo-border) bg-(--demo-surface-inset) text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+            class="ocr-focus-ring inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-(--demo-control-border) bg-(--demo-surface-inset) text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
             @click="closeTour(true)"
           >
             <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -347,9 +384,11 @@ onBeforeUnmount(() => {
           <button
             v-for="(step, idx) in TOUR_STEPS"
             :key="step.id"
+            :ref="(el) => setStepButtonRef(idx, el)"
             type="button"
             :aria-current="idx === stepIndex ? 'step' : undefined"
-            :aria-label="`Step ${idx + 1}: ${step.title}`"
+            :aria-label="`${idx + 1}. ${step.title}`"
+            :title="`${idx + 1}. ${step.title}`"
             class="ocr-focus-ring flex flex-col gap-1 rounded-md px-1.5 py-1.5 text-left transition-colors"
             :class="
               idx === stepIndex
@@ -369,7 +408,7 @@ onBeforeUnmount(() => {
               "
             />
             <span class="truncate text-[11px] font-medium tabular-nums">
-              {{ idx + 1 }}. {{ step.title.split(' ')[0] }}
+              {{ idx + 1 }}. {{ shortStepTitle(step) }}
             </span>
           </button>
         </nav>
