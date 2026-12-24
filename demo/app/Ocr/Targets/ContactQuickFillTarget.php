@@ -21,6 +21,11 @@ final class ContactQuickFillTarget extends OcrTarget
         'reviewer@anagnosis.test',
     ];
 
+    public function __construct()
+    {
+        parent::__construct('contact');
+    }
+
     protected function configure(): void
     {
         $this->model(Vendor::class)

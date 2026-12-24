@@ -89,16 +89,6 @@ class DemoWorkspaceController extends Controller
         ]);
     }
 
-    public function batch(): Response
-    {
-        return Inertia::render('Batch');
-    }
-
-    public function playground(): Response
-    {
-        return Inertia::render('Playground');
-    }
-
     public function auditLogs(Request $request, ListAuditLogsAction $listAuditLogs): Response
     {
         $filters = [
