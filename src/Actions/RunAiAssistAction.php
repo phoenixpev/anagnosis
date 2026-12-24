@@ -352,7 +352,7 @@ final class RunAiAssistAction
                     }
 
                     if ($chunk->event === 'done') {
-                        if ($deltaBuffer !== '' && $piiMap !== []) {
+                        if ($deltaBuffer !== '') {
                             [$flushed, $deltaBuffer] = $this->restoreStreamingDelta($deltaBuffer, $piiMap, flush: true);
                             if ($flushed !== '') {
                                 $accumulatedRestored .= $flushed;
