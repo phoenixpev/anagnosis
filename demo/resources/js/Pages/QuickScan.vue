@@ -9,6 +9,7 @@ import {
   useOcr,
 } from '@phoenixpev/anagnosis'
 import type {
+  AiCapabilities,
   BoundingBox,
   CapabilitiesPayload,
   DiffHunk,
@@ -45,6 +46,49 @@ import {
 } from '@/types/demo'
 
 defineOptions({ layout: DemoLayout })
+
+interface ExportFormatOption {
+  format: ExportFormat
+  label: string
+  extension: string
+  tier: 'v1.0' | 'v2.0'
+  category: string
+}
+
+const ALL_EXPORT_FORMAT_OPTIONS: readonly ExportFormatOption[] = [
+  { format: 'txt', label: 'Plain Text', extension: 'txt', tier: 'v1.0', category: 'Text' },
+  { format: 'md', label: 'Markdown', extension: 'md', tier: 'v1.0', category: 'Text' },
+  { format: 'json', label: 'JSON', extension: 'json', tier: 'v1.0', category: 'Data' },
+  { format: 'csv', label: 'CSV', extension: 'csv', tier: 'v1.0', category: 'Table' },
+  { format: 'tsv', label: 'TSV', extension: 'tsv', tier: 'v1.0', category: 'Table' },
+  { format: 'pdf', label: 'Searchable PDF', extension: 'pdf', tier: 'v1.0', category: 'Document' },
+  { format: 'xlsx', label: 'Excel Workbook', extension: 'xlsx', tier: 'v2.0', category: 'Spreadsheet' },
+  { format: 'vcf', label: 'vCard Contact', extension: 'vcf', tier: 'v2.0', category: 'Contact' },
+  { format: 'ics', label: 'iCalendar Event', extension: 'ics', tier: 'v2.0', category: 'Calendar' },
+  { format: 'pdfa', label: 'Archival PDF/A', extension: 'pdf', tier: 'v2.0', category: 'Archival' },
+  { format: 'hocr', label: 'hOCR HTML', extension: 'hocr', tier: 'v2.0', category: 'Layout' },
+  { format: 'alto', label: 'ALTO XML', extension: 'alto.xml', tier: 'v2.0', category: 'XML' },
+  { format: 'page_xml', label: 'PAGE XML', extension: 'page.xml', tier: 'v2.0', category: 'XML' },
+  { format: 'audit_pdf', label: 'Audit Trail PDF', extension: 'audit.pdf', tier: 'v2.0', category: 'Compliance' },
+]
+
+interface HandoffLinkSummary {
+  id: string
+  url: string | null
+  expiresAt: string | null
+  remainingUploads: number | null
+  maxUploads: number | null
+}
+
+const {
+  availableExportFormats = undefined,
+  zeroServerImageDefault = false,
+  aiCompareProviders = undefined,
+} = defineProps<{
+  availableExportFormats?: readonly ExportFormat[]
+  zeroServerImageDefault?: boolean
+  aiCompareProviders?: readonly string[]
+}>()
 
 const page = usePage<DemoPageProps>()
 const demoState = computed(() => page.props.demoState)
@@ -105,13 +149,24 @@ const aiDiffHunks = shallowRef<readonly DiffHunk[]>([])
 
 const samplePasswordInputId = useId()
 const samplePasswordErrorId = useId()
+const exportFormatSelectId = useId()
+const handoffUrlInputId = useId()
 const samplePasswordInputRef = useTemplateRef<HTMLInputElement>('samplePasswordInputEl')
 const preprocessSectionRef = useTemplateRef<HTMLElement>('preprocessSectionEl')
 const sampleButtonRefs = new Map<string, HTMLButtonElement>()
 
+const selectedExportFormat = shallowRef<ExportFormat>('xlsx')
+const isCreatingHandoff = shallowRef(false)
+const handoffError = shallowRef<string | null>(null)
+const handoffNotice = shallowRef<string | null>(null)
+const handoffLink = shallowRef<HandoffLinkSummary | null>(null)
+const handoffCopyAnnouncement = shallowRef<string>('')
+
 let sampleAbortController: AbortController | null = null
 let reocrAbortController: AbortController | null = null
+let handoffAbortController: AbortController | null = null
 let revokeDownloadTimer: ReturnType<typeof setTimeout> | null = null
+let handoffCopyTimer: ReturnType<typeof setTimeout> | null = null
 let pendingDownloadUrl: string | null = null
 let lastFailedSample: DemoSampleItem | null = null
 let passwordTriggerSampleId: string | null = null
@@ -129,6 +184,61 @@ const activeAiProvider = computed(() => {
 
 const isAiPanelVisible = computed(
   () => inertiaCapabilities.value.aiEnabled && ocrCapabilities.value?.ai.enabled === true,
+)
+
+const effectiveAiCapabilities = computed<AiCapabilities | null>(() => {
+  const base = ocrCapabilities.value?.ai ?? null
+  if (base === null) {
+    return null
+  }
+  if (aiCompareProviders !== undefined && aiCompareProviders.length > 0) {
+    const mergedProviders = Array.from(new Set([...base.providers, ...aiCompareProviders]))
+    return {
+      ...base,
+      providers: mergedProviders,
+    }
+  }
+  return base
+})
+
+const exportFormatOptions = computed<readonly ExportFormatOption[]>(() => {
+  if (availableExportFormats === undefined || availableExportFormats.length === 0) {
+    return ALL_EXPORT_FORMAT_OPTIONS
+  }
+  const allowed = new Set<ExportFormat>(availableExportFormats)
+  const filtered = ALL_EXPORT_FORMAT_OPTIONS.filter((opt) => allowed.has(opt.format))
+  return filtered.length > 0 ? filtered : ALL_EXPORT_FORMAT_OPTIONS
+})
+
+const standardExportOptions = computed<readonly ExportFormatOption[]>(() =>
+  exportFormatOptions.value.filter((opt) => opt.tier === 'v1.0'),
+)
+
+const extendedExportOptions = computed<readonly ExportFormatOption[]>(() =>
+  exportFormatOptions.value.filter((opt) => opt.tier === 'v2.0'),
+)
+
+const selectedExportOption = computed<ExportFormatOption | null>(
+  () =>
+    exportFormatOptions.value.find((opt) => opt.format === selectedExportFormat.value) ??
+    exportFormatOptions.value[0] ??
+    null,
+)
+
+watch(
+  exportFormatOptions,
+  (options) => {
+    if (
+      options.length > 0 &&
+      !options.some((opt) => opt.format === selectedExportFormat.value)
+    ) {
+      const first = options[0]
+      if (first !== undefined) {
+        selectedExportFormat.value = first.format
+      }
+    }
+  },
+  { immediate: true },
 )
 
 const activePreviewUrl = computed<string | null>(() => {
@@ -619,10 +729,12 @@ async function handleExport(format: ExportFormat): Promise<void> {
     const downloadUrl = URL.createObjectURL(blob)
     pendingDownloadUrl = downloadUrl
     const safeBase = scan.original_filename.replace(/\.[^.]+$/, '') || 'scan-export'
+    const matchedOpt = ALL_EXPORT_FORMAT_OPTIONS.find((item) => item.format === format)
+    const extension = matchedOpt?.extension ?? format
 
     const anchor = document.createElement('a')
     anchor.href = downloadUrl
-    anchor.download = `${safeBase}.${format}`
+    anchor.download = `${safeBase}.${extension}`
     anchor.rel = 'noopener'
     document.body.appendChild(anchor)
     anchor.click()
@@ -672,12 +784,172 @@ function clearQuickFill(): void {
   quickFillNotice.value = null
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isSafeHttpUrl(raw: string | null): string | null {
+  if (raw === null) {
+    return null
+  }
+  const trimmed = raw.trim()
+  if (
+    trimmed.startsWith('https://') ||
+    trimmed.startsWith('http://') ||
+    (trimmed.startsWith('/') && !trimmed.startsWith('//'))
+  ) {
+    return trimmed
+  }
+  return null
+}
+
+function formatHandoffExpiry(iso: string | null): string {
+  if (!iso) {
+    return '15 minutes'
+  }
+  const parsed = new Date(iso)
+  if (Number.isNaN(parsed.getTime())) {
+    return iso
+  }
+  return parsed.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
+}
+
+async function handleCreateHandoff(): Promise<void> {
+  if (isCreatingHandoff.value) {
+    return
+  }
+
+  handoffAbortController?.abort()
+  const controller = new AbortController()
+  handoffAbortController = controller
+
+  isCreatingHandoff.value = true
+  handoffError.value = null
+  handoffNotice.value = 'Creating mobile handoff link...'
+  handoffCopyAnnouncement.value = ''
+
+  try {
+    const { data } = await ocrFetchJson<unknown>(
+      joinOcrUrl(DEFAULT_OCR_PREFIX, '/handoff'),
+      {
+        method: 'POST',
+        signal: controller.signal,
+        body: JSON.stringify({
+          target_key: 'contact',
+          max_uploads: 1,
+          expires_in_minutes: 15,
+        }),
+      },
+    )
+
+    if (controller.signal.aborted) {
+      return
+    }
+
+    if (!isPlainRecord(data)) {
+      throw new Error('Unexpected response returned from /ocr/handoff.')
+    }
+
+    const id =
+      typeof data['id'] === 'string' && data['id'].length > 0
+        ? data['id']
+        : typeof data['handoff_id'] === 'string' && data['handoff_id'].length > 0
+          ? data['handoff_id']
+          : ''
+    if (id.length === 0) {
+      throw new Error('Handoff response did not include an identifier.')
+    }
+
+    const rawUrl =
+      typeof data['url'] === 'string'
+        ? data['url']
+        : typeof data['qr_url'] === 'string'
+          ? data['qr_url']
+          : typeof data['upload_url'] === 'string'
+            ? data['upload_url']
+            : null
+    const maxUploads =
+      typeof data['max_uploads'] === 'number'
+        ? data['max_uploads']
+        : typeof data['max_uses'] === 'number'
+          ? data['max_uses']
+          : null
+    const remainingUploads =
+      typeof data['remaining_uploads'] === 'number'
+        ? data['remaining_uploads']
+        : maxUploads
+
+    handoffLink.value = {
+      id,
+      url: isSafeHttpUrl(rawUrl),
+      expiresAt: typeof data['expires_at'] === 'string' ? data['expires_at'] : null,
+      remainingUploads,
+      maxUploads,
+    }
+    handoffNotice.value = `Mobile handoff link ready (${remainingUploads ?? 1} upload remaining).`
+  } catch (cause) {
+    if (isAbortError(cause)) {
+      return
+    }
+    handoffError.value =
+      cause instanceof Error ? cause.message : 'Unable to create mobile handoff link.'
+    handoffNotice.value = null
+  } finally {
+    if (handoffAbortController === controller) {
+      handoffAbortController = null
+      isCreatingHandoff.value = false
+    }
+  }
+}
+
+async function handleCopyHandoffUrl(): Promise<void> {
+  const url = handoffLink.value?.url
+  if (!url) {
+    return
+  }
+
+  if (handoffCopyTimer !== null) {
+    clearTimeout(handoffCopyTimer)
+    handoffCopyTimer = null
+  }
+
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(url)
+      handoffCopyAnnouncement.value = 'Mobile handoff URL copied to clipboard.'
+    } else {
+      throw new Error('Clipboard API unavailable.')
+    }
+  } catch {
+    handoffCopyAnnouncement.value = 'Clipboard unavailable. Copy the signed URL from the input field.'
+  }
+
+  handoffCopyTimer = setTimeout(() => {
+    handoffCopyAnnouncement.value = ''
+    handoffCopyTimer = null
+  }, 4000)
+}
+
+function handleSelectedExportSubmit(): void {
+  const option = selectedExportOption.value
+  if (option === null || activeScan.value === null || exportingFormat.value !== null) {
+    return
+  }
+  void handleExport(option.format)
+}
+
 onBeforeUnmount(() => {
   pdfPassword.value = ''
   samplePasswordError.value = null
   sampleButtonRefs.clear()
   sampleAbortController?.abort()
   sampleAbortController = null
+  handoffAbortController?.abort()
+  handoffAbortController = null
+  if (handoffCopyTimer !== null) {
+    clearTimeout(handoffCopyTimer)
+    handoffCopyTimer = null
+  }
   resetReocrState()
   revokeDownloadUrl()
   revokeLocalPreview()
@@ -703,7 +975,7 @@ onBeforeUnmount(() => {
         </div>
         <p class="mt-1.5 text-sm leading-relaxed text-slate-600 dark:text-slate-300">
           Ephemeral scanning with zero database tables required. Load a synthetic sample or upload a file,
-          pre-process and redact on canvas, inspect word confidence boxes, and export in six formats.
+          pre-process and redact on canvas, inspect word confidence boxes, and export in fourteen formats.
         </p>
       </div>
 
@@ -889,15 +1161,110 @@ onBeforeUnmount(() => {
 
     <!-- Upload Dropzone + Quick Fill Contact Demo -->
     <div class="grid grid-cols-1 gap-5 lg:grid-cols-12">
-      <div class="lg:col-span-8">
+      <div class="flex flex-col gap-3 lg:col-span-8">
         <OcrDropzone
           v-model="selectedFiles"
           :driver="demoState.ocrDriver"
           :profile="selectedProfile"
           :capabilities="ocrCapabilities"
+          :show-qr-handoff="true"
+          :zero-server-image-default="zeroServerImageDefault"
           @scanned="handleScanned"
           @error="handleScanError"
+          @create-handoff="handleCreateHandoff"
         />
+
+        <!-- Mobile Handoff Link Result Card -->
+        <div aria-live="polite" class="flex flex-col gap-2">
+          <div
+            v-if="handoffError"
+            role="alert"
+            class="ocr-severity-error flex flex-wrap items-center justify-between gap-2 rounded-lg px-4 py-2.5 text-xs"
+          >
+            <span>{{ handoffError }}</span>
+            <button
+              type="button"
+              class="ocr-focus-ring min-h-7 rounded px-2 py-0.5 font-semibold underline underline-offset-2"
+              @click="handoffError = null"
+            >
+              Dismiss
+            </button>
+          </div>
+
+          <div
+            v-if="handoffLink"
+            class="demo-workspace-surface flex flex-col gap-3 p-4 sm:flex-row sm:items-start"
+          >
+            <div class="flex shrink-0 flex-col items-center gap-1 rounded-lg border border-(--demo-border) bg-(--demo-surface-inset) p-2.5 text-slate-800 dark:text-slate-100">
+              <svg
+                class="h-12 w-12"
+                viewBox="0 0 64 64"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2.5"
+                aria-hidden="true"
+              >
+                <rect x="6" y="6" width="18" height="18" rx="2" />
+                <rect x="12" y="12" width="6" height="6" fill="currentColor" />
+                <rect x="40" y="6" width="18" height="18" rx="2" />
+                <rect x="46" y="12" width="6" height="6" fill="currentColor" />
+                <rect x="6" y="40" width="18" height="18" rx="2" />
+                <rect x="12" y="46" width="6" height="6" fill="currentColor" />
+                <rect x="30" y="30" width="6" height="6" fill="currentColor" />
+                <rect x="42" y="42" width="14" height="6" fill="currentColor" />
+                <rect x="30" y="50" width="10" height="6" fill="currentColor" />
+              </svg>
+              <span class="text-[10px] font-medium text-slate-700 dark:text-slate-300">
+                Mobile handoff
+              </span>
+            </div>
+
+            <div class="flex min-w-0 flex-1 flex-col gap-2">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <span class="text-xs font-semibold text-slate-900 dark:text-slate-50">
+                  Mobile handoff link ready
+                </span>
+                <button
+                  type="button"
+                  class="ocr-focus-ring min-h-7 rounded px-2 py-0.5 text-xs font-medium text-slate-700 underline underline-offset-2 dark:text-slate-200"
+                  @click="handoffLink = null"
+                >
+                  Close
+                </button>
+              </div>
+              <div v-if="handoffLink.url" class="flex flex-wrap items-center gap-2">
+                <label :for="handoffUrlInputId" class="sr-only">Signed mobile handoff URL</label>
+                <input
+                  :id="handoffUrlInputId"
+                  type="text"
+                  readonly
+                  :value="handoffLink.url"
+                  class="demo-control-input min-h-8 min-w-0 flex-1 px-2.5 py-1 font-mono text-xs"
+                />
+                <button
+                  type="button"
+                  class="ocr-focus-ring inline-flex min-h-8 items-center rounded-lg bg-teal-700 px-3 py-1 text-xs font-semibold text-white hover:bg-teal-800 dark:bg-teal-500 dark:text-slate-950 dark:hover:bg-teal-400"
+                  @click="handleCopyHandoffUrl"
+                >
+                  Copy handoff URL
+                </button>
+              </div>
+              <p class="text-[11px] text-slate-600 dark:text-slate-300">
+                Expires: <strong class="font-medium">{{ formatHandoffExpiry(handoffLink.expiresAt) }}</strong>
+                · Remaining quota: <strong class="font-medium tabular-nums">{{ handoffLink.remainingUploads ?? '—' }} / {{ handoffLink.maxUploads ?? '—' }}</strong>
+              </p>
+            </div>
+          </div>
+
+          <p
+            v-if="handoffNotice && !handoffLink"
+            role="status"
+            class="rounded-lg border border-(--demo-border) bg-(--demo-surface-inset) px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200"
+          >
+            {{ handoffNotice }}
+          </p>
+          <p class="sr-only" role="status">{{ handoffCopyAnnouncement }}</p>
+        </div>
       </div>
 
       <!-- Contact Quick Fill Demo Card -->
@@ -1036,7 +1403,7 @@ onBeforeUnmount(() => {
             Proofread &amp; export
           </h2>
           <p class="mt-0.5 text-xs text-slate-600 dark:text-slate-300">
-            Review bounding-box confidence heatmaps, edit text inline, export to TXT, MD, JSON, CSV, TSV, or searchable PDF.
+            Review bounding-box confidence heatmaps, edit text inline, and export across all 14 standard and v2.0 formats.
           </p>
         </div>
         <Link
@@ -1088,6 +1455,93 @@ onBeforeUnmount(() => {
         @save-as-template="handleSaveAsTemplate"
         @export="handleExport"
       />
+
+      <!-- Extended Exports (all 14 ExportFormat options) -->
+      <section
+        aria-labelledby="quick-scan-extended-exports-heading"
+        class="demo-workspace-surface flex flex-col gap-3 p-4"
+      >
+        <div class="flex flex-wrap items-end justify-between gap-3">
+          <div>
+            <h3
+              id="quick-scan-extended-exports-heading"
+              class="text-sm font-semibold text-slate-900 dark:text-slate-50"
+            >
+              All export formats ({{ exportFormatOptions.length }})
+            </h3>
+            <p class="mt-0.5 text-xs text-slate-600 dark:text-slate-300">
+              Includes v1.0 document outputs plus v2.0 spreadsheet, contact, calendar, archival PDF/A, XML, and audit trail exports.
+            </p>
+          </div>
+
+          <form
+            class="flex flex-wrap items-end gap-2"
+            @submit.prevent="handleSelectedExportSubmit"
+          >
+            <div class="flex flex-col gap-1">
+              <label
+                :for="exportFormatSelectId"
+                class="text-xs font-medium text-slate-700 dark:text-slate-300"
+              >
+                Export format
+              </label>
+              <select
+                :id="exportFormatSelectId"
+                v-model="selectedExportFormat"
+                class="demo-control-input min-h-8 min-w-52 px-2.5 py-1 text-xs font-medium"
+              >
+                <optgroup v-if="standardExportOptions.length > 0" label="Standard (v1.0)">
+                  <option
+                    v-for="opt in standardExportOptions"
+                    :key="opt.format"
+                    :value="opt.format"
+                  >
+                    {{ opt.label }} (.{{ opt.extension }}) — {{ opt.category }}
+                  </option>
+                </optgroup>
+                <optgroup v-if="extendedExportOptions.length > 0" label="Extended (v2.0)">
+                  <option
+                    v-for="opt in extendedExportOptions"
+                    :key="opt.format"
+                    :value="opt.format"
+                  >
+                    {{ opt.label }} (.{{ opt.extension }}) — {{ opt.category }}
+                  </option>
+                </optgroup>
+              </select>
+            </div>
+
+            <button
+              type="submit"
+              :disabled="!activeScan || exportingFormat !== null"
+              :aria-busy="exportingFormat !== null"
+              class="ocr-focus-ring inline-flex min-h-8 items-center rounded-lg bg-teal-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-60 dark:bg-teal-500 dark:text-slate-950 dark:hover:bg-teal-400"
+            >
+              {{ exportingFormat ? `Exporting ${exportingFormat.toUpperCase()}...` : 'Download export' }}
+            </button>
+          </form>
+        </div>
+
+        <ul class="flex flex-wrap gap-1.5" aria-label="Available export formats">
+          <li v-for="opt in exportFormatOptions" :key="`chip-${opt.format}`">
+            <button
+              type="button"
+              :disabled="!activeScan || exportingFormat !== null"
+              :aria-label="`Export ${opt.label} (.${opt.extension})`"
+              class="ocr-focus-ring inline-flex min-h-7 items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-60"
+              :class="
+                opt.tier === 'v2.0'
+                  ? 'border-teal-700/60 bg-teal-50 text-teal-950 hover:bg-teal-100 dark:border-teal-400/60 dark:bg-teal-950/50 dark:text-teal-100 dark:hover:bg-teal-900/60'
+                  : 'border-(--demo-control-border) bg-(--demo-surface-inset) text-slate-800 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800'
+              "
+              @click="handleExport(opt.format)"
+            >
+              <span class="font-mono font-semibold">{{ opt.format }}</span>
+              <span class="opacity-85">{{ opt.tier }}</span>
+            </button>
+          </li>
+        </ul>
+      </section>
     </section>
 
     <!-- Opt-In AI Assist Panel — Strictly mounted ONLY when AI is enabled via capabilities -->
@@ -1121,7 +1575,7 @@ onBeforeUnmount(() => {
         :scan-id="activeScan?.scan_id ?? null"
         :ocr-text="activeScan?.result?.text ?? ''"
         :pii-findings="activeScan?.pii_findings ?? []"
-        :capabilities="ocrCapabilities?.ai ?? null"
+        :capabilities="effectiveAiCapabilities"
         :saved-prompts="savedPrompts"
         :diff-hunks="aiDiffHunks"
         :active-page="activePage"

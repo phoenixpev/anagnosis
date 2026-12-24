@@ -1,12 +1,19 @@
 <script setup lang="ts">
 import { Head, Link, router } from '@inertiajs/vue3'
-import { isAbortError, ocrFetch } from '@phoenixpev/anagnosis'
+import { isAbortError, ocrFetch, useOcrBatchInbox } from '@phoenixpev/anagnosis'
 import type { OcrBatchSummary, OcrExtractionItem } from '@phoenixpev/anagnosis'
 import { OcrBatchInbox } from '@phoenixpev/anagnosis/components'
-import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, shallowRef, useId, watch } from 'vue'
 import DemoLayout from '@/Layouts/DemoLayout.vue'
 
 defineOptions({ layout: DemoLayout })
+
+interface DemoReviewerOption {
+  id: string | number
+  name: string
+  email?: string
+  role?: string
+}
 
 interface QueueLane {
   id: OcrBatchSummary['status']
@@ -41,11 +48,20 @@ const {
   batches = [],
   activeBatchId = null,
   extractions = [],
+  demoReviewers = [],
+  currentReviewerId = null,
+  reviewerSwitchUrl = null,
 } = defineProps<{
   batches?: OcrBatchSummary[]
   activeBatchId?: string | null
   extractions?: OcrExtractionItem[]
+  demoReviewers?: readonly DemoReviewerOption[]
+  currentReviewerId?: string | number | null
+  reviewerSwitchUrl?: string | null
 }>()
+
+const reviewerSelectId = useId()
+const approvalNoteId = useId()
 
 function resolveSelectedBatchId(
   list: readonly OcrBatchSummary[],
@@ -65,8 +81,41 @@ const selectedBatchId = shallowRef<string | null>(
 const isSeeding = shallowRef(false)
 const seedError = shallowRef<string | null>(null)
 const statusMessage = shallowRef<string | null>(null)
+const activeExtraction = shallowRef<OcrExtractionItem | null>(
+  extractions[0] ?? null,
+)
+const inboxSyncKey = shallowRef(0)
+
+// Four-eyes dual approval state (headless composable with heartbeat disabled so OcrBatchInbox owns polling)
+const approvalNoteInput = shallowRef<string>('')
+const fourEyesNotice = shallowRef<string | null>(null)
+const dismissedFourEyesError = shallowRef<string | null>(null)
+const isSwitchingReviewer = shallowRef(false)
+const selectedReviewerId = shallowRef<string>(
+  currentReviewerId !== null && currentReviewerId !== undefined
+    ? String(currentReviewerId)
+    : demoReviewers[0] !== undefined
+      ? String(demoReviewers[0].id)
+      : '',
+)
+
+const fourEyesInbox = useOcrBatchInbox(selectedBatchId, {
+  targetKey: 'invoice',
+  autoStartHeartbeat: false,
+  initialBatch: batches.find((batch) => batch.id === resolveSelectedBatchId(batches, activeBatchId)) ?? null,
+  initialExtractions: extractions,
+})
 
 let seedAbortController: AbortController | null = null
+
+watch(
+  () => currentReviewerId,
+  (next) => {
+    if (next !== null && next !== undefined) {
+      selectedReviewerId.value = String(next)
+    }
+  },
+)
 
 watch(
   () => batches,
@@ -164,6 +213,11 @@ function batchStatusLabel(status: OcrBatchSummary['status']): string {
 
 function selectBatch(batchId: string): void {
   selectedBatchId.value = batchId
+  const firstInBatch = localExtractions.value.find((item) => item.batch_id === batchId) ?? null
+  activeExtraction.value = firstInBatch
+  fourEyesNotice.value = null
+  dismissedFourEyesError.value = null
+  fourEyesInbox.dismissLockConflict()
   statusMessage.value = `Opened batch ${batchId}.`
 }
 
@@ -178,6 +232,14 @@ function handleBatchCompleted(completed: OcrBatchSummary): void {
 }
 
 function handleExtractionSelected(extraction: OcrExtractionItem): void {
+  const previousId = activeExtraction.value?.id ?? null
+  mergeExtractions([extraction])
+  activeExtraction.value = extraction
+  if (previousId !== extraction.id) {
+    fourEyesNotice.value = null
+    dismissedFourEyesError.value = null
+    fourEyesInbox.dismissLockConflict()
+  }
   const label = extraction.original_filename ?? extraction.id
   statusMessage.value = `Reviewing ${label}.`
 }
@@ -194,6 +256,193 @@ function mergeExtractions(incoming: readonly OcrExtractionItem[]): void {
     byId.set(item.id, item)
   }
   localExtractions.value = Array.from(byId.values())
+}
+
+const currentReviewer = computed<DemoReviewerOption | null>(() => {
+  if (demoReviewers.length === 0) {
+    return null
+  }
+  return demoReviewers.find((item) => String(item.id) === selectedReviewerId.value) ?? null
+})
+
+const fourEyesTarget = computed<OcrExtractionItem | null>(() => {
+  const current = activeExtraction.value
+  if (current === null) {
+    return activeBatchExtractions.value?.[0] ?? null
+  }
+  return localExtractions.value.find((item) => item.id === current.id) ?? current
+})
+
+const isFourEyesTerminal = computed<boolean>(() => {
+  const status = fourEyesTarget.value?.status
+  return status === 'committed' || status === 'rejected'
+})
+
+const canRunFourEyesAction = computed<boolean>(() => (
+  fourEyesTarget.value !== null &&
+  !isFourEyesTerminal.value &&
+  !fourEyesInbox.isSaving.value &&
+  fourEyesInbox.lockConflict.value === null
+))
+
+const visibleFourEyesError = computed<string | null>(() => {
+  const err = fourEyesInbox.error.value
+  if (err === null || err === dismissedFourEyesError.value) {
+    return null
+  }
+  return err
+})
+
+const isSelfApprovalError = computed<boolean>(() => {
+  const err = visibleFourEyesError.value
+  if (err === null) {
+    return false
+  }
+  return /self[- ]?approval|four[- ]?eyes|403|forbidden/i.test(err)
+})
+
+function approvalStatusMeta(status: OcrExtractionItem['status']): {
+  label: string
+  icon: string
+  badgeClass: string
+} {
+  if (status === 'committed') {
+    return { label: 'Committed', icon: '✓', badgeClass: 'ocr-confidence-high' }
+  }
+  if (status === 'pending_approval') {
+    return { label: 'Pending approval', icon: '⧗', badgeClass: 'ocr-severity-warning' }
+  }
+  if (status === 'rejected') {
+    return { label: 'Rejected', icon: '✕', badgeClass: 'ocr-severity-error' }
+  }
+  if (status === 'needs_clarification') {
+    return { label: 'Needs clarification', icon: '?', badgeClass: 'ocr-confidence-medium' }
+  }
+  if (status === 'needs_review') {
+    return { label: 'Needs review', icon: '•', badgeClass: 'ocr-confidence-medium' }
+  }
+  return { label: 'Draft', icon: '•', badgeClass: 'bg-slate-200/80 text-slate-800 dark:bg-slate-800 dark:text-slate-200' }
+}
+
+function formatIsoTimestamp(value: string | null): string | null {
+  if (!value) {
+    return null
+  }
+  const parsed = new Date(value)
+  if (Number.isNaN(parsed.getTime())) {
+    return value
+  }
+  return parsed.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
+}
+
+async function ensureExtractionTrackedForFourEyes(targetId: string): Promise<boolean> {
+  if (fourEyesInbox.extractions.value.some((item) => item.id === targetId)) {
+    return true
+  }
+  const loaded = await fourEyesInbox.reloadLatest(targetId)
+  if (loaded === null) {
+    return false
+  }
+  mergeExtractions([loaded])
+  activeExtraction.value = loaded
+  return true
+}
+
+function applyFourEyesResult(updated: OcrExtractionItem, verb: string): void {
+  mergeExtractions([updated])
+  activeExtraction.value = updated
+  inboxSyncKey.value += 1
+  approvalNoteInput.value = ''
+  const label = updated.original_filename ?? updated.id
+  const message = `${verb} ${label} (status: ${approvalStatusMeta(updated.status).label}, v${updated.version_lock}).`
+  fourEyesNotice.value = message
+  statusMessage.value = message
+}
+
+async function handleFourEyesAction(
+  action: 'request_approval' | 'approve' | 'reject',
+): Promise<void> {
+  const target = fourEyesTarget.value
+  if (target === null || fourEyesInbox.isSaving.value) {
+    return
+  }
+
+  fourEyesNotice.value = null
+  dismissedFourEyesError.value = null
+
+  const ready = await ensureExtractionTrackedForFourEyes(target.id)
+  if (!ready) {
+    return
+  }
+
+  const note = approvalNoteInput.value.trim() || undefined
+  let updated: OcrExtractionItem | null = null
+  let verb = 'Updated'
+
+  if (action === 'request_approval') {
+    verb = 'Requested approval for'
+    updated = await fourEyesInbox.requestApproval(target.id, note)
+  } else if (action === 'approve') {
+    verb = 'Approved (four-eyes)'
+    updated = await fourEyesInbox.approveFourEyes(target.id, note)
+  } else {
+    verb = 'Rejected (four-eyes)'
+    updated = await fourEyesInbox.rejectFourEyes(target.id, note)
+  }
+
+  if (updated !== null) {
+    applyFourEyesResult(updated, verb)
+  }
+}
+
+async function handleFourEyesReloadLatest(): Promise<void> {
+  const targetId = fourEyesInbox.lockConflict.value?.extraction_id ?? fourEyesTarget.value?.id
+  if (!targetId) {
+    return
+  }
+  dismissedFourEyesError.value = null
+  const reloaded = await fourEyesInbox.reloadLatest(targetId)
+  if (reloaded !== null) {
+    mergeExtractions([reloaded])
+    activeExtraction.value = reloaded
+    inboxSyncKey.value += 1
+    fourEyesNotice.value = `Reloaded latest version (v${reloaded.version_lock}).`
+    statusMessage.value = fourEyesNotice.value
+  }
+}
+
+function handleSwitchReviewer(): void {
+  const chosen = currentReviewer.value
+  if (chosen === null || isSwitchingReviewer.value) {
+    return
+  }
+
+  if (reviewerSwitchUrl) {
+    isSwitchingReviewer.value = true
+    statusMessage.value = `Switching active reviewer to ${chosen.name}...`
+    router.post(
+      reviewerSwitchUrl,
+      { reviewer_id: chosen.id },
+      {
+        preserveScroll: true,
+        onError: (errors) => {
+          const first = Object.values(errors)[0]
+          seedError.value = first ?? 'Unable to switch reviewer.'
+        },
+        onSuccess: () => {
+          fourEyesNotice.value = `Switched active reviewer to ${chosen.name}.`
+          statusMessage.value = fourEyesNotice.value
+        },
+        onFinish: () => {
+          isSwitchingReviewer.value = false
+        },
+      },
+    )
+    return
+  }
+
+  fourEyesNotice.value = `Selected reviewer "${chosen.name}" locally. Server-side session switching activates when backend provides reviewerSwitchUrl.`
+  statusMessage.value = fourEyesNotice.value
 }
 
 async function handleSeedSampleBatch(): Promise<void> {
@@ -237,12 +486,14 @@ async function handleSeedSampleBatch(): Promise<void> {
 
         if (createdExtractions.length > 0) {
           mergeExtractions(createdExtractions)
+          activeExtraction.value = createdExtractions[0] ?? null
         }
 
         if (createdBatch !== null) {
           const withoutDuplicate = localBatches.value.filter((item) => item.id !== createdBatch.id)
           localBatches.value = [createdBatch, ...withoutDuplicate]
           selectedBatchId.value = createdBatch.id
+          inboxSyncKey.value += 1
           statusMessage.value = `Created sample batch ${createdBatch.id} (${createdBatch.total_files} docs).`
         } else if (typeof payload['batch_id'] === 'string') {
           selectedBatchId.value = payload['batch_id']
@@ -288,11 +539,11 @@ onBeforeUnmount(() => {
             Batch review queue
           </h1>
           <span class="rounded-md border border-(--demo-border) bg-(--demo-surface-inset) px-2 py-0.5 text-xs font-medium text-slate-700 dark:text-slate-300">
-            Workspace E · v1.1
+            Workspace E · v2.0
           </span>
         </div>
         <p class="mt-1.5 text-sm leading-relaxed text-slate-600 dark:text-slate-300">
-          Multi-file batch ingestion, reviewer heartbeats, optimistic version-lock conflict recovery, and keyboard triage (J/K/A).
+          Multi-file batch ingestion, reviewer heartbeats, optimistic version-lock conflict recovery, four-eyes dual approval, and keyboard triage (J/K/A).
         </p>
       </div>
 
@@ -481,10 +732,10 @@ onBeforeUnmount(() => {
         </ul>
       </section>
 
-      <div class="min-w-0 lg:col-span-8">
+      <div class="flex min-w-0 flex-col gap-5 lg:col-span-8">
         <OcrBatchInbox
           v-if="activeBatch"
-          :key="activeBatch.id"
+          :key="`${activeBatch.id}-${inboxSyncKey}`"
           :batch-id="activeBatch.id"
           :target-key="activeBatch.target_key"
           :initial-batch="activeBatch"
@@ -492,6 +743,213 @@ onBeforeUnmount(() => {
           @batch-completed="handleBatchCompleted"
           @extraction-selected="handleExtractionSelected"
         />
+
+        <!-- Four-Eyes Dual Approval Controls -->
+        <section
+          v-if="fourEyesTarget"
+          aria-labelledby="four-eyes-heading"
+          class="demo-workspace-surface flex flex-col gap-4 p-5"
+        >
+          <div class="flex flex-wrap items-start justify-between gap-3 border-b border-(--demo-border) pb-3">
+            <div>
+              <div class="flex flex-wrap items-center gap-2">
+                <h2
+                  id="four-eyes-heading"
+                  class="text-base font-semibold tracking-tight text-slate-900 dark:text-slate-50"
+                >
+                  Four-Eyes Dual Approval
+                </h2>
+                <span
+                  class="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-xs font-semibold"
+                  :class="approvalStatusMeta(fourEyesTarget.status).badgeClass"
+                >
+                  <span aria-hidden="true">{{ approvalStatusMeta(fourEyesTarget.status).icon }}</span>
+                  <span>{{ approvalStatusMeta(fourEyesTarget.status).label }}</span>
+                </span>
+                <span class="rounded bg-slate-200/80 px-1.5 py-0.5 font-mono text-[11px] font-medium tabular-nums text-slate-800 dark:bg-slate-800 dark:text-slate-200">
+                  v{{ fourEyesTarget.version_lock }}
+                </span>
+              </div>
+              <p class="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+                Active extraction: <strong class="font-medium text-slate-900 dark:text-slate-100">{{ fourEyesTarget.original_filename ?? fourEyesTarget.id }}</strong>.
+                Under four-eyes dual control, a second reviewer must approve or reject pending extractions.
+              </p>
+            </div>
+
+            <!-- Optional Demo Reviewer Switcher -->
+            <div
+              v-if="demoReviewers.length > 0"
+              class="flex flex-wrap items-end gap-2 rounded-lg border border-(--demo-border) bg-(--demo-surface-inset) p-2.5"
+            >
+              <div class="flex flex-col gap-1">
+                <label
+                  :for="reviewerSelectId"
+                  class="text-[11px] font-medium text-slate-700 dark:text-slate-300"
+                >
+                  Demo reviewer
+                </label>
+                <select
+                  :id="reviewerSelectId"
+                  v-model="selectedReviewerId"
+                  :disabled="isSwitchingReviewer"
+                  class="demo-control-input min-h-8 min-w-44 px-2 py-1 text-xs font-medium"
+                >
+                  <option
+                    v-for="reviewer in demoReviewers"
+                    :key="String(reviewer.id)"
+                    :value="String(reviewer.id)"
+                  >
+                    {{ reviewer.name }}{{ reviewer.role ? ` (${reviewer.role})` : '' }}
+                  </option>
+                </select>
+              </div>
+              <button
+                type="button"
+                :disabled="isSwitchingReviewer || !selectedReviewerId"
+                :aria-busy="isSwitchingReviewer"
+                class="ocr-focus-ring inline-flex min-h-8 items-center rounded-lg border border-(--demo-control-border) bg-(--demo-surface) px-2.5 py-1 text-xs font-semibold text-slate-800 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-60 dark:text-slate-100 dark:hover:bg-slate-800"
+                @click="handleSwitchReviewer"
+              >
+                {{ isSwitchingReviewer ? 'Switching...' : 'Switch reviewer' }}
+              </button>
+            </div>
+          </div>
+
+          <!-- Four-Eyes Status / 403 / 409 Alert Live Region -->
+          <div aria-live="polite" class="flex flex-col gap-2">
+            <div
+              v-if="fourEyesInbox.lockConflict.value"
+              role="alert"
+              class="ocr-severity-error flex flex-wrap items-center justify-between gap-3 rounded-lg px-4 py-3 text-xs"
+            >
+              <div class="flex flex-col gap-0.5">
+                <p class="flex items-center gap-1.5 font-semibold">
+                  <span aria-hidden="true">⚠</span>
+                  <span>Version conflict detected (HTTP 409)</span>
+                </p>
+                <p>{{ fourEyesInbox.lockConflict.value.message }}</p>
+                <p v-if="fourEyesInbox.lockConflict.value.locked_by" class="opacity-90">
+                  Locked by: <strong class="font-semibold">{{ fourEyesInbox.lockConflict.value.locked_by }}</strong>
+                </p>
+                <p v-if="fourEyesInbox.lockConflict.value.current_version_lock !== null" class="font-mono tabular-nums">
+                  Latest version: v{{ fourEyesInbox.lockConflict.value.current_version_lock }}
+                </p>
+              </div>
+              <button
+                type="button"
+                :disabled="fourEyesInbox.isSaving.value"
+                class="ocr-focus-ring inline-flex min-h-8 items-center rounded-lg border border-(--demo-control-border) bg-(--demo-surface) px-3 py-1.5 text-xs font-semibold text-slate-900 hover:bg-slate-100 disabled:opacity-60 dark:text-slate-100 dark:hover:bg-slate-800"
+                @click="handleFourEyesReloadLatest"
+              >
+                Reload latest
+              </button>
+            </div>
+
+            <div
+              v-if="visibleFourEyesError"
+              role="alert"
+              class="ocr-severity-error flex flex-wrap items-center justify-between gap-3 rounded-lg px-4 py-3 text-xs"
+            >
+              <div class="flex flex-col gap-0.5">
+                <p class="flex items-center gap-1.5 font-semibold">
+                  <span aria-hidden="true">⛔</span>
+                  <span>
+                    {{ isSelfApprovalError ? 'Four-eyes self-approval blocked (HTTP 403)' : 'Dual approval error' }}
+                  </span>
+                </p>
+                <p>{{ visibleFourEyesError }}</p>
+              </div>
+              <button
+                type="button"
+                class="ocr-focus-ring min-h-7 rounded px-2 py-0.5 text-xs font-semibold underline underline-offset-2"
+                @click="dismissedFourEyesError = visibleFourEyesError"
+              >
+                Dismiss
+              </button>
+            </div>
+
+            <p
+              v-if="fourEyesNotice"
+              role="status"
+              class="rounded-lg border border-(--demo-border) bg-(--demo-surface-inset) px-4 py-2 text-xs font-medium text-slate-800 dark:text-slate-100"
+            >
+              {{ fourEyesNotice }}
+            </p>
+          </div>
+
+          <dl
+            v-if="fourEyesTarget.committed_by_user_id || fourEyesTarget.approved_by_user_id || fourEyesTarget.approved_at"
+            class="grid grid-cols-1 gap-2 rounded-lg border border-(--demo-border) bg-(--demo-surface-inset) px-3.5 py-2.5 text-xs sm:grid-cols-3"
+          >
+            <div>
+              <dt class="text-slate-600 dark:text-slate-400">Submitted / committed by</dt>
+              <dd class="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                {{ fourEyesTarget.committed_by_user_id ?? '—' }}
+              </dd>
+            </div>
+            <div>
+              <dt class="text-slate-600 dark:text-slate-400">Approved by</dt>
+              <dd class="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                {{ fourEyesTarget.approved_by_user_id ?? '—' }}
+              </dd>
+            </div>
+            <div>
+              <dt class="text-slate-600 dark:text-slate-400">Approved at</dt>
+              <dd class="font-semibold text-slate-900 dark:text-slate-100">
+                {{ formatIsoTimestamp(fourEyesTarget.approved_at) ?? '—' }}
+              </dd>
+            </div>
+          </dl>
+
+          <div class="flex flex-col gap-1.5">
+            <label
+              :for="approvalNoteId"
+              class="text-xs font-medium text-slate-700 dark:text-slate-300"
+            >
+              Approval reason or reviewer note (optional)
+            </label>
+            <textarea
+              :id="approvalNoteId"
+              v-model="approvalNoteInput"
+              rows="2"
+              :disabled="fourEyesInbox.isSaving.value"
+              placeholder="Document verification reason, exception note, or rejection feedback..."
+              class="demo-control-input w-full px-3 py-2 text-xs"
+            />
+          </div>
+
+          <div class="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              :disabled="!canRunFourEyesAction"
+              :aria-busy="fourEyesInbox.isSaving.value"
+              class="ocr-focus-ring inline-flex min-h-8 items-center rounded-lg border border-(--demo-control-border) bg-(--demo-surface) px-3.5 py-1.5 text-xs font-semibold text-slate-900 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-60 dark:text-slate-100 dark:hover:bg-slate-800"
+              @click="handleFourEyesAction('request_approval')"
+            >
+              Request approval
+            </button>
+
+            <button
+              type="button"
+              :disabled="!canRunFourEyesAction"
+              :aria-busy="fourEyesInbox.isSaving.value"
+              class="ocr-focus-ring inline-flex min-h-8 items-center rounded-lg bg-teal-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-60 dark:bg-teal-500 dark:text-slate-950 dark:hover:bg-teal-400"
+              @click="handleFourEyesAction('approve')"
+            >
+              Approve (four-eyes)
+            </button>
+
+            <button
+              type="button"
+              :disabled="!canRunFourEyesAction"
+              :aria-busy="fourEyesInbox.isSaving.value"
+              class="ocr-focus-ring inline-flex min-h-8 items-center rounded-lg border border-red-700 bg-red-50 px-3.5 py-1.5 text-xs font-semibold text-red-900 hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-60 dark:border-red-400 dark:bg-red-950/60 dark:text-red-100 dark:hover:bg-red-900/60"
+              @click="handleFourEyesAction('reject')"
+            >
+              Reject (four-eyes)
+            </button>
+          </div>
+        </section>
       </div>
     </div>
   </div>
