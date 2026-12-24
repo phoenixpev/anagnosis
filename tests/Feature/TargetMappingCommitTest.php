@@ -418,14 +418,15 @@ it('preserves boot-time inline OcrTarget::make() definitions across OcrServicePr
     OcrFake::fake();
     expect($ocrManager->isFaked())->toBeTrue();
 
-    event(new $requestEvent(app()));
+    // class_alias() instances report their original stub name via get_class(), so dispatch under the aliased Octane class name.
+    app('events')->dispatch($requestEvent, [new $requestEvent(app())]);
     expect($ocrManager->isFaked())->toBeFalse();
     expect($registry->get('boot_inline_persist'))->toBe($inlineTarget);
 
     OcrFake::fake();
     expect($ocrManager->isFaked())->toBeTrue();
 
-    event(new $taskEvent(app()));
+    app('events')->dispatch($taskEvent, [new $taskEvent(app())]);
     expect($ocrManager->isFaked())->toBeFalse();
     expect($registry->get('boot_inline_persist'))->toBe($inlineTarget);
 });
