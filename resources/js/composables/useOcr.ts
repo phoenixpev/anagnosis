@@ -1,0 +1,895 @@
+/**
+ * Headless OCR lifecycle composable managing capabilities, server uploads,
+ * password-protected PDF retries, polling, cancellation, region re-OCR,
+ * template application, and local `browser_wasm` execution via Web Worker.
+ */
+
+import { computed, getCurrentScope, onScopeDispose, readonly, shallowRef } from 'vue';
+import type { ComputedRef, DeepReadonly, Ref } from 'vue';
+import type {
+  BoundingBox,
+  CapabilitiesPayload,
+  OcrPageResult,
+  OcrProfile,
+  OcrResult,
+  OcrWord,
+  PdfTextLayerMode,
+  ScanProgress,
+  ScanResponse,
+  WorkerRequest,
+  WorkerResponse,
+} from '../types';
+import {
+  DEFAULT_OCR_PREFIX,
+  isAbortError,
+  joinOcrUrl,
+  OcrApiError,
+  ocrFetch,
+  ocrFetchJson,
+} from '../utils/http';
+import { scanPii } from '../utils/piiScanner';
+
+export type UseOcrStatus =
+  | 'idle'
+  | 'uploading'
+  | 'queued'
+  | 'processing'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | 'password_required';
+
+export interface UseOcrOptions {
+  prefix?: string;
+  driver?: string;
+  profile?: OcrProfile;
+  targetKey?: string;
+  languages?: string[];
+  pollIntervalMs?: number;
+  maxPollAttempts?: number;
+  workerFactory?: () => Worker;
+}
+
+export interface UploadScanOptions {
+  driver?: string;
+  profile?: OcrProfile;
+  languages?: string[];
+  pdfTextLayerMode?: PdfTextLayerMode;
+  pdfPassword?: string;
+  targetKey?: string;
+  templateId?: string;
+  deferred?: boolean;
+  async?: boolean;
+  fixtureKey?: string;
+  preprocessOverrides?: Record<string, unknown>;
+  zeroServerImage?: boolean;
+  syncToServer?: boolean;
+}
+
+export interface BrowserWasmScanOptions {
+  profile?: OcrProfile;
+  languages?: string[];
+  pdfPassword?: string;
+  pdfScale?: number;
+  pdfWorkerSrc?: string;
+  workerPath?: string;
+  corePath?: string;
+  langPath?: string;
+  syncToServer?: boolean;
+  zeroServerImage?: boolean;
+}
+
+export interface ReocrRegionResponse {
+  page: number;
+  bbox: BoundingBox;
+  text: string;
+  words: OcrWord[];
+  average_confidence: number;
+  page_result?: OcrPageResult;
+}
+
+export interface UseOcrReturn {
+  capabilities: DeepReadonly<Ref<CapabilitiesPayload | null>>;
+  scan: DeepReadonly<Ref<ScanResponse | null>>;
+  status: Readonly<Ref<UseOcrStatus>>;
+  progress: DeepReadonly<Ref<ScanProgress | null>>;
+  isScanning: ComputedRef<boolean>;
+  error: Readonly<Ref<string | null>>;
+  requiresPassword: Readonly<Ref<boolean>>;
+  refreshCapabilities: () => Promise<CapabilitiesPayload | null>;
+  upload: (files: File | File[], opts?: UploadScanOptions) => Promise<ScanResponse | null>;
+  submitPassword: (password: string) => Promise<ScanResponse | null>;
+  cancel: () => void;
+  reocrRegion: (
+    page: number,
+    bbox: BoundingBox,
+    overrides?: Record<string, unknown>,
+  ) => Promise<ReocrRegionResponse | null>;
+  applyTemplate: (templateId: string) => Promise<ScanResponse | null>;
+  scanWithBrowserWasm: (file: File, opts?: BrowserWasmScanOptions) => Promise<OcrResult | null>;
+}
+
+function createRequestId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+
+  return `req_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+async function computeSha256Hex(buffer: ArrayBuffer): Promise<string> {
+  if (typeof crypto === 'undefined' || crypto.subtle === undefined) {
+    return '';
+  }
+
+  try {
+    const digest = await crypto.subtle.digest('SHA-256', buffer);
+    const bytes = new Uint8Array(digest);
+    return Array.from(bytes)
+      .map((byte) => byte.toString(16).padStart(2, '0'))
+      .join('');
+  } catch {
+    return '';
+  }
+}
+
+function delayWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new DOMException('Polling aborted.', 'AbortError'));
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(new DOMException('Polling aborted.', 'AbortError'));
+    };
+
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function isPdfFile(file: File): boolean {
+  return (
+    file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')
+  );
+}
+
+export function useOcr(options: UseOcrOptions = {}): UseOcrReturn {
+  const prefix = options.prefix ?? DEFAULT_OCR_PREFIX;
+  const pollIntervalMs = options.pollIntervalMs ?? 800;
+  const maxPollAttempts = options.maxPollAttempts ?? 120;
+
+  const capabilities = shallowRef<CapabilitiesPayload | null>(null);
+  const scan = shallowRef<ScanResponse | null>(null);
+  const status = shallowRef<UseOcrStatus>('idle');
+  const progress = shallowRef<ScanProgress | null>(null);
+  const error = shallowRef<string | null>(null);
+  const requiresPassword = shallowRef<boolean>(false);
+
+  const isScanning = computed(
+    () =>
+      status.value === 'uploading' ||
+      status.value === 'queued' ||
+      status.value === 'processing',
+  );
+
+  let activeController: AbortController | null = null;
+  let activeWorker: Worker | null = null;
+  let activeWorkerRequestId: string | null = null;
+  let requestSeq = 0;
+
+  // Retained in-memory only while awaiting a password retry; cleared immediately after success or cancel.
+  let pendingPasswordFiles: File[] | null = null;
+  let pendingPasswordOptions: UploadScanOptions | undefined;
+
+  const terminateWorker = (): void => {
+    if (activeWorker !== null) {
+      if (activeWorkerRequestId !== null) {
+        try {
+          const msg: WorkerRequest = {
+            type: 'cancel',
+            request_id: activeWorkerRequestId,
+          };
+          activeWorker.postMessage(msg);
+        } catch {
+          // Ignore worker postMessage errors during teardown.
+        }
+      }
+      activeWorker.terminate();
+      activeWorker = null;
+      activeWorkerRequestId = null;
+    }
+  };
+
+  const abortActiveRequest = (): void => {
+    if (activeController !== null) {
+      activeController.abort();
+      activeController = null;
+    }
+    terminateWorker();
+  };
+
+  const cancel = (): void => {
+    requestSeq += 1;
+    abortActiveRequest();
+    pendingPasswordFiles = null;
+    pendingPasswordOptions = undefined;
+    requiresPassword.value = false;
+    if (isScanning.value) {
+      status.value = 'cancelled';
+    }
+  };
+
+  const refreshCapabilities = async (): Promise<CapabilitiesPayload | null> => {
+    try {
+      const { data } = await ocrFetchJson<CapabilitiesPayload>(
+        joinOcrUrl(prefix, '/capabilities'),
+        { method: 'GET' },
+      );
+      capabilities.value = data;
+      return data;
+    } catch (cause) {
+      if (isAbortError(cause)) {
+        return null;
+      }
+      error.value = cause instanceof Error ? cause.message : 'Failed to load OCR capabilities.';
+      return null;
+    }
+  };
+
+  const pollUntilComplete = async (
+    scanId: string,
+    seq: number,
+    signal: AbortSignal,
+  ): Promise<ScanResponse | null> => {
+    for (let attempt = 0; attempt < maxPollAttempts; attempt += 1) {
+      await delayWithAbort(pollIntervalMs, signal);
+      if (seq !== requestSeq || signal.aborted) {
+        return null;
+      }
+
+      const { data } = await ocrFetchJson<ScanResponse>(
+        joinOcrUrl(prefix, `/scans/${encodeURIComponent(scanId)}`),
+        { method: 'GET', signal },
+      );
+
+      if (seq !== requestSeq) {
+        return null;
+      }
+
+      scan.value = data;
+      progress.value = data.progress;
+
+      if (data.requires_password) {
+        requiresPassword.value = true;
+        status.value = 'password_required';
+        return data;
+      }
+
+      if (data.status === 'completed') {
+        status.value = 'completed';
+        return data;
+      }
+
+      if (data.status === 'failed') {
+        status.value = 'failed';
+        error.value = 'OCR processing failed.';
+        return data;
+      }
+
+      status.value = data.status === 'queued' ? 'queued' : 'processing';
+    }
+
+    status.value = 'failed';
+    error.value = 'Timed out waiting for OCR scan completion.';
+    return scan.value;
+  };
+
+  const buildUploadFormData = (files: readonly File[], opts: UploadScanOptions): FormData => {
+    const formData = new FormData();
+
+    if (files.length === 1 && files[0] !== undefined) {
+      formData.append('file', files[0]);
+    } else {
+      for (const file of files) {
+        formData.append('files[]', file);
+      }
+    }
+
+    const driver = opts.driver ?? options.driver;
+    const profile = opts.profile ?? options.profile;
+    const targetKey = opts.targetKey ?? options.targetKey;
+    const languages = opts.languages ?? options.languages;
+
+    if (driver !== undefined && driver !== '') {
+      formData.append('driver', driver);
+    }
+    if (profile !== undefined) {
+      formData.append('profile', profile);
+    }
+    if (targetKey !== undefined && targetKey !== '') {
+      formData.append('target_key', targetKey);
+    }
+    if (languages !== undefined) {
+      for (const lang of languages) {
+        formData.append('languages[]', lang);
+      }
+    }
+    if (opts.pdfTextLayerMode !== undefined) {
+      formData.append('pdf_text_layer_mode', opts.pdfTextLayerMode);
+    }
+    if (opts.pdfPassword !== undefined && opts.pdfPassword.length > 0) {
+      formData.append('pdf_password', opts.pdfPassword);
+    }
+    if (opts.templateId !== undefined && opts.templateId !== '') {
+      formData.append('template_id', opts.templateId);
+    }
+    if (opts.deferred === true) {
+      formData.append('deferred', '1');
+    }
+    if (opts.async === true) {
+      formData.append('async', '1');
+    }
+    if (opts.fixtureKey !== undefined && opts.fixtureKey !== '') {
+      formData.append('fixture_key', opts.fixtureKey);
+    }
+    if (opts.preprocessOverrides !== undefined) {
+      formData.append('preprocess_overrides', JSON.stringify(opts.preprocessOverrides));
+    }
+
+    return formData;
+  };
+
+  const syncBrowserResultToServer = async (
+    result: OcrResult,
+    zeroServerImage: boolean,
+    signal: AbortSignal,
+  ): Promise<ScanResponse> => {
+    const { data } = await ocrFetchJson<ScanResponse>(joinOcrUrl(prefix, '/scans'), {
+      method: 'POST',
+      signal,
+      body: JSON.stringify({
+        driver: 'browser_wasm',
+        browser_result: result,
+        zero_server_image: zeroServerImage,
+      }),
+    });
+
+    return data;
+  };
+
+  const sendWorkerMessage = <T extends WorkerResponse>(
+    worker: Worker,
+    request: WorkerRequest,
+    matchTypes: ReadonlyArray<WorkerResponse['type']>,
+    onProgress?: (progressMsg: Extract<WorkerResponse, { type: 'progress' }>) => void,
+  ): Promise<T> => {
+    return new Promise<T>((resolve, reject) => {
+      activeWorkerRequestId = request.request_id;
+
+      const cleanup = (): void => {
+        worker.removeEventListener('message', onMessage);
+        worker.removeEventListener('error', onError);
+      };
+
+      const onMessage = (event: MessageEvent<WorkerResponse>): void => {
+        const msg = event.data;
+        if (msg.request_id !== request.request_id) {
+          return;
+        }
+
+        if (msg.type === 'progress') {
+          onProgress?.(msg);
+          return;
+        }
+
+        if (msg.type === 'error') {
+          cleanup();
+          const err = new Error(msg.message);
+          err.name = msg.code === 'password_required' ? 'PasswordRequiredError' : 'WorkerError';
+          reject(err);
+          return;
+        }
+
+        if (msg.type === 'cancelled') {
+          cleanup();
+          reject(new DOMException('Browser WASM OCR cancelled.', 'AbortError'));
+          return;
+        }
+
+        if (matchTypes.includes(msg.type)) {
+          cleanup();
+          resolve(msg as T);
+        }
+      };
+
+      const onError = (event: ErrorEvent): void => {
+        cleanup();
+        reject(new Error(event.message || 'Browser WASM OCR worker error.'));
+      };
+
+      worker.addEventListener('message', onMessage);
+      worker.addEventListener('error', onError);
+      worker.postMessage(request);
+    });
+  };
+
+  const createBrowserWorker = (): Worker => {
+    if (options.workerFactory !== undefined) {
+      return options.workerFactory();
+    }
+
+    return new Worker(new URL('../workers/tesseract.worker.ts', import.meta.url), {
+      type: 'module',
+    });
+  };
+
+  const scanWithBrowserWasm = async (
+    file: File,
+    opts: BrowserWasmScanOptions = {},
+  ): Promise<OcrResult | null> => {
+    abortActiveRequest();
+    const seq = ++requestSeq;
+    const controller = new AbortController();
+    activeController = controller;
+
+    error.value = null;
+    requiresPassword.value = false;
+    status.value = 'processing';
+    progress.value = { processed_pages: 0, total_pages: 1, percent: 0 };
+
+    const startedAt = performance.now();
+    const worker = createBrowserWorker();
+    activeWorker = worker;
+
+    try {
+      const languages = opts.languages ?? options.languages ?? ['eng'];
+      const profile = opts.profile ?? options.profile ?? 'balanced';
+
+      await sendWorkerMessage<Extract<WorkerResponse, { type: 'ready' }>>(
+        worker,
+        {
+          type: 'init',
+          request_id: createRequestId(),
+          languages,
+          worker_path: opts.workerPath,
+          core_path: opts.corePath,
+          lang_path: opts.langPath,
+        },
+        ['ready'],
+        (msg) => {
+          if (seq === requestSeq) {
+            progress.value = {
+              processed_pages: 0,
+              total_pages: 1,
+              percent: Math.round(msg.progress * 20),
+            };
+          }
+        },
+      );
+
+      if (seq !== requestSeq || controller.signal.aborted) {
+        return null;
+      }
+
+      const fileBuffer = await file.arrayBuffer();
+      const fileHash = await computeSha256Hex(fileBuffer.slice(0));
+      const pages: OcrPageResult[] = [];
+
+      if (isPdfFile(file)) {
+        let pageNumber = 1;
+        let totalPages = 1;
+
+        while (pageNumber <= totalPages) {
+          const rendered = await sendWorkerMessage<
+            Extract<WorkerResponse, { type: 'pdf_page_rendered' }>
+          >(
+            worker,
+            {
+              type: 'render_pdf_page',
+              request_id: createRequestId(),
+              page_number: pageNumber,
+              pdf_data: fileBuffer.slice(0),
+              scale: opts.pdfScale ?? 2.0,
+              password: opts.pdfPassword,
+              pdf_worker_src: opts.pdfWorkerSrc,
+            },
+            ['pdf_page_rendered'],
+          );
+
+          totalPages = rendered.total_pages;
+
+          const recognized = await sendWorkerMessage<Extract<WorkerResponse, { type: 'result' }>>(
+            worker,
+            {
+              type: 'recognize',
+              request_id: createRequestId(),
+              page_number: pageNumber,
+              image: rendered.image_blob,
+              profile,
+              languages,
+              width_px: rendered.width_px,
+              height_px: rendered.height_px,
+            },
+            ['result'],
+            (msg) => {
+              if (seq === requestSeq) {
+                const pageFraction = (pageNumber - 1 + msg.progress) / Math.max(1, totalPages);
+                progress.value = {
+                  processed_pages: pageNumber - 1,
+                  total_pages: totalPages,
+                  percent: Math.round(20 + pageFraction * 80),
+                };
+              }
+            },
+          );
+
+          pages.push(recognized.page);
+          progress.value = {
+            processed_pages: pageNumber,
+            total_pages: totalPages,
+            percent: Math.round(20 + (pageNumber / Math.max(1, totalPages)) * 80),
+          };
+          pageNumber += 1;
+        }
+      } else {
+        const recognized = await sendWorkerMessage<Extract<WorkerResponse, { type: 'result' }>>(
+          worker,
+          {
+            type: 'recognize',
+            request_id: createRequestId(),
+            page_number: 1,
+            image: file,
+            profile,
+            languages,
+          },
+          ['result'],
+          (msg) => {
+            if (seq === requestSeq) {
+              progress.value = {
+                processed_pages: 0,
+                total_pages: 1,
+                percent: Math.round(20 + msg.progress * 80),
+              };
+            }
+          },
+        );
+        pages.push(recognized.page);
+      }
+
+      if (seq !== requestSeq || controller.signal.aborted) {
+        return null;
+      }
+
+      const fullText = pages
+        .map((page) => page.lines.map((line) => line.text).join('\n'))
+        .join('\n\n')
+        .trim();
+      const averageConfidence =
+        pages.length > 0
+          ? Number(
+              (
+                pages.reduce((sum, page) => sum + page.average_confidence, 0) / pages.length
+              ).toFixed(4),
+            )
+          : 0;
+
+      const ocrResult: OcrResult = {
+        id: createRequestId(),
+        text: fullText,
+        markdown: null,
+        average_confidence: averageConfidence,
+        file_hash: fileHash,
+        pages,
+        quality_report: {
+          overall_score: Math.round(averageConfidence * 100),
+          estimated_dpi: 300,
+          skew_angle_degrees: 0,
+          contrast_ratio: 0,
+          lighting_variance: 0,
+          blur_score: 0,
+          ink_coverage_ratio: 0,
+          tips: [],
+        },
+        structured_payload: null,
+        barcodes: [],
+        figures: [],
+        template_match: null,
+        extracted_fields: {},
+        trace: {
+          engine: 'tesseract.js',
+          driver: 'browser_wasm',
+          data_locality: 'browser',
+          stage_timings_ms: {
+            ocr: Math.max(0, Math.round(performance.now() - startedAt)),
+          },
+          cache_hit: false,
+          retry_count: 0,
+        },
+        duplicate_of: null,
+        warnings: [],
+      };
+
+      const piiFindings = pages.flatMap((page) =>
+        scanPii(
+          page.lines.map((line) => line.text).join('\n'),
+          page.page_number,
+        ),
+      );
+
+      if (opts.syncToServer === true) {
+        const serverScan = await syncBrowserResultToServer(
+          ocrResult,
+          opts.zeroServerImage ?? true,
+          controller.signal,
+        );
+        scan.value = serverScan;
+      } else {
+        scan.value = {
+          scan_id: ocrResult.id,
+          status: 'completed',
+          progress: {
+            processed_pages: pages.length,
+            total_pages: pages.length,
+            percent: 100,
+          },
+          requires_password: false,
+          original_filename: file.name,
+          preview_urls: {},
+          redacted_preview_urls: {},
+          pii_findings: piiFindings,
+          result: ocrResult,
+        };
+      }
+
+      pendingPasswordFiles = null;
+      pendingPasswordOptions = undefined;
+      progress.value = {
+        processed_pages: pages.length,
+        total_pages: pages.length,
+        percent: 100,
+      };
+      status.value = 'completed';
+
+      return ocrResult;
+    } catch (cause) {
+      if (isAbortError(cause) || seq !== requestSeq) {
+        if (seq === requestSeq) {
+          status.value = 'cancelled';
+        }
+        return null;
+      }
+
+      if (cause instanceof Error && cause.name === 'PasswordRequiredError') {
+        pendingPasswordFiles = [file];
+        pendingPasswordOptions = {
+          driver: 'browser_wasm',
+          profile: opts.profile,
+          languages: opts.languages,
+          zeroServerImage: opts.zeroServerImage,
+          syncToServer: opts.syncToServer,
+        };
+        requiresPassword.value = true;
+        status.value = 'password_required';
+        error.value = cause.message;
+        return null;
+      }
+
+      status.value = 'failed';
+      error.value = cause instanceof Error ? cause.message : 'Browser WASM OCR scan failed.';
+      return null;
+    } finally {
+      if (activeWorker === worker) {
+        terminateWorker();
+      }
+      if (activeController === controller) {
+        activeController = null;
+      }
+    }
+  };
+
+  const upload = async (
+    files: File | File[],
+    opts: UploadScanOptions = {},
+  ): Promise<ScanResponse | null> => {
+    const fileList = Array.isArray(files) ? files : [files];
+    if (fileList.length === 0) {
+      error.value = 'Please select at least one file to scan.';
+      return null;
+    }
+
+    const effectiveDriver = opts.driver ?? options.driver;
+    if (effectiveDriver === 'browser_wasm' && fileList.length === 1 && fileList[0] !== undefined) {
+      const wasmResult = await scanWithBrowserWasm(fileList[0], {
+        profile: opts.profile,
+        languages: opts.languages,
+        pdfPassword: opts.pdfPassword,
+        syncToServer: opts.syncToServer ?? false,
+        zeroServerImage: opts.zeroServerImage ?? true,
+      });
+
+      return wasmResult !== null ? scan.value : null;
+    }
+
+    abortActiveRequest();
+    const seq = ++requestSeq;
+    const controller = new AbortController();
+    activeController = controller;
+
+    error.value = null;
+    requiresPassword.value = false;
+    status.value = 'uploading';
+    progress.value = { processed_pages: 0, total_pages: fileList.length, percent: 0 };
+
+    try {
+      const formData = buildUploadFormData(fileList, opts);
+      const { status: httpStatus, data } = await ocrFetchJson<ScanResponse>(
+        joinOcrUrl(prefix, '/scans'),
+        {
+          method: 'POST',
+          body: formData,
+          signal: controller.signal,
+        },
+      );
+
+      if (seq !== requestSeq) {
+        return null;
+      }
+
+      scan.value = data;
+      progress.value = data.progress;
+
+      if (data.requires_password) {
+        pendingPasswordFiles = [...fileList];
+        pendingPasswordOptions = { ...opts, pdfPassword: undefined };
+        requiresPassword.value = true;
+        status.value = 'password_required';
+        return data;
+      }
+
+      pendingPasswordFiles = null;
+      pendingPasswordOptions = undefined;
+
+      if (httpStatus === 202 || data.status === 'queued' || data.status === 'processing') {
+        status.value = data.status === 'queued' ? 'queued' : 'processing';
+        return await pollUntilComplete(data.scan_id, seq, controller.signal);
+      }
+
+      status.value = data.status === 'failed' ? 'failed' : 'completed';
+      return data;
+    } catch (cause) {
+      if (isAbortError(cause) || seq !== requestSeq) {
+        if (seq === requestSeq) {
+          status.value = 'cancelled';
+        }
+        return null;
+      }
+
+      if (cause instanceof OcrApiError && cause.code === 'pdf_password_required') {
+        pendingPasswordFiles = [...fileList];
+        pendingPasswordOptions = { ...opts, pdfPassword: undefined };
+        requiresPassword.value = true;
+        status.value = 'password_required';
+        error.value = cause.message;
+        return null;
+      }
+
+      status.value = 'failed';
+      error.value = cause instanceof Error ? cause.message : 'OCR upload failed.';
+      return null;
+    } finally {
+      if (activeController === controller) {
+        activeController = null;
+      }
+    }
+  };
+
+  const submitPassword = async (password: string): Promise<ScanResponse | null> => {
+    const files = pendingPasswordFiles;
+    const savedOptions = pendingPasswordOptions ?? {};
+
+    if (files === null || files.length === 0) {
+      error.value = 'No password-protected document is awaiting unlock.';
+      return null;
+    }
+
+    const transientPassword = password;
+    return await upload(files, {
+      ...savedOptions,
+      pdfPassword: transientPassword,
+    });
+  };
+
+  const reocrRegion = async (
+    page: number,
+    bbox: BoundingBox,
+    overrides: Record<string, unknown> = {},
+  ): Promise<ReocrRegionResponse | null> => {
+    const activeScanId = scan.value?.scan_id;
+    if (!activeScanId) {
+      error.value = 'No active scan available for region re-OCR.';
+      return null;
+    }
+
+    error.value = null;
+
+    try {
+      const { data } = await ocrFetchJson<ReocrRegionResponse>(
+        joinOcrUrl(prefix, `/scans/${encodeURIComponent(activeScanId)}/reocr-region`),
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            page,
+            bbox,
+            overrides,
+          }),
+        },
+      );
+      return data;
+    } catch (cause) {
+      error.value = cause instanceof Error ? cause.message : 'Region re-OCR failed.';
+      return null;
+    }
+  };
+
+  const applyTemplate = async (templateId: string): Promise<ScanResponse | null> => {
+    const activeScanId = scan.value?.scan_id;
+    if (!activeScanId) {
+      error.value = 'No active scan available to apply a template.';
+      return null;
+    }
+
+    error.value = null;
+    status.value = 'processing';
+
+    try {
+      const response = await ocrFetch(
+        joinOcrUrl(
+          prefix,
+          `/scans/${encodeURIComponent(activeScanId)}/apply-template/${encodeURIComponent(templateId)}`,
+        ),
+        { method: 'POST' },
+      );
+      const data = (await response.json()) as ScanResponse;
+      scan.value = data;
+      progress.value = data.progress;
+      status.value = 'completed';
+      return data;
+    } catch (cause) {
+      status.value = 'failed';
+      error.value = cause instanceof Error ? cause.message : 'Failed to apply template.';
+      return null;
+    }
+  };
+
+  if (getCurrentScope()) {
+    onScopeDispose(() => {
+      abortActiveRequest();
+      pendingPasswordFiles = null;
+      pendingPasswordOptions = undefined;
+    });
+  }
+
+  return {
+    capabilities: readonly(capabilities),
+    scan: readonly(scan),
+    status: readonly(status),
+    progress: readonly(progress),
+    isScanning,
+    error: readonly(error),
+    requiresPassword: readonly(requiresPassword),
+    refreshCapabilities,
+    upload,
+    submitPassword,
+    cancel,
+    reocrRegion,
+    applyTemplate,
+    scanWithBrowserWasm,
+  };
+}
