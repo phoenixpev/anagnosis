@@ -1,4 +1,12 @@
-export type DataLocality = 'browser' | 'local_server' | 'self_hosted' | 'external'
+import type {
+  AuditAction,
+  ContextScope,
+  DataLocality,
+  OcrTemplateData,
+  ProvenanceEntry,
+} from '@phoenixpev/anagnosis'
+
+export type { DataLocality }
 
 export interface DemoUser {
   id: number
@@ -55,6 +63,86 @@ export interface DemoPageProps {
   demoState: DemoState
   capabilities: DemoCapabilities
   flash: DemoFlash
+}
+
+export type DemoTemplateItem = OcrTemplateData
+
+export interface DemoInvoiceVendor {
+  id: number | string
+  name: string
+  slug?: string | null
+  email?: string | null
+  tax_ref?: string | null
+  country_code?: string | null
+}
+
+export interface DemoInvoiceAddress {
+  id?: number | string
+  line1?: string | null
+  line2?: string | null
+  city?: string | null
+  postal_code?: string | null
+  country_code?: string | null
+}
+
+export interface DemoInvoiceItem {
+  id?: number | string
+  description: string
+  quantity: string | number
+  unit_price: string | number
+  line_total: string | number
+  sort_order?: number
+}
+
+export interface DemoInvoiceTag {
+  id: number | string
+  name: string
+  slug?: string | null
+  color?: string | null
+}
+
+export interface DemoInvoiceRecord {
+  id: number | string
+  user_id?: number | string | null
+  vendor_id?: number | string | null
+  invoice_number: string
+  issued_at: string | null
+  due_at: string | null
+  currency: string
+  subtotal: string | number | null
+  tax_amount: string | number | null
+  total_amount: string | number
+  tax_ref?: string | null
+  status: string
+  notes?: string | null
+  ocr_provenance: Record<string, ProvenanceEntry> | null
+  preview_url?: string | null
+  source_scan_id?: string | null
+  vendor?: DemoInvoiceVendor | null
+  address?: DemoInvoiceAddress | null
+  items?: DemoInvoiceItem[]
+  tags?: DemoInvoiceTag[]
+  created_at?: string | null
+  updated_at?: string | null
+}
+
+export interface DemoAuditLogRow {
+  id: string | number
+  user_id?: string | number | null
+  owner_type?: string | null
+  owner_id?: string | number | null
+  action: AuditAction | (string & {})
+  driver: string | null
+  ai_provider: string | null
+  data_locality: DataLocality
+  consent_accepted_at: string | null
+  consent_policy_hash: string | null
+  file_hash: string | null
+  payload_scope: ContextScope | (string & {}) | null
+  estimated_tokens: number | null
+  ip_hash?: string | null
+  metadata?: Record<string, unknown> | null
+  created_at: string | null
 }
 
 export interface LocalityMeta {

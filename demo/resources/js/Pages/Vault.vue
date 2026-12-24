@@ -1,56 +1,534 @@
 <script setup lang="ts">
 import { Head, Link, usePage } from '@inertiajs/vue3'
-import { computed } from 'vue'
+import {
+  DEFAULT_OCR_PREFIX,
+  isAbortError,
+  joinOcrUrl,
+  ocrFetch,
+  ocrFetchJson,
+  useOcr,
+} from '@phoenixpev/anagnosis'
+import type {
+  BoundingBox,
+  CapabilitiesPayload,
+  OcrProfile,
+  OcrTemplateData,
+  OcrWarning,
+  ScanResponse,
+  TemplateMatchResult,
+} from '@phoenixpev/anagnosis'
+import {
+  OcrDropzone,
+  OcrPrivacyBadge,
+  OcrTemplateBuilder,
+  OcrTemplateMatchBanner,
+} from '@phoenixpev/anagnosis/components'
+import {
+  computed,
+  nextTick,
+  onBeforeUnmount,
+  ref,
+  shallowRef,
+  useId,
+  useTemplateRef,
+  watch,
+} from 'vue'
 import DemoLayout from '@/Layouts/DemoLayout.vue'
-import { getDriverLabel, type DemoPageProps } from '@/types/demo'
+import {
+  getDriverLabel,
+  getDriverLocality,
+  type DemoPageProps,
+  type DemoSampleItem,
+  type DemoTemplateItem,
+} from '@/types/demo'
 
 defineOptions({ layout: DemoLayout })
 
-interface VaultCapability {
-  id: string
-  title: string
-  detail: string
-  phase: string
-}
-
-const VAULT_CAPABILITIES: readonly VaultCapability[] = [
-  {
-    id: 'normalized-zones',
-    title: 'Normalized zone definitions',
-    detail: 'Resolution-independent coordinates [0.0–1.0] for anchors, negative anchors, fields, repeating groups, and margin masks.',
-    phase: 'Phase 1',
-  },
-  {
-    id: 'offline-matching',
-    title: 'Deterministic offline matcher',
-    detail: 'Scores text anchors, layout geometry, and visual dHash with 0.85 auto-apply and 0.60 suggestion thresholds.',
-    phase: 'Phase 1',
-  },
-  {
-    id: 'auto-redaction',
-    title: 'Auto-redaction & PII guard',
-    detail: 'Flags PII used inside anchor zones and strips marked redaction rectangles before exports or optional AI calls.',
-    phase: 'Phase 1',
-  },
-  {
-    id: 'variants-simulator',
-    title: 'Variants & dry-run impact simulator',
-    detail: 'Tests layout edits against stored anonymized regression snapshots before activating updated templates.',
-    phase: 'Phase 2',
-  },
-]
+const { templates = [] } = defineProps<{
+  templates?: DemoTemplateItem[]
+}>()
 
 const page = usePage<DemoPageProps>()
 const demoState = computed(() => page.props.demoState)
-const pdfSamples = computed(() =>
-  demoState.value.samples.filter((item) => item.mimeType === 'application/pdf'),
+const inertiaCapabilities = computed(() => page.props.capabilities)
+
+const ocr = useOcr({
+  prefix: DEFAULT_OCR_PREFIX,
+  driver: demoState.value.ocrDriver,
+  profile: (inertiaCapabilities.value.defaultProfile || 'balanced') as OcrProfile,
+})
+
+const ocrCapabilities = shallowRef<CapabilitiesPayload | null>(null)
+const selectedFiles = ref<File[]>([])
+const activeScan = shallowRef<ScanResponse | null>(null)
+const activeSampleId = shallowRef<string | null>(null)
+const loadingSampleId = shallowRef<string | null>(null)
+const showAllSamples = shallowRef(false)
+
+const templateList = ref<DemoTemplateItem[]>([...templates])
+const editingTemplate = shallowRef<OcrTemplateData | null>(null)
+const matchCleared = shallowRef(false)
+const deletingTemplateKey = shallowRef<string | null>(null)
+const busyTemplateKey = shallowRef<string | null>(null)
+
+const importDrawerOpen = shallowRef(false)
+const importPackText = shallowRef('')
+const isImporting = shallowRef(false)
+const importErrors = ref<string[]>([])
+const importWarnings = ref<OcrWarning[]>([])
+
+const isRedacting = shallowRef(false)
+const redactedPreviewUrl = shallowRef<string | null>(null)
+const redactedVerified = shallowRef(false)
+const redactedBoxCount = shallowRef(0)
+
+const statusMessage = shallowRef<string | null>(null)
+const localError = shallowRef<string | null>(null)
+
+const packInputId = useId()
+const builderSectionRef = useTemplateRef<HTMLElement>('builderSectionEl')
+const packFileInputRef = useTemplateRef<HTMLInputElement>('packFileInputEl')
+
+let sampleAbortController: AbortController | null = null
+let revokeDownloadTimer: ReturnType<typeof setTimeout> | null = null
+
+const driverLocality = computed(() => getDriverLocality(demoState.value.ocrDriver))
+const driverLabel = computed(() => getDriverLabel(demoState.value.ocrDriver))
+
+const featuredSamples = computed<DemoSampleItem[]>(() => {
+  const all = demoState.value.samples
+  const prioritized = all.filter(
+    (s) =>
+      s.id.includes('utility') ||
+      s.id.includes('pii') ||
+      s.mimeType === 'application/pdf',
+  )
+  return prioritized.length > 0 ? prioritized : all.slice(0, 4)
+})
+
+const visibleSamples = computed<DemoSampleItem[]>(() =>
+  showAllSamples.value ? demoState.value.samples : featuredSamples.value,
 )
+
+const effectiveMatch = computed<TemplateMatchResult | null>(() => {
+  if (matchCleared.value) {
+    return null
+  }
+  return activeScan.value?.result?.template_match ?? null
+})
+
+const activePiiFindings = computed(() => activeScan.value?.pii_findings ?? [])
+
+const redactionCandidateBoxes = computed<
+  Array<{ page: number; bbox: BoundingBox; label: string; fill_color: string }>
+>(() => {
+  const boxes: Array<{ page: number; bbox: BoundingBox; label: string; fill_color: string }> = []
+  const scan = activeScan.value
+
+  const sourceTemplate =
+    editingTemplate.value ??
+    templateList.value.find((tpl) => tpl.id === effectiveMatch.value?.applied_template_id) ??
+    null
+
+  if (sourceTemplate !== null) {
+    for (const zone of sourceTemplate.definition.zones) {
+      if (zone.type === 'redaction' && zone.bbox.w >= 0.001 && zone.bbox.h >= 0.001) {
+        const pageNumber = typeof zone.page_target === 'number' ? zone.page_target : 1
+        boxes.push({
+          page: pageNumber,
+          bbox: zone.bbox,
+          label: zone.label || 'Template redaction',
+          fill_color: '#000000',
+        })
+      }
+    }
+  }
+
+  if (scan !== null) {
+    for (const finding of scan.pii_findings) {
+      if (finding.bbox !== null && finding.bbox.w >= 0.001 && finding.bbox.h >= 0.001) {
+        boxes.push({
+          page: finding.page || 1,
+          bbox: finding.bbox,
+          label: `PII: ${finding.type}`,
+          fill_color: '#000000',
+        })
+      }
+    }
+  }
+
+  return boxes
+})
+
+watch(
+  () => templates,
+  (next) => {
+    templateList.value = [...next]
+  },
+)
+
+watch(
+  () => [demoState.value.ocrDriver, demoState.value.aiProvider] as const,
+  () => {
+    void ocr.refreshCapabilities().then((loaded) => {
+      if (loaded !== null) {
+        ocrCapabilities.value = loaded
+      }
+    })
+  },
+  { immediate: true },
+)
+
+function templateKey(tpl: DemoTemplateItem): string {
+  return tpl.id ?? tpl.slug
+}
+
+async function loadSample(sample: DemoSampleItem, templateId?: string): Promise<void> {
+  if (sampleAbortController !== null) {
+    sampleAbortController.abort()
+  }
+  const controller = new AbortController()
+  sampleAbortController = controller
+
+  loadingSampleId.value = sample.id
+  activeSampleId.value = sample.id
+  localError.value = null
+  matchCleared.value = false
+  redactedPreviewUrl.value = null
+  redactedVerified.value = false
+  statusMessage.value = `Loading "${sample.title}"...`
+
+  try {
+    const response = await fetch(`/demo/samples/${encodeURIComponent(sample.id)}`, {
+      method: 'GET',
+      credentials: 'same-origin',
+      signal: controller.signal,
+    })
+
+    if (!response.ok) {
+      throw new Error(`Could not load sample "${sample.title}" (HTTP ${response.status}).`)
+    }
+
+    const blob = await response.blob()
+    if (controller.signal.aborted) {
+      return
+    }
+
+    const file = new File([blob], sample.filename, { type: blob.type || sample.mimeType })
+    selectedFiles.value = [file]
+
+    statusMessage.value = `Scanning "${sample.title}" with ${driverLabel.value}...`
+    const result = await ocr.upload(file, {
+      driver: demoState.value.ocrDriver,
+      profile: (inertiaCapabilities.value.defaultProfile || 'balanced') as OcrProfile,
+      fixtureKey: sample.id,
+      templateId,
+      syncToServer: demoState.value.ocrDriver === 'browser_wasm' ? false : undefined,
+    })
+
+    if (controller.signal.aborted) {
+      return
+    }
+
+    if (result !== null) {
+      activeScan.value = result
+      const existingRedacted =
+        result.redacted_preview_urls['document'] ??
+        Object.values(result.redacted_preview_urls)[0] ??
+        null
+      redactedPreviewUrl.value = existingRedacted
+      const matchName = result.result?.template_match?.applied_template_name
+      statusMessage.value = matchName
+        ? `Matched template "${matchName}" on "${sample.title}".`
+        : `Scanned "${sample.title}". Draw zones below or select a template.`
+    } else if (ocr.error.value !== null) {
+      localError.value = ocr.error.value
+      statusMessage.value = null
+    }
+  } catch (cause) {
+    if (isAbortError(cause)) {
+      return
+    }
+    localError.value =
+      cause instanceof Error ? cause.message : `Failed to load sample "${sample.title}".`
+    statusMessage.value = null
+  } finally {
+    if (sampleAbortController === controller) {
+      sampleAbortController = null
+    }
+    if (loadingSampleId.value === sample.id) {
+      loadingSampleId.value = null
+    }
+  }
+}
+
+function handleScanned(scan: ScanResponse): void {
+  activeScan.value = scan
+  matchCleared.value = false
+  localError.value = null
+  const existingRedacted =
+    scan.redacted_preview_urls['document'] ??
+    Object.values(scan.redacted_preview_urls)[0] ??
+    null
+  redactedPreviewUrl.value = existingRedacted
+  statusMessage.value = `Scanned "${scan.original_filename}".`
+}
+
+function handleScanError(message: string): void {
+  localError.value = message
+  statusMessage.value = null
+}
+
+async function handleChangeTemplate(templateId: string): Promise<void> {
+  matchCleared.value = false
+  const found = templateList.value.find(
+    (tpl) => tpl.id === templateId || tpl.slug === templateId,
+  )
+  if (found !== undefined) {
+    editingTemplate.value = found
+  }
+
+  const file = selectedFiles.value[0]
+  if (file === undefined) {
+    statusMessage.value = `Loaded template "${found?.name ?? templateId}" into the builder. Load a document to apply it.`
+    return
+  }
+
+  localError.value = null
+  statusMessage.value = `Re-running scan with template "${found?.name ?? templateId}"...`
+  const result = await ocr.upload(file, {
+    driver: demoState.value.ocrDriver,
+    profile: found?.ocr_profile ?? ((inertiaCapabilities.value.defaultProfile || 'balanced') as OcrProfile),
+    fixtureKey: activeSampleId.value ?? undefined,
+    templateId,
+    syncToServer: demoState.value.ocrDriver === 'browser_wasm' ? false : undefined,
+  })
+  if (result !== null) {
+    activeScan.value = result
+    statusMessage.value = `Applied template "${found?.name ?? templateId}".`
+  } else if (ocr.error.value !== null) {
+    localError.value = ocr.error.value
+    statusMessage.value = null
+  }
+}
+
+function handleClearTemplate(): void {
+  matchCleared.value = true
+  statusMessage.value = 'Cleared active template match for this view.'
+}
+
+function handleScrollToBuilder(): void {
+  void nextTick(() => {
+    builderSectionRef.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  })
+}
+
+function loadTemplateIntoBuilder(tpl: DemoTemplateItem): void {
+  editingTemplate.value = tpl
+  statusMessage.value = `Loaded "${tpl.name}" (v${tpl.version}) into the builder.`
+  handleScrollToBuilder()
+}
+
+function handleTemplateSaved(saved: OcrTemplateData): void {
+  const key = templateKey(saved)
+  const existingIndex = templateList.value.findIndex(
+    (tpl) => templateKey(tpl) === key || tpl.slug === saved.slug,
+  )
+  if (existingIndex >= 0) {
+    const next = [...templateList.value]
+    next[existingIndex] = saved
+    templateList.value = next
+  } else {
+    templateList.value = [saved, ...templateList.value]
+  }
+  editingTemplate.value = saved
+  localError.value = null
+  statusMessage.value = `Saved template "${saved.name}" (v${saved.version}).`
+}
+
+async function handleExportTemplatePack(tpl: DemoTemplateItem): Promise<void> {
+  const key = templateKey(tpl)
+  busyTemplateKey.value = key
+  localError.value = null
+
+  try {
+    const url = joinOcrUrl(DEFAULT_OCR_PREFIX, `/templates/${encodeURIComponent(key)}/export`)
+    const response = await ocrFetch(url, { method: 'GET' })
+    const blob = await response.blob()
+    const downloadUrl = URL.createObjectURL(blob)
+
+    const anchor = document.createElement('a')
+    anchor.href = downloadUrl
+    anchor.download = `${tpl.slug}-template-pack.json`
+    anchor.rel = 'noopener'
+    document.body.appendChild(anchor)
+    anchor.click()
+    document.body.removeChild(anchor)
+
+    if (revokeDownloadTimer !== null) {
+      clearTimeout(revokeDownloadTimer)
+    }
+    revokeDownloadTimer = setTimeout(() => {
+      URL.revokeObjectURL(downloadUrl)
+      revokeDownloadTimer = null
+    }, 1500)
+
+    statusMessage.value = `Exported Template Pack for "${tpl.name}".`
+  } catch (cause) {
+    localError.value =
+      cause instanceof Error ? cause.message : `Could not export "${tpl.name}".`
+  } finally {
+    busyTemplateKey.value = null
+  }
+}
+
+async function handleDeleteTemplate(tpl: DemoTemplateItem): Promise<void> {
+  const key = templateKey(tpl)
+  busyTemplateKey.value = key
+  localError.value = null
+
+  try {
+    await ocrFetch(
+      joinOcrUrl(DEFAULT_OCR_PREFIX, `/templates/${encodeURIComponent(key)}`),
+      { method: 'DELETE' },
+    )
+    templateList.value = templateList.value.filter((item) => templateKey(item) !== key)
+    if (editingTemplate.value !== null && templateKey(editingTemplate.value) === key) {
+      editingTemplate.value = null
+    }
+    deletingTemplateKey.value = null
+    statusMessage.value = `Deleted template "${tpl.name}".`
+  } catch (cause) {
+    localError.value =
+      cause instanceof Error ? cause.message : `Could not delete "${tpl.name}".`
+  } finally {
+    busyTemplateKey.value = null
+  }
+}
+
+function handlePackFileSelected(event: Event): void {
+  const input = event.target
+  if (!(input instanceof HTMLInputElement)) {
+    return
+  }
+  const file = input.files?.[0]
+  input.value = ''
+  if (file === undefined) {
+    return
+  }
+  const reader = new FileReader()
+  reader.onload = () => {
+    importPackText.value = typeof reader.result === 'string' ? reader.result : ''
+  }
+  reader.readAsText(file)
+}
+
+async function handleImportPackSubmit(): Promise<void> {
+  const raw = importPackText.value.trim()
+  importErrors.value = []
+  importWarnings.value = []
+  localError.value = null
+
+  if (raw.length === 0) {
+    importErrors.value = ['Paste a portable Template Pack JSON document or choose a .json file first.']
+    return
+  }
+
+  isImporting.value = true
+  try {
+    const { data } = await ocrFetchJson<{
+      imported: OcrTemplateData[]
+      warnings: OcrWarning[]
+    }>(joinOcrUrl(DEFAULT_OCR_PREFIX, '/templates/import'), {
+      method: 'POST',
+      body: JSON.stringify({ pack_json: raw }),
+    })
+
+    for (const tpl of data.imported) {
+      const idx = templateList.value.findIndex((item) => item.slug === tpl.slug)
+      if (idx >= 0) {
+        const next = [...templateList.value]
+        next[idx] = tpl
+        templateList.value = next
+      } else {
+        templateList.value = [tpl, ...templateList.value]
+      }
+    }
+
+    importWarnings.value = data.warnings
+    importPackText.value = ''
+    importDrawerOpen.value = false
+    statusMessage.value = `Imported ${data.imported.length} template${data.imported.length === 1 ? '' : 's'}.`
+  } catch (cause) {
+    importErrors.value = [
+      cause instanceof Error ? cause.message : 'Template pack import failed validation.',
+    ]
+  } finally {
+    isImporting.value = false
+  }
+}
+
+async function handleGenerateRedactedPreview(): Promise<void> {
+  const scan = activeScan.value
+  if (scan === null) {
+    return
+  }
+
+  const boxes = redactionCandidateBoxes.value
+  if (boxes.length === 0) {
+    localError.value =
+      'Add a redaction zone in the template builder (or load a sample with detected PII coordinates) before generating a redacted preview.'
+    return
+  }
+
+  isRedacting.value = true
+  localError.value = null
+  statusMessage.value = 'Burning redaction masks into private preview...'
+
+  try {
+    const { data } = await ocrFetchJson<{
+      scan_id: string
+      redacted_preview_url: string | null
+      redacted_preview_urls: Record<string, string>
+      verified: boolean
+      box_count: number
+    }>(joinOcrUrl(DEFAULT_OCR_PREFIX, `/scans/${encodeURIComponent(scan.scan_id)}/redact`), {
+      method: 'POST',
+      body: JSON.stringify({ boxes }),
+    })
+
+    redactedPreviewUrl.value =
+      data.redacted_preview_url ??
+      Object.values(data.redacted_preview_urls)[0] ??
+      null
+    redactedVerified.value = data.verified
+    redactedBoxCount.value = data.box_count
+    statusMessage.value = `Generated redacted preview with ${data.box_count} masked zone${data.box_count === 1 ? '' : 's'}.`
+  } catch (cause) {
+    localError.value =
+      cause instanceof Error ? cause.message : 'Failed to generate redacted preview.'
+    statusMessage.value = null
+  } finally {
+    isRedacting.value = false
+  }
+}
+
+onBeforeUnmount(() => {
+  sampleAbortController?.abort()
+  sampleAbortController = null
+  if (revokeDownloadTimer !== null) {
+    clearTimeout(revokeDownloadTimer)
+    revokeDownloadTimer = null
+  }
+  ocr.cancel()
+})
 </script>
 
 <template>
-  <Head title="Vault" />
+  <Head title="Vault & templates" />
 
   <div class="flex flex-col gap-6">
+    <!-- Header -->
     <header class="flex flex-wrap items-start justify-between gap-4 border-b border-(--demo-border) pb-5">
       <div class="max-w-2xl">
         <div class="flex flex-wrap items-center gap-2.5">
@@ -58,63 +536,517 @@ const pdfSamples = computed(() =>
             Vault &amp; templates
           </h1>
           <span class="rounded-md border border-(--demo-border) bg-(--demo-surface-inset) px-2 py-0.5 text-xs font-medium text-slate-700 dark:text-slate-300">
-            Wave 0 shell
+            Workspace B · Tier 2
           </span>
+          <OcrPrivacyBadge :driver-locality="driverLocality" :compact="true" />
         </div>
         <p class="mt-1.5 text-sm leading-relaxed text-slate-600 dark:text-slate-300">
-          Workspace B showcases Tier 2 reusable document templates, shift-aligned extraction, and local redaction masks.
-          Interactive template authoring wires in Phase 1 using <code class="font-mono text-xs">{{ getDriverLabel(demoState.ocrDriver) }}</code>.
+          Author deterministic layout templates with normalized [0.0–1.0] zones, match incoming documents offline,
+          exchange portable JSON Template Packs, and preview burned-in redactions.
         </p>
       </div>
 
       <Link
-        href="/quick-scan"
+        href="/importer"
         class="ocr-focus-ring inline-flex items-center rounded-lg border border-(--demo-border) bg-(--demo-surface) px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800"
       >
-        View sample catalog
+        Open Importer
       </Link>
     </header>
 
-    <section aria-labelledby="vault-empty-heading" class="demo-workspace-surface px-6 py-8">
-      <h2
-        id="vault-empty-heading"
-        class="text-base font-semibold text-slate-900 dark:text-slate-50"
+    <!-- Live Status & Error Banners -->
+    <div aria-live="polite" class="flex flex-col gap-2">
+      <div
+        v-if="localError"
+        role="alert"
+        class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-red-300 bg-red-50 px-4 py-2.5 text-sm text-red-900 dark:border-red-800 dark:bg-red-950/60 dark:text-red-200"
       >
-        No saved templates in this workspace yet
-      </h2>
-      <p class="mt-1.5 max-w-xl text-sm text-slate-600 dark:text-slate-300">
-        Template creation, JSON pack import/export, and the match confidence banner connect in Phase 1.
-        Currently <span class="font-medium tabular-nums">{{ pdfSamples.length }}</span> PDF sample
-        {{ pdfSamples.length === 1 ? 'file is' : 'files are' }} staged for layout template verification.
-      </p>
-    </section>
-
-    <section aria-labelledby="vault-roadmap-heading" class="flex flex-col gap-3">
-      <h2
-        id="vault-roadmap-heading"
-        class="text-base font-semibold tracking-tight text-slate-900 dark:text-slate-50"
-      >
-        Planned Tier 2 capabilities
-      </h2>
-      <ul class="demo-workspace-surface divide-y divide-(--demo-border)">
-        <li
-          v-for="item in VAULT_CAPABILITIES"
-          :key="item.id"
-          class="flex flex-col justify-between gap-2 px-5 py-4 sm:flex-row sm:items-start"
+        <span>{{ localError }}</span>
+        <button
+          type="button"
+          class="ocr-focus-ring rounded px-2 py-0.5 text-xs font-medium underline underline-offset-2"
+          @click="localError = null"
         >
-          <div class="max-w-2xl">
-            <h3 class="text-sm font-semibold text-slate-900 dark:text-slate-50">
-              {{ item.title }}
-            </h3>
-            <p class="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-              {{ item.detail }}
-            </p>
-          </div>
-          <span class="w-fit shrink-0 rounded bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
-            {{ item.phase }}
-          </span>
+          Dismiss
+        </button>
+      </div>
+
+      <div
+        v-if="importWarnings.length > 0"
+        role="status"
+        class="rounded-lg border border-amber-300 bg-amber-50 px-4 py-2.5 text-xs text-amber-950 dark:border-amber-700 dark:bg-amber-950/60 dark:text-amber-200"
+      >
+        <p class="font-semibold">Import warnings</p>
+        <ul class="mt-1 list-disc pl-4">
+          <li v-for="(warn, idx) in importWarnings" :key="`${warn.code}-${idx}`">
+            {{ warn.message }}
+          </li>
+        </ul>
+      </div>
+
+      <p
+        v-if="statusMessage"
+        role="status"
+        class="rounded-lg border border-(--demo-border) bg-(--demo-surface-inset) px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-200"
+      >
+        {{ statusMessage }}
+      </p>
+    </div>
+
+    <!-- 1-Click Utility Bill & Sample Loader -->
+    <section aria-labelledby="vault-samples-heading" class="demo-workspace-surface p-5">
+      <div class="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-(--demo-border)">
+        <div>
+          <h2
+            id="vault-samples-heading"
+            class="text-base font-semibold tracking-tight text-slate-900 dark:text-slate-50"
+          >
+            Load a Utility Bill or sample document
+          </h2>
+          <p class="mt-0.5 text-xs text-slate-600 dark:text-slate-300">
+            Test template auto-matching and PII redaction zones against synthetic samples.
+          </p>
+        </div>
+
+        <button
+          v-if="demoState.samples.length > featuredSamples.length"
+          type="button"
+          class="ocr-focus-ring rounded-lg border border-(--demo-border) px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+          @click="showAllSamples = !showAllSamples"
+        >
+          {{ showAllSamples ? 'Show featured' : `Show all ${demoState.sampleCount}` }}
+        </button>
+      </div>
+
+      <div v-if="visibleSamples.length === 0" class="py-6 text-center text-xs text-slate-600 dark:text-slate-300">
+        No sample files available. Run <code class="font-mono">php demo/artisan demo:generate-samples</code>.
+      </div>
+
+      <ul v-else class="mt-4 grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+        <li v-for="sample in visibleSamples" :key="sample.id" class="flex">
+          <button
+            type="button"
+            :disabled="loadingSampleId !== null && loadingSampleId !== sample.id"
+            :aria-busy="loadingSampleId === sample.id"
+            class="ocr-focus-ring flex w-full flex-col justify-between gap-2 rounded-lg border p-3 text-left transition-colors disabled:opacity-60"
+            :class="
+              activeSampleId === sample.id
+                ? 'border-teal-700 bg-teal-50/70 dark:border-teal-400 dark:bg-teal-950/50'
+                : 'border-(--demo-border) bg-(--demo-surface-inset) hover:border-(--demo-border-strong) hover:bg-(--demo-surface)'
+            "
+            @click="loadSample(sample)"
+          >
+            <div>
+              <div class="flex items-center justify-between gap-2">
+                <span class="rounded bg-slate-200/80 px-1.5 py-0.5 text-[11px] font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                  {{ sample.category }}
+                </span>
+                <span
+                  v-if="loadingSampleId === sample.id"
+                  class="text-[11px] font-semibold text-teal-800 dark:text-teal-300"
+                >
+                  Scanning...
+                </span>
+              </div>
+              <p class="mt-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100">
+                {{ sample.title }}
+              </p>
+              <p class="mt-0.5 line-clamp-2 text-[11px] text-slate-600 dark:text-slate-400">
+                {{ sample.description }}
+              </p>
+            </div>
+            <span class="truncate font-mono text-[10px] text-slate-600 dark:text-slate-400">
+              {{ sample.filename }}
+            </span>
+          </button>
         </li>
       </ul>
+    </section>
+
+    <!-- Upload Dropzone -->
+    <OcrDropzone
+      v-model="selectedFiles"
+      :driver="demoState.ocrDriver"
+      :capabilities="ocrCapabilities"
+      @scanned="handleScanned"
+      @error="handleScanError"
+    />
+
+    <!-- Template Match Banner -->
+    <OcrTemplateMatchBanner
+      v-if="activeScan"
+      :match="effectiveMatch"
+      :templates="templateList"
+      :driver-locality="driverLocality"
+      @change-template="handleChangeTemplate"
+      @clear-template="handleClearTemplate"
+      @update-zone="handleScrollToBuilder"
+    />
+
+    <!-- Active Templates Gallery + Server JSON Pack Import/Export -->
+    <section aria-labelledby="active-templates-heading" class="demo-workspace-surface p-5">
+      <div class="flex flex-wrap items-start justify-between gap-3 border-b border-(--demo-border) pb-4">
+        <div>
+          <h2
+            id="active-templates-heading"
+            class="text-base font-semibold tracking-tight text-slate-900 dark:text-slate-50"
+          >
+            Active templates
+          </h2>
+          <p class="mt-0.5 text-xs text-slate-600 dark:text-slate-300">
+            <span class="tabular-nums font-medium">{{ templateList.length }}</span> stored template{{ templateList.length === 1 ? '' : 's' }} available for offline auto-matching.
+          </p>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            class="ocr-focus-ring rounded-lg border border-(--demo-border) bg-(--demo-surface) px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800"
+            :aria-expanded="importDrawerOpen"
+            @click="importDrawerOpen = !importDrawerOpen"
+          >
+            {{ importDrawerOpen ? 'Close import panel' : 'Import JSON pack' }}
+          </button>
+          <button
+            type="button"
+            class="ocr-focus-ring rounded-lg bg-teal-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 dark:bg-teal-500 dark:text-slate-950 dark:hover:bg-teal-400"
+            @click="editingTemplate = null; handleScrollToBuilder()"
+          >
+            New template
+          </button>
+        </div>
+      </div>
+
+      <!-- Import JSON Pack Panel -->
+      <div
+        v-if="importDrawerOpen"
+        class="mt-4 rounded-lg border border-(--demo-border) bg-(--demo-surface-inset) p-4"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <label :for="packInputId" class="text-xs font-semibold text-slate-900 dark:text-slate-100">
+            Import portable Template Pack (schema version 1)
+          </label>
+          <input
+            ref="packFileInputEl"
+            type="file"
+            accept="application/json,.json"
+            class="sr-only"
+            @change="handlePackFileSelected"
+          />
+          <button
+            type="button"
+            class="ocr-focus-ring rounded-md border border-(--demo-border) bg-(--demo-surface) px-2.5 py-1 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800"
+            @click="packFileInputRef?.click()"
+          >
+            Choose .json file
+          </button>
+        </div>
+
+        <textarea
+          :id="packInputId"
+          v-model="importPackText"
+          rows="5"
+          class="demo-control-input mt-2 w-full px-3 py-2 font-mono text-xs"
+          placeholder='{"format":"phoenixpev.anagnosis.template_pack","schema_version":1,"templates":[...]}'
+        />
+
+        <ul
+          v-if="importErrors.length > 0"
+          role="alert"
+          class="mt-2 list-disc rounded-md border border-red-300 bg-red-50 px-6 py-2 text-xs text-red-900 dark:border-red-800 dark:bg-red-950/60 dark:text-red-200"
+        >
+          <li v-for="(err, idx) in importErrors" :key="`err-${idx}`">
+            {{ err }}
+          </li>
+        </ul>
+
+        <div class="mt-3 flex items-center justify-end gap-2">
+          <button
+            type="button"
+            class="ocr-focus-ring rounded-lg border border-(--demo-border) px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+            @click="importDrawerOpen = false"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            :disabled="isImporting"
+            class="ocr-focus-ring rounded-lg bg-teal-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-60 dark:bg-teal-500 dark:text-slate-950 dark:hover:bg-teal-400"
+            @click="handleImportPackSubmit"
+          >
+            {{ isImporting ? 'Importing...' : 'Validate & import' }}
+          </button>
+        </div>
+      </div>
+
+      <!-- Empty State -->
+      <div
+        v-if="templateList.length === 0"
+        class="mt-4 rounded-lg border border-dashed border-(--demo-border) bg-(--demo-surface-inset) px-6 py-8 text-center"
+      >
+        <p class="text-sm font-semibold text-slate-900 dark:text-slate-100">
+          No saved templates yet
+        </p>
+        <p class="mx-auto mt-1 max-w-md text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+          Load a Utility Bill or invoice sample above, draw anchor and field zones in the Template Builder, or import a JSON Template Pack.
+        </p>
+      </div>
+
+      <!-- Gallery Grid -->
+      <ul
+        v-else
+        class="mt-4 grid grid-cols-1 gap-3.5 md:grid-cols-2"
+      >
+        <li
+          v-for="tpl in templateList"
+          :key="templateKey(tpl)"
+          class="flex flex-col justify-between gap-3 rounded-lg border p-4"
+          :class="
+            editingTemplate !== null && templateKey(editingTemplate) === templateKey(tpl)
+              ? 'border-teal-700 bg-teal-50/40 dark:border-teal-400 dark:bg-teal-950/35'
+              : 'border-(--demo-border) bg-(--demo-surface-inset)'
+          "
+        >
+          <div>
+            <div class="flex flex-wrap items-start justify-between gap-2">
+              <div class="min-w-0">
+                <h3 class="text-sm font-semibold text-slate-900 dark:text-slate-50">
+                  {{ tpl.name }}
+                </h3>
+                <p class="mt-0.5 truncate font-mono text-[11px] text-slate-600 dark:text-slate-400">
+                  {{ tpl.slug }}
+                </p>
+              </div>
+              <span
+                class="shrink-0 rounded px-2 py-0.5 text-[11px] font-medium tabular-nums"
+                :class="tpl.is_active ? 'ocr-confidence-high' : 'bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300'"
+              >
+                v{{ tpl.version }} · {{ tpl.is_active ? 'Active' : 'Inactive' }}
+              </span>
+            </div>
+
+            <p v-if="tpl.description" class="mt-2 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+              {{ tpl.description }}
+            </p>
+
+            <dl class="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-slate-600 dark:text-slate-400">
+              <div>
+                <dt class="inline font-medium">Zones:</dt>
+                <dd class="ml-1 inline tabular-nums text-slate-900 dark:text-slate-200">
+                  {{ tpl.definition.zones.length }}
+                </dd>
+              </div>
+              <div>
+                <dt class="inline font-medium">Profile:</dt>
+                <dd class="ml-1 inline font-mono text-slate-900 dark:text-slate-200">
+                  {{ tpl.ocr_profile }}
+                </dd>
+              </div>
+              <div v-if="tpl.target_key">
+                <dt class="inline font-medium">Target:</dt>
+                <dd class="ml-1 inline font-mono text-slate-900 dark:text-slate-200">
+                  {{ tpl.target_key }}
+                </dd>
+              </div>
+              <div>
+                <dt class="inline font-medium">Matches:</dt>
+                <dd class="ml-1 inline tabular-nums text-slate-900 dark:text-slate-200">
+                  {{ tpl.match_count }}
+                </dd>
+              </div>
+            </dl>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-2 border-t border-(--demo-border) pt-3">
+            <button
+              type="button"
+              class="ocr-focus-ring rounded-md border border-(--demo-border) bg-(--demo-surface) px-2.5 py-1 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800"
+              @click="loadTemplateIntoBuilder(tpl)"
+            >
+              Edit in builder
+            </button>
+            <button
+              type="button"
+              :disabled="busyTemplateKey === templateKey(tpl)"
+              class="ocr-focus-ring rounded-md border border-(--demo-border) bg-(--demo-surface) px-2.5 py-1 text-xs font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-60 dark:text-slate-100 dark:hover:bg-slate-800"
+              @click="handleExportTemplatePack(tpl)"
+            >
+              Export JSON
+            </button>
+
+            <template v-if="deletingTemplateKey === templateKey(tpl)">
+              <button
+                type="button"
+                :disabled="busyTemplateKey === templateKey(tpl)"
+                class="ocr-focus-ring rounded-md bg-red-700 px-2.5 py-1 text-xs font-semibold text-white hover:bg-red-800 disabled:opacity-60"
+                @click="handleDeleteTemplate(tpl)"
+              >
+                Confirm delete
+              </button>
+              <button
+                type="button"
+                class="ocr-focus-ring rounded-md px-2 py-1 text-xs font-medium text-slate-600 hover:underline dark:text-slate-300"
+                @click="deletingTemplateKey = null"
+              >
+                Cancel
+              </button>
+            </template>
+            <button
+              v-else
+              type="button"
+              class="ocr-focus-ring ml-auto rounded-md px-2 py-1 text-xs font-medium text-red-700 hover:bg-red-50 dark:text-red-300 dark:hover:bg-red-950/50"
+              @click="deletingTemplateKey = templateKey(tpl)"
+            >
+              Delete
+            </button>
+          </div>
+        </li>
+      </ul>
+    </section>
+
+    <!-- Auto-Redaction Preview -->
+    <section aria-labelledby="redaction-preview-heading" class="demo-workspace-surface p-5">
+      <div class="flex flex-wrap items-start justify-between gap-3 border-b border-(--demo-border) pb-4">
+        <div>
+          <h2
+            id="redaction-preview-heading"
+            class="text-base font-semibold tracking-tight text-slate-900 dark:text-slate-50"
+          >
+            Auto-redaction preview
+          </h2>
+          <p class="mt-0.5 text-xs text-slate-600 dark:text-slate-300">
+            Flattens template redaction zones and detected PII coordinates into a private masked copy via <code class="font-mono">POST /ocr/scans/{scan}/redact</code>.
+          </p>
+        </div>
+
+        <button
+          type="button"
+          :disabled="!activeScan || redactionCandidateBoxes.length === 0 || isRedacting"
+          class="ocr-focus-ring rounded-lg bg-teal-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-teal-500 dark:text-slate-950 dark:hover:bg-teal-400"
+          @click="handleGenerateRedactedPreview"
+        >
+          {{ isRedacting ? 'Generating...' : 'Generate redacted preview' }}
+        </button>
+      </div>
+
+      <div class="mt-4 grid grid-cols-1 gap-5 lg:grid-cols-12">
+        <div class="flex flex-col gap-3 lg:col-span-5">
+          <div class="rounded-lg border border-(--demo-border) bg-(--demo-surface-inset) p-3.5 text-xs">
+            <p class="font-semibold text-slate-900 dark:text-slate-100">
+              Queued redaction zones
+              <span class="ml-1 tabular-nums text-slate-600 dark:text-slate-400">
+                ({{ redactionCandidateBoxes.length }})
+              </span>
+            </p>
+            <p
+              v-if="redactionCandidateBoxes.length === 0"
+              class="mt-1.5 text-slate-600 dark:text-slate-300"
+            >
+              No redaction rectangles queued yet. Load a sample with PII coordinates or draw a Redaction zone in the builder below.
+            </p>
+            <ul v-else class="mt-2 flex flex-col gap-1.5">
+              <li
+                v-for="(box, idx) in redactionCandidateBoxes"
+                :key="`${box.label}-${idx}`"
+                class="flex items-center justify-between gap-2 rounded border border-(--demo-border) bg-(--demo-surface) px-2.5 py-1.5"
+              >
+                <span class="font-medium text-slate-800 dark:text-slate-100">{{ box.label }}</span>
+                <span class="font-mono text-[10px] tabular-nums text-slate-600 dark:text-slate-400">
+                  p{{ box.page }} · x{{ box.bbox.x.toFixed(2) }} y{{ box.bbox.y.toFixed(2) }}
+                </span>
+              </li>
+            </ul>
+          </div>
+
+          <div
+            v-if="activePiiFindings.length > 0"
+            class="ocr-severity-warning rounded-lg p-3.5 text-xs"
+          >
+            <p class="font-semibold">
+              {{ activePiiFindings.length }} PII item{{ activePiiFindings.length === 1 ? '' : 's' }} detected in scan
+            </p>
+            <ul class="mt-1.5 flex flex-col gap-1">
+              <li
+                v-for="(finding, idx) in activePiiFindings"
+                :key="`${finding.type}-${idx}`"
+                class="flex items-center justify-between gap-2"
+              >
+                <span class="font-medium">{{ finding.type }}</span>
+                <span class="font-mono text-[11px]">{{ finding.match_preview }}</span>
+              </li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="lg:col-span-7">
+          <div
+            v-if="redactedPreviewUrl"
+            class="flex flex-col gap-2.5 rounded-lg border border-(--demo-border) bg-(--demo-surface-inset) p-3.5"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span
+                class="rounded px-2 py-0.5 text-xs font-semibold tabular-nums"
+                :class="redactedVerified ? 'ocr-confidence-high' : 'ocr-severity-warning'"
+              >
+                {{ redactedVerified ? 'Redacted copy verified' : 'Preview ready' }}
+                <template v-if="redactedBoxCount > 0"> · {{ redactedBoxCount }} masked</template>
+              </span>
+              <a
+                :href="redactedPreviewUrl"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="ocr-focus-ring rounded border border-(--demo-border) bg-(--demo-surface) px-2.5 py-1 text-xs font-medium text-teal-800 hover:bg-teal-50 dark:text-teal-200 dark:hover:bg-teal-950/60"
+              >
+                Open signed preview
+              </a>
+            </div>
+            <div class="overflow-hidden rounded-md border border-(--demo-border) bg-white dark:bg-slate-900">
+              <img
+                :src="redactedPreviewUrl"
+                alt="Redacted document preview with sensitive regions covered"
+                class="mx-auto max-h-96 w-auto object-contain"
+              />
+            </div>
+          </div>
+
+          <div
+            v-else
+            class="flex h-full min-h-40 flex-col items-center justify-center rounded-lg border border-dashed border-(--demo-border) bg-(--demo-surface-inset) px-6 py-8 text-center"
+          >
+            <p class="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              No redacted preview generated yet
+            </p>
+            <p class="mt-1 max-w-sm text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+              After scanning a document with redaction zones, generate a private masked image preview here before exporting or sharing.
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Template Builder -->
+    <section
+      ref="builderSectionEl"
+      aria-labelledby="template-builder-heading"
+      class="flex flex-col gap-3"
+    >
+      <div>
+        <h2
+          id="template-builder-heading"
+          class="text-base font-semibold tracking-tight text-slate-900 dark:text-slate-50"
+        >
+          Template builder
+        </h2>
+        <p class="mt-0.5 text-xs text-slate-600 dark:text-slate-300">
+          Draw anchor, negative anchor, field, repeating group, redaction, and margin mask zones directly on the active scan.
+        </p>
+      </div>
+
+      <OcrTemplateBuilder
+        :scan="activeScan"
+        :template="editingTemplate"
+        @saved="handleTemplateSaved"
+      />
     </section>
   </div>
 </template>
