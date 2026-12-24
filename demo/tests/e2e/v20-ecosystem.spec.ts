@@ -209,8 +209,7 @@ test.describe('v2.0 Ecosystem Workflows', () => {
 
         // 4. Collapsible Live Camera Capture opens cleanly with fallback UI on headless Chromium.
         const cameraToggle = shareSection.getByRole('button', {
-            name: 'Try Live Camera Capture',
-            exact: true,
+            name: /Live Camera Capture/i,
         })
         await cameraToggle.click()
         await expect(cameraToggle).toHaveAttribute('aria-expanded', 'true')
@@ -224,6 +223,7 @@ test.describe('v2.0 Ecosystem Workflows', () => {
 
         await cameraSection.getByRole('button', { name: 'Cancel', exact: true }).click()
         await expect(cameraSection).toHaveCount(0)
+        await expect(cameraToggle).toHaveAttribute('aria-expanded', 'false')
 
         guards.assertClean()
     })
