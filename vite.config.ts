@@ -13,16 +13,32 @@ function emitPackageCss(): Plugin {
     return {
         name: 'anagnosis-emit-ocr-css',
         apply: 'build',
-        generateBundle(_options, bundle) {
-            if ('ocr.css' in bundle) {
-                return
-            }
+        generateBundle: {
+            order: 'post',
+            handler(_options, bundle) {
+                const rawTokensCss = readFileSync(ocrCssPath, 'utf8')
+                const tokensCss = rawTokensCss.replace(/^\s*@source\s+[^;]+;\s*/gm, '')
+                const componentAsset = bundle['components.css']
+                let componentCss = ''
 
-            this.emitFile({
-                type: 'asset',
-                fileName: 'ocr.css',
-                source: readFileSync(ocrCssPath, 'utf8'),
-            })
+                if (componentAsset && componentAsset.type === 'asset') {
+                    componentCss =
+                        typeof componentAsset.source === 'string'
+                            ? componentAsset.source
+                            : new TextDecoder().decode(componentAsset.source)
+                    delete bundle['components.css']
+                }
+
+                const mergedCss = componentCss
+                    ? `${tokensCss.trimEnd()}\n\n${componentCss.trimStart()}`
+                    : tokensCss
+
+                this.emitFile({
+                    type: 'asset',
+                    fileName: 'ocr.css',
+                    source: mergedCss,
+                })
+            },
         },
     }
 }
@@ -52,7 +68,7 @@ export default defineConfig({
             },
             formats: ['es'],
             fileName: (_format, entryName) => `${entryName}.js`,
-            cssFileName: 'ocr',
+            cssFileName: 'components',
         },
         rollupOptions: {
             external: [

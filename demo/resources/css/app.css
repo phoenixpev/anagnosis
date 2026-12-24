@@ -2,6 +2,7 @@
 @import "@phoenixpev/anagnosis/css";
 @source "../js";
 @source "../views";
+@source "../../../resources/js/components";
 
 @custom-variant dark (&:where(.dark, .dark *));
 

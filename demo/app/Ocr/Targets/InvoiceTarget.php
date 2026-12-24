@@ -51,16 +51,19 @@ final class InvoiceTarget extends OcrTarget
                     ->label('Subtotal')
                     ->type('money')
                     ->nullable()
+                    ->default('0.00')
                     ->options(['scale' => 2, 'min' => 0]),
                 OcrField::make('tax_amount')
                     ->label('Tax Amount')
                     ->type('money')
                     ->nullable()
+                    ->default('0.00')
                     ->options(['scale' => 2, 'min' => 0]),
                 OcrField::make('total_amount')
                     ->label('Total Amount')
                     ->type('money')
                     ->nullable()
+                    ->default('0.00')
                     ->options(['scale' => 2, 'min' => 0]),
                 OcrField::make('tax_ref')
                     ->label('Tax Reference')

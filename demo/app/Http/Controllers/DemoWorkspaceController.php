@@ -15,6 +15,7 @@ use Phoenixpev\Anagnosis\Contracts\TemplateStore;
 use Phoenixpev\Anagnosis\Data\OcrTemplateData;
 use Phoenixpev\Anagnosis\Exceptions\OcrException;
 use Phoenixpev\Anagnosis\Http\Resources\AuditLogResource;
+use Phoenixpev\Anagnosis\Support\OcrSchema;
 use Symfony\Component\HttpFoundation\BinaryFileResponse;
 
 class DemoWorkspaceController extends Controller
@@ -107,6 +108,7 @@ class DemoWorkspaceController extends Controller
             'auditLogs' => array_values($auditLogs),
             'auditLogsMeta' => $auditLogsMeta,
             'filters' => $filters,
+            'tableAvailable' => Schema::connection(OcrSchema::connection())->hasTable('ocr_audit_logs'),
         ]);
     }
 
