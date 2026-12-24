@@ -353,6 +353,10 @@ final class FallbackChainExtractor
                 }
 
                 $strategyName = $this->resolveStrategyName($merged, $zoneType);
+                if ($strategyName === ExtractionStrategy::Regex->value && ! array_key_exists('bbox', $override)) {
+                    unset($merged['bbox']);
+                }
+
                 $steps[] = [
                     'strategy' => $strategyName,
                     'config' => $merged,
