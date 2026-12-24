@@ -35,6 +35,7 @@ final class ApplyTemplateAction
         private readonly FallbackChainExtractor $fallbackExtractor = new FallbackChainExtractor,
         private readonly PerPageSplitter $perPageSplitter = new PerPageSplitter,
         private readonly FilenamePatternFormatter $filenameFormatter = new FilenamePatternFormatter,
+        private readonly ?GetScanAction $getScanAction = null,
     ) {}
 
     /**
@@ -165,8 +166,11 @@ final class ApplyTemplateAction
             $this->resolveUserId($user),
         );
 
+        $scanPayload = ($this->getScanAction ?? new GetScanAction($this->workspaceStore))->execute($scanId, $meta);
+
         return [
-            'scan_id' => $scanId,
+            ...$scanPayload,
+            'result' => $updatedResult->toArray(),
             'template' => $resolvedTemplate->toArray(),
             'match' => $matchResult->toArray(),
             'mode' => $splitOutcome['mode'],
@@ -178,7 +182,6 @@ final class ApplyTemplateAction
             'classification' => $splitOutcome['classification'],
             'suggested_filename' => $suggestedFilename,
             'warnings' => array_map(static fn (OcrWarning $w): array => $w->toArray(), $warnings),
-            'result' => $updatedResult->toArray(),
         ];
     }
 

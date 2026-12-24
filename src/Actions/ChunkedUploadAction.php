@@ -108,9 +108,12 @@ final class ChunkedUploadAction
             }
 
             $safeExt = $this->securityValidator->safeExtensionForMime($assembled['mime_type']);
+            $assembledFilename = is_string($assembled['original_filename'] ?? null) && trim($assembled['original_filename']) !== ''
+                ? basename(trim($assembled['original_filename']))
+                : null;
             $rawName = is_string($scanParams['original_filename'] ?? null) && trim($scanParams['original_filename']) !== ''
                 ? basename(trim($scanParams['original_filename']))
-                : "upload.{$safeExt}";
+                : ($assembledFilename ?? "upload.{$safeExt}");
 
             if (pathinfo($rawName, PATHINFO_EXTENSION) === '') {
                 $rawName .= ".{$safeExt}";

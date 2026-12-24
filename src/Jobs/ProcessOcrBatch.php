@@ -8,9 +8,11 @@ use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
 use Illuminate\Queue\Middleware\RateLimited;
 use Illuminate\Queue\Middleware\WithoutOverlapping;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Phoenixpev\Anagnosis\Enums\BatchStatus;
 use Phoenixpev\Anagnosis\Models\OcrBatch;
+use Phoenixpev\Anagnosis\Notifications\OcrBatchCompletedNotification;
 use Phoenixpev\Anagnosis\Support\LogRedactor;
 use Phoenixpev\Anagnosis\Support\OcrSchema;
 
@@ -105,6 +107,90 @@ final class ProcessOcrBatch implements ShouldQueue
         if ($batch !== null && $this->scanIds === []) {
             $batch->status = BatchStatus::Completed;
             $batch->save();
+            self::notifyBatchCompleted($batch);
+        }
+    }
+
+    public static function recordScanOutcome(string $batchId, bool $succeeded): void
+    {
+        $completedBatch = null;
+
+        try {
+            $connection = OcrSchema::connection();
+            if (! Schema::connection($connection)->hasTable('ocr_batches')) {
+                return;
+            }
+
+            $completedBatch = DB::connection($connection)->transaction(static function () use ($batchId, $succeeded): ?OcrBatch {
+                $batch = OcrBatch::query()->whereKey($batchId)->lockForUpdate()->first();
+                if (! $batch instanceof OcrBatch) {
+                    return null;
+                }
+
+                if ($succeeded) {
+                    $batch->processed_files = $batch->processed_files + 1;
+                } else {
+                    $batch->failed_files = $batch->failed_files + 1;
+                }
+
+                $doneCount = $batch->processed_files + $batch->failed_files;
+                $becameTerminal = false;
+
+                if ($batch->total_files > 0 && $doneCount >= $batch->total_files && in_array($batch->status, [BatchStatus::Pending, BatchStatus::Processing], true)) {
+                    $batch->status = $batch->failed_files >= $batch->total_files
+                        ? BatchStatus::Failed
+                        : ($batch->failed_files > 0 ? BatchStatus::ReadyForReview : BatchStatus::Completed);
+                    $becameTerminal = true;
+                }
+
+                $batch->save();
+
+                return $becameTerminal ? $batch : null;
+            });
+        } catch (\Throwable) {
+            return;
+        }
+
+        if ($completedBatch instanceof OcrBatch) {
+            self::notifyBatchCompleted($completedBatch);
+        }
+    }
+
+    private static function notifyBatchCompleted(OcrBatch $batch): void
+    {
+        $resolver = config('ocr.notifications.batch_notifiable_resolver');
+        if (! is_callable($resolver)) {
+            return;
+        }
+
+        try {
+            $resolved = $resolver($batch);
+            if ($resolved === null) {
+                return;
+            }
+
+            $notifiables = is_iterable($resolved) ? $resolved : [$resolved];
+            $notification = new OcrBatchCompletedNotification(
+                batchId: $batch->id,
+                status: $batch->status,
+                totalFiles: $batch->total_files,
+                processedFiles: $batch->processed_files,
+                failedFiles: $batch->failed_files,
+                targetKey: $batch->target_key,
+            );
+
+            foreach ($notifiables as $notifiable) {
+                if (! is_object($notifiable)) {
+                    continue;
+                }
+
+                $notify = [$notifiable, 'notify'];
+                if (is_callable($notify)) {
+                    $notify($notification);
+                }
+            }
+        } catch (\Throwable) {
+            // Never let notification failures mask batch completion tracking.
         }
     }
 
