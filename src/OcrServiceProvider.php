@@ -5,9 +5,11 @@ declare(strict_types=1);
 namespace Phoenixpev\Anagnosis;
 
 use Illuminate\Cache\RateLimiting\Limit;
+use Illuminate\Container\Container as ConcreteContainer;
 use Illuminate\Contracts\Auth\Authenticatable;
 use Illuminate\Contracts\Cache\Factory as CacheFactory;
 use Illuminate\Contracts\Container\Container;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Facades\Route;
@@ -65,6 +67,8 @@ use Spatie\LaravelPackageTools\PackageServiceProvider;
 
 class OcrServiceProvider extends PackageServiceProvider
 {
+    public const string DEFAULT_AUDIT_GATE_BINDING = 'anagnosis.audit.default_gate';
+
     public function configurePackage(Package $package): void
     {
         $package
@@ -333,18 +337,33 @@ class OcrServiceProvider extends PackageServiceProvider
 
     private function registerRateLimiters(): void
     {
-        RateLimiter::for('ocr', static function (): Limit {
+        RateLimiter::for('ocr', static function (Request $request): Limit {
             $max = config('ocr.limits.rate_limit_per_minute', 30);
+            $limit = is_int($max) || is_numeric($max) ? max(1, (int) $max) : 30;
+            $identifier = $request->user()?->getAuthIdentifier();
+            $key = is_int($identifier) || is_string($identifier)
+                ? 'user:'.$identifier
+                : 'ip:'.($request->ip() ?? 'unknown');
 
-            return Limit::perMinute(is_int($max) || is_numeric($max) ? max(1, (int) $max) : 30);
+            return Limit::perMinute($limit)->by($key);
         });
     }
 
     private function registerDefaultGates(): void
     {
-        $this->app->booted(static function (): void {
+        $this->app->booted(function (): void {
             if (! Gate::has('viewOcrAuditLogs')) {
-                Gate::define('viewOcrAuditLogs', static fn (?Authenticatable $user = null): bool => $user !== null);
+                $defaultGate = function (?Authenticatable $user = null): bool {
+                    if ($user === null || (bool) config('ocr.templates.multi_tenant', false)) {
+                        return false;
+                    }
+
+                    // Fail closed outside local/testing unless the host defines an explicit gate.
+                    return $this->app->environment('local', 'testing');
+                };
+
+                $this->app->instance(self::DEFAULT_AUDIT_GATE_BINDING, $defaultGate);
+                Gate::define('viewOcrAuditLogs', $defaultGate);
             }
         });
     }
@@ -357,15 +376,29 @@ class OcrServiceProvider extends PackageServiceProvider
 
         $events = $this->app->make('events');
 
-        $flush = function (): void {
-            if ($this->app->resolved(OcrManager::class)) {
-                $this->app->make(OcrManager::class)->flush();
+        $flushContainer = static function (Container $container): void {
+            if ($container->resolved(OcrManager::class)) {
+                $container->make(OcrManager::class)->flush();
             }
-            if ($this->app->resolved(OcrAiManager::class)) {
-                $this->app->make(OcrAiManager::class)->flush();
+            if ($container->resolved(OcrAiManager::class)) {
+                $container->make(OcrAiManager::class)->flush();
             }
-            if ($this->app->resolved(BinaryLocator::class)) {
-                $this->app->make(BinaryLocator::class)->flush();
+            if ($container->resolved(BinaryLocator::class)) {
+                $container->make(BinaryLocator::class)->flush();
+            }
+            if ($container->resolved(OcrTargetRegistry::class) && $container instanceof ConcreteContainer) {
+                $container->forgetInstance(OcrTargetRegistry::class);
+            }
+        };
+
+        $flush = function (mixed $event = null) use ($flushContainer): void {
+            $flushContainer($this->app);
+
+            if (is_object($event)) {
+                $sandbox = get_object_vars($event)['sandbox'] ?? null;
+                if ($sandbox instanceof Container && $sandbox !== $this->app) {
+                    $flushContainer($sandbox);
+                }
             }
         };
 

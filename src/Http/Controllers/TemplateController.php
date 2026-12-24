@@ -8,6 +8,7 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Routing\Controller;
+use Illuminate\Support\Facades\Log;
 use Phoenixpev\Anagnosis\Actions\TemplateCrudActions;
 use Phoenixpev\Anagnosis\Data\OcrTemplateData;
 use Phoenixpev\Anagnosis\Data\OcrWarning;
@@ -16,6 +17,7 @@ use Phoenixpev\Anagnosis\Http\Requests\ImportTemplateRequest;
 use Phoenixpev\Anagnosis\Http\Requests\StoreTemplateRequest;
 use Phoenixpev\Anagnosis\Http\Requests\UpdateTemplateRequest;
 use Phoenixpev\Anagnosis\Http\Resources\TemplateResource;
+use Phoenixpev\Anagnosis\Support\LogRedactor;
 
 final class TemplateController extends Controller
 {
@@ -39,7 +41,7 @@ final class TemplateController extends Controller
         try {
             $outcome = $actions->store($validated, $request->user(), $sampleTexts);
         } catch (OcrException $e) {
-            return response()->json($e->toArray(), $e->httpStatus);
+            return $this->respondWithOcrException($e);
         }
 
         return (new TemplateResource($outcome['template'], $outcome['warnings']))
@@ -52,7 +54,7 @@ final class TemplateController extends Controller
         try {
             $data = $actions->show($template, $request->user());
         } catch (OcrException $e) {
-            return response()->json($e->toArray(), $e->httpStatus);
+            return $this->respondWithOcrException($e);
         }
 
         return (new TemplateResource($data))->response();
@@ -69,7 +71,7 @@ final class TemplateController extends Controller
         try {
             $outcome = $actions->update($template, $validated, $request->user(), $sampleTexts);
         } catch (OcrException $e) {
-            return response()->json($e->toArray(), $e->httpStatus);
+            return $this->respondWithOcrException($e);
         }
 
         return (new TemplateResource($outcome['template'], $outcome['warnings']))->response();
@@ -80,7 +82,7 @@ final class TemplateController extends Controller
         try {
             $actions->destroy($template, $request->user());
         } catch (OcrException $e) {
-            return response()->json($e->toArray(), $e->httpStatus);
+            return $this->respondWithOcrException($e);
         }
 
         return response()->json(['deleted' => true]);
@@ -91,7 +93,7 @@ final class TemplateController extends Controller
         try {
             $pack = $actions->exportPack($template, $request->user());
         } catch (OcrException $e) {
-            return response()->json($e->toArray(), $e->httpStatus);
+            return $this->respondWithOcrException($e);
         }
 
         $safeSlug = (string) preg_replace('/[^a-z0-9_-]/i', '-', $template);
@@ -109,7 +111,7 @@ final class TemplateController extends Controller
         try {
             $outcome = $actions->importPack($payload, $request->user());
         } catch (OcrException $e) {
-            return response()->json($e->toArray(), $e->httpStatus);
+            return $this->respondWithOcrException($e);
         }
 
         return response()->json([
@@ -172,5 +174,47 @@ final class TemplateController extends Controller
         }
 
         return $result;
+    }
+
+    private function respondWithOcrException(OcrException $e): JsonResponse
+    {
+        if ($e->httpStatus >= 500) {
+            report($e);
+            $this->logOcrException('error', $e);
+        } elseif ($e->httpStatus === 429 || ($e->httpStatus === 403 && in_array($e->errorCode, ['privacy_boundary_escalation', 'ai_provider_not_allowed', 'ai_freeform_disabled'], true))) {
+            $this->logOcrException('warning', $e);
+        }
+
+        return response()->json($e->toArray(), $e->httpStatus);
+    }
+
+    /**
+     * @param  'error'|'warning'  $level
+     */
+    private function logOcrException(string $level, OcrException $e): void
+    {
+        try {
+            $channel = config('ocr.security.log_channel');
+            $redactor = new LogRedactor;
+            $context = [
+                'error_code' => $e->errorCode,
+                'http_status' => $e->httpStatus,
+                'exception' => $e::class,
+                'context' => $redactor->redact($e->context),
+            ];
+            $message = 'anagnosis.http_exception: '.$redactor->redactString($e->getMessage());
+
+            if (is_string($channel) && $channel !== '') {
+                $level === 'error'
+                    ? Log::channel($channel)->error($message, $context)
+                    : Log::channel($channel)->warning($message, $context);
+            } else {
+                $level === 'error'
+                    ? Log::error($message, $context)
+                    : Log::warning($message, $context);
+            }
+        } catch (\Throwable) {
+            // Never let logging failures mask the HTTP response.
+        }
     }
 }

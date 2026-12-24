@@ -23,6 +23,7 @@ final class LogRedactor
     private const array SENSITIVE_KEYS = [
         'password',
         'pdf_password',
+        'encrypted_pdf_password',
         'api_key',
         'apikey',
         'token',
@@ -35,10 +36,15 @@ final class LogRedactor
         'bearer',
         'cookie',
         'x_api_key',
+        'x_goog_api_key',
+        'session_id',
         'ocr_text',
         'raw_text',
         'extracted_text',
         'extracted_markdown',
+        'extracted_fields',
+        'browser_result',
+        'result_payload',
         'document_text',
         'selected_text',
         'text',
@@ -49,6 +55,7 @@ final class LogRedactor
         'image_base64',
         'base64',
         'sensitive',
+        'sensitive_values',
         'pii',
         'mapped_payload',
     ];
@@ -86,6 +93,12 @@ final class LogRedactor
                 continue;
             }
 
+            if (is_object($value)) {
+                $sanitized[$key] = $this->redactObject($value);
+
+                continue;
+            }
+
             $sanitized[$key] = $value;
         }
 
@@ -109,6 +122,18 @@ final class LogRedactor
         $value = (string) preg_replace(
             '/\bBearer\s+[A-Za-z0-9._\-~+\/]+=*/i',
             'Bearer '.self::REDACTED,
+            $value,
+        );
+
+        $value = (string) preg_replace(
+            '/\b(x-api-key|x-goog-api-key)(\s*[:=]\s*)(?:"[^"]*"|\'[^\']*\'|[^\s,;"\'}]+)/i',
+            '$1$2'.self::REDACTED,
+            $value,
+        );
+
+        $value = (string) preg_replace(
+            '/([?&](?:key|api_key|apikey|token|access_token)=)[^&\s"\'<>]+/i',
+            '$1'.self::REDACTED,
             $value,
         );
 
@@ -139,9 +164,36 @@ final class LogRedactor
         return $value;
     }
 
+    private function redactObject(object $value): string|int
+    {
+        if ($value instanceof \BackedEnum) {
+            return is_string($value->value) ? $this->redactString($value->value) : $value->value;
+        }
+
+        if ($value instanceof \UnitEnum) {
+            return $value->name;
+        }
+
+        if ($value instanceof \DateTimeInterface) {
+            return $value->format(\DateTimeInterface::ATOM);
+        }
+
+        if ($value instanceof \Throwable) {
+            return '[OBJECT:'.$value::class.']';
+        }
+
+        if ($value instanceof \Stringable) {
+            return $this->redactString((string) $value);
+        }
+
+        return '[OBJECT:'.$value::class.']';
+    }
+
     private function isSensitiveKey(string $key): bool
     {
-        $normalized = strtolower(str_replace('-', '_', $key));
+        $snake = (string) preg_replace('/([a-z0-9])([A-Z])/', '$1_$2', $key);
+        $snake = (string) preg_replace('/([A-Z]+)([A-Z][a-z])/', '$1_$2', $snake);
+        $normalized = strtolower((string) preg_replace('/[\-\s]+/', '_', $snake));
 
         return in_array($normalized, self::SENSITIVE_KEYS, true);
     }

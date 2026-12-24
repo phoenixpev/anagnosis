@@ -381,6 +381,32 @@ final readonly class OcrResult
     }
 
     /**
+     * Ensure raw OCR text, extracted fields, and payloads never appear in debug dumps.
+     *
+     * @return array<string, mixed>
+     */
+    public function __debugInfo(): array
+    {
+        return [
+            'id' => $this->id,
+            'text' => $this->text !== '' ? '[REDACTED:'.strlen($this->text).'_bytes]' : '',
+            'markdown' => $this->markdown !== null ? '[REDACTED:'.strlen($this->markdown).'_bytes]' : null,
+            'averageConfidence' => $this->averageConfidence,
+            'fileHash' => $this->fileHash,
+            'pageCount' => count($this->pages),
+            'qualityScore' => $this->qualityReport->overallScore,
+            'hasStructuredPayload' => $this->structuredPayload !== null,
+            'barcodeCount' => count($this->barcodes),
+            'figureCount' => count($this->figures),
+            'templateMatch' => $this->templateMatch?->decision,
+            'extractedFieldsCount' => count($this->extractedFields),
+            'trace' => $this->trace,
+            'duplicateOf' => $this->duplicateOf !== null,
+            'warningCount' => count($this->warnings),
+        ];
+    }
+
+    /**
      * @return array<string, mixed>|null
      */
     private static function stringKeyedArrayOrNull(mixed $value): ?array

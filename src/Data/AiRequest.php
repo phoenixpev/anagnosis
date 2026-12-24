@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Phoenixpev\Anagnosis\Data;
 
 use Phoenixpev\Anagnosis\Enums\ContextScope;
+use Phoenixpev\Anagnosis\Support\LogRedactor;
 
 /**
  * Immutable sanitized request passed to an AiProvider.
@@ -45,5 +46,29 @@ final readonly class AiRequest
         $imageTokens = count($this->imagePaths) * 765;
 
         return $textTokens + $imageTokens;
+    }
+
+    /**
+     * Ensure prompts, document text, and metadata secrets never appear in debug dumps.
+     *
+     * @return array<string, mixed>
+     */
+    public function __debugInfo(): array
+    {
+        return [
+            'prompt' => LogRedactor::REDACTED,
+            'systemPrompt' => $this->systemPrompt !== null ? LogRedactor::REDACTED : null,
+            'actionKey' => $this->actionKey,
+            'scope' => $this->scope,
+            'documentText' => $this->documentText !== null ? '[REDACTED:'.strlen($this->documentText).'_bytes]' : null,
+            'imageCount' => count($this->imagePaths),
+            'hasResponseSchema' => $this->responseSchema !== null,
+            'temperature' => $this->temperature,
+            'maxOutputTokens' => $this->maxOutputTokens,
+            'stream' => $this->stream,
+            'strippedSensitiveFields' => $this->strippedSensitiveFields,
+            'pseudonymizedCount' => $this->pseudonymizedCount,
+            'metadata' => (new LogRedactor)->redact($this->metadata),
+        ];
     }
 }
