@@ -1,0 +1,27 @@
+{
+  "name": "Anagnosis OCR Demo",
+  "short_name": "Anagnosis OCR",
+  "description": "Local-first OCR demo workspace with ephemeral scanning, template vault, model mapping, batch review, and pipeline inspection.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "theme_color": "#0f766e",
+  "background_color": "#f4f6f9",
+  "share_target": {
+    "action": "/quick-scan",
+    "method": "POST",
+    "enctype": "multipart/form-data",
+    "params": {
+      "files": [
+        {
+          "name": "files",
+          "accept": [
+            "image/*",
+            "application/pdf",
+            "text/plain"
+          ]
+        }
+      ]
+    }
+  }
+}
