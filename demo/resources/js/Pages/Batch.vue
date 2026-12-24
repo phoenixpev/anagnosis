@@ -3,7 +3,8 @@ import { Head, Link, router } from '@inertiajs/vue3'
 import { isAbortError, ocrFetch, useOcrBatchInbox } from '@phoenixpev/anagnosis'
 import type { OcrBatchSummary, OcrExtractionItem } from '@phoenixpev/anagnosis'
 import { OcrBatchInbox } from '@phoenixpev/anagnosis/components'
-import { computed, onBeforeUnmount, ref, shallowRef, useId, watch } from 'vue'
+import { computed, effectScope, onBeforeUnmount, ref, shallowRef, useId, watch } from 'vue'
+import type { EffectScope } from 'vue'
 import DemoLayout from '@/Layouts/DemoLayout.vue'
 
 defineOptions({ layout: DemoLayout })
@@ -158,12 +159,36 @@ const activeBatch = computed<OcrBatchSummary | null>(() => {
   return localBatches.value.find((batch) => batch.id === id) ?? null
 })
 
-const fourEyesInbox = useOcrBatchInbox(selectedBatchId, {
-  targetKey: computed(() => activeBatch.value?.target_key ?? targetKey),
-  autoStartHeartbeat: false,
-  initialBatch: batches.find((batch) => batch.id === resolveSelectedBatchId(batches, activeBatchId)) ?? null,
-  initialExtractions: extractions,
-})
+let isUnmounted = false
+let fourEyesScope: EffectScope | null = null
+
+function createFourEyesInbox(
+  initialBatch: OcrBatchSummary | null,
+  initialExtractions: readonly DemoExtractionItem[],
+): ReturnType<typeof useOcrBatchInbox> {
+  fourEyesScope?.stop()
+  const scope = effectScope()
+  fourEyesScope = scope
+  const inbox = scope.run(() =>
+    useOcrBatchInbox(selectedBatchId, {
+      targetKey: computed(() => activeBatch.value?.target_key ?? targetKey),
+      autoStartHeartbeat: false,
+      initialBatch,
+      initialExtractions,
+    }),
+  )
+  if (inbox === undefined) {
+    throw new Error('Failed to initialize four-eyes inbox scope.')
+  }
+  return inbox
+}
+
+const fourEyesInbox = shallowRef(
+  createFourEyesInbox(
+    batches.find((batch) => batch.id === resolveSelectedBatchId(batches, activeBatchId)) ?? null,
+    extractions,
+  ),
+)
 
 let seedAbortController: AbortController | null = null
 
@@ -255,6 +280,10 @@ function isBatchSummary(value: unknown): value is OcrBatchSummary {
   return typeof value['id'] === 'string' && typeof value['status'] === 'string'
 }
 
+function isBatchList(value: unknown): value is OcrBatchSummary[] {
+  return Array.isArray(value) && value.every(isBatchSummary)
+}
+
 function isExtractionList(value: unknown): value is OcrExtractionItem[] {
   return Array.isArray(value) && value.every((entry) => isPlainRecord(entry) && typeof entry['id'] === 'string')
 }
@@ -280,7 +309,7 @@ function selectBatch(batchId: string): void {
   activeExtraction.value = firstInBatch
   fourEyesNotice.value = null
   dismissedFourEyesError.value = null
-  fourEyesInbox.dismissLockConflict()
+  fourEyesInbox.value.dismissLockConflict()
   statusMessage.value = `Opened batch ${batchId}.`
 }
 
@@ -301,7 +330,7 @@ function handleExtractionSelected(extraction: OcrExtractionItem): void {
   if (previousId !== extraction.id) {
     fourEyesNotice.value = null
     dismissedFourEyesError.value = null
-    fourEyesInbox.dismissLockConflict()
+    fourEyesInbox.value.dismissLockConflict()
   }
   const label = extraction.original_filename ?? extraction.id
   statusMessage.value = `Reviewing ${label}.`
@@ -366,8 +395,8 @@ const isFourEyesTerminal = computed<boolean>(() => {
 const canRunFourEyesAction = computed<boolean>(() => (
   fourEyesTarget.value !== null &&
   !isFourEyesTerminal.value &&
-  !fourEyesInbox.isSaving.value &&
-  fourEyesInbox.lockConflict.value === null
+  !fourEyesInbox.value.isSaving.value &&
+  fourEyesInbox.value.lockConflict.value === null
 ))
 
 const canRequestApproval = computed<boolean>(() => (
@@ -381,7 +410,7 @@ const canDecideFourEyes = computed<boolean>(() => (
 ))
 
 const visibleFourEyesError = computed<string | null>(() => {
-  const err = fourEyesInbox.error.value
+  const err = fourEyesInbox.value.error.value
   if (err === null || err === dismissedFourEyesError.value) {
     return null
   }
@@ -403,7 +432,7 @@ const isSelfApprovalError = computed<boolean>(() => {
   if (visibleFourEyesError.value === null) {
     return false
   }
-  const errorCode = readInboxErrorCode(fourEyesInbox)
+  const errorCode = readInboxErrorCode(fourEyesInbox.value)
   if (errorCode !== null) {
     return errorCode === 'four_eyes_self_approval_forbidden'
   }
@@ -464,7 +493,7 @@ function formatIsoTimestamp(value: string | null): string | null {
 }
 
 async function ensureExtractionTrackedForFourEyes(target: DemoExtractionItem): Promise<boolean> {
-  const tracked = fourEyesInbox.extractions.value.find((item) => item.id === target.id)
+  const tracked = fourEyesInbox.value.extractions.value.find((item) => item.id === target.id)
   if (
     tracked !== undefined &&
     tracked.version_lock === target.version_lock &&
@@ -472,7 +501,7 @@ async function ensureExtractionTrackedForFourEyes(target: DemoExtractionItem): P
   ) {
     return true
   }
-  const loaded = await fourEyesInbox.reloadLatest(target.id)
+  const loaded = await fourEyesInbox.value.reloadLatest(target.id)
   if (loaded === null) {
     return false
   }
@@ -495,7 +524,7 @@ async function handleFourEyesAction(
   action: 'request_approval' | 'approve' | 'reject',
 ): Promise<void> {
   const target = fourEyesTarget.value
-  if (target === null || fourEyesInbox.isSaving.value) {
+  if (target === null || fourEyesInbox.value.isSaving.value) {
     return
   }
 
@@ -513,13 +542,13 @@ async function handleFourEyesAction(
 
   if (action === 'request_approval') {
     verb = 'Requested approval for'
-    updated = await fourEyesInbox.requestApproval(target.id, note)
+    updated = await fourEyesInbox.value.requestApproval(target.id, note)
   } else if (action === 'approve') {
     verb = 'Approved (four-eyes)'
-    updated = await fourEyesInbox.approveFourEyes(target.id, note)
+    updated = await fourEyesInbox.value.approveFourEyes(target.id, note)
   } else {
     verb = 'Rejected (four-eyes)'
-    updated = await fourEyesInbox.rejectFourEyes(target.id, note)
+    updated = await fourEyesInbox.value.rejectFourEyes(target.id, note)
   }
 
   if (updated !== null) {
@@ -528,12 +557,12 @@ async function handleFourEyesAction(
 }
 
 async function handleFourEyesReloadLatest(): Promise<void> {
-  const targetId = fourEyesInbox.lockConflict.value?.extraction_id ?? fourEyesTarget.value?.id
+  const targetId = fourEyesInbox.value.lockConflict.value?.extraction_id ?? fourEyesTarget.value?.id
   if (!targetId) {
     return
   }
   dismissedFourEyesError.value = null
-  const reloaded = await fourEyesInbox.reloadLatest(targetId)
+  const reloaded = await fourEyesInbox.value.reloadLatest(targetId)
   if (reloaded !== null) {
     mergeExtractions([reloaded])
     activeExtraction.value = localExtractions.value.find((item) => item.id === reloaded.id) ?? reloaded
@@ -578,24 +607,47 @@ function handleSwitchReviewer(): void {
           const first = Object.values(errors)[0]
           seedError.value = first ?? 'Unable to switch reviewer.'
         },
-        onSuccess: () => {
-          dismissedFourEyesError.value = fourEyesInbox.error.value
-          fourEyesInbox.dismissLockConflict()
+        onSuccess: (page) => {
+          if (isUnmounted) {
+            return
+          }
+          // Hydrate from the fresh Inertia page props returned by GET /batch instead of calling
+          // reloadLatest() (GET /ocr/extractions/{id} is owner-scoped and 404s for non-owner reviewers),
+          // and keep preserveState: true so OcrBatchInbox does not remount and fire an owner-scoped
+          // heartbeat 404 while preserving the in-region reviewer switch status notice.
+          const pageProps = isPlainRecord(page.props) ? page.props : {}
+          const rawBatches = pageProps['batches']
+          const nextBatches = isBatchList(rawBatches) ? rawBatches : localBatches.value
+          const rawActiveBatchId = pageProps['activeBatchId']
+          const preferredBatchId =
+            typeof rawActiveBatchId === 'string' || rawActiveBatchId === null
+              ? rawActiveBatchId
+              : selectedBatchId.value
+          const nextSelectedBatchId = resolveSelectedBatchId(nextBatches, preferredBatchId)
+          const rawExtractions = pageProps['extractions']
+          const nextExtractions = isExtractionList(rawExtractions)
+            ? rawExtractions
+            : localExtractions.value
+
+          localBatches.value = [...nextBatches]
+          localExtractions.value = [...nextExtractions]
+          selectedBatchId.value = nextSelectedBatchId
+
+          const previousExtractionId = activeExtraction.value?.id
+          activeExtraction.value =
+            (previousExtractionId !== undefined
+              ? nextExtractions.find((item) => item.id === previousExtractionId)
+              : undefined) ??
+            nextExtractions.find((item) => item.batch_id === nextSelectedBatchId) ??
+            nextExtractions[0] ??
+            null
+
+          const nextInitialBatch =
+            nextBatches.find((batch) => batch.id === nextSelectedBatchId) ?? null
+          fourEyesInbox.value = createFourEyesInbox(nextInitialBatch, nextExtractions)
+          dismissedFourEyesError.value = null
           fourEyesNotice.value = `Switched active reviewer to ${chosen.name}.`
           statusMessage.value = fourEyesNotice.value
-          const targetId = fourEyesTarget.value?.id
-          if (targetId) {
-            void fourEyesInbox.reloadLatest(targetId).then((reloaded) => {
-              if (reloaded !== null) {
-                dismissedFourEyesError.value = null
-                mergeExtractions([reloaded])
-                if (activeExtraction.value?.id === targetId) {
-                  activeExtraction.value =
-                    localExtractions.value.find((item) => item.id === targetId) ?? reloaded
-                }
-              }
-            })
-          }
         },
         onFinish: () => {
           isSwitchingReviewer.value = false
@@ -687,8 +739,11 @@ async function handleSeedSampleBatch(): Promise<void> {
 }
 
 onBeforeUnmount(() => {
+  isUnmounted = true
   seedAbortController?.abort()
   seedAbortController = null
+  fourEyesScope?.stop()
+  fourEyesScope = null
 })
 </script>
 
