@@ -13,6 +13,13 @@ interface DemoReviewerOption {
   name: string
   email?: string
   role?: string
+  is_current?: boolean
+}
+
+interface CurrentDemoUser {
+  id: number
+  name: string
+  email: string
 }
 
 interface QueueLane {
@@ -48,6 +55,10 @@ const {
   batches = [],
   activeBatchId = null,
   extractions = [],
+  currentUser = null,
+  fourEyesDemoUsers = [],
+  canSwitchReviewer = false,
+  fourEyesEnabled = true,
   demoReviewers = [],
   currentReviewerId = null,
   reviewerSwitchUrl = null,
@@ -55,6 +66,10 @@ const {
   batches?: OcrBatchSummary[]
   activeBatchId?: string | null
   extractions?: OcrExtractionItem[]
+  currentUser?: CurrentDemoUser | null
+  fourEyesDemoUsers?: readonly DemoReviewerOption[]
+  canSwitchReviewer?: boolean
+  fourEyesEnabled?: boolean
   demoReviewers?: readonly DemoReviewerOption[]
   currentReviewerId?: string | number | null
   reviewerSwitchUrl?: string | null
@@ -86,18 +101,47 @@ const activeExtraction = shallowRef<OcrExtractionItem | null>(
 )
 const inboxSyncKey = shallowRef(0)
 
+const effectiveReviewers = computed<readonly DemoReviewerOption[]>(() =>
+  fourEyesDemoUsers.length > 0 ? fourEyesDemoUsers : demoReviewers,
+)
+
+const effectiveCurrentReviewerId = computed<string | number | null>(() => {
+  if (currentUser !== null && currentUser !== undefined) {
+    return currentUser.id
+  }
+  const flagged = fourEyesDemoUsers.find((user) => user.is_current)
+  if (flagged !== undefined) {
+    return flagged.id
+  }
+  return currentReviewerId
+})
+
+const effectiveReviewerSwitchUrl = computed<string | null>(() => {
+  if (reviewerSwitchUrl) {
+    return reviewerSwitchUrl
+  }
+  return canSwitchReviewer ? '/batch/switch-reviewer' : null
+})
+
+const showReviewerSwitcher = computed<boolean>(() => (
+  effectiveReviewers.value.length > 0 &&
+  (canSwitchReviewer || Boolean(reviewerSwitchUrl) || demoReviewers.length > 0)
+))
+
+function resolveInitialReviewerId(): string {
+  if (effectiveCurrentReviewerId.value !== null && effectiveCurrentReviewerId.value !== undefined) {
+    return String(effectiveCurrentReviewerId.value)
+  }
+  const first = effectiveReviewers.value[0]
+  return first !== undefined ? String(first.id) : ''
+}
+
 // Four-eyes dual approval state (headless composable with heartbeat disabled so OcrBatchInbox owns polling)
 const approvalNoteInput = shallowRef<string>('')
 const fourEyesNotice = shallowRef<string | null>(null)
 const dismissedFourEyesError = shallowRef<string | null>(null)
 const isSwitchingReviewer = shallowRef(false)
-const selectedReviewerId = shallowRef<string>(
-  currentReviewerId !== null && currentReviewerId !== undefined
-    ? String(currentReviewerId)
-    : demoReviewers[0] !== undefined
-      ? String(demoReviewers[0].id)
-      : '',
-)
+const selectedReviewerId = shallowRef<string>(resolveInitialReviewerId())
 
 const fourEyesInbox = useOcrBatchInbox(selectedBatchId, {
   targetKey: 'invoice',
@@ -109,10 +153,15 @@ const fourEyesInbox = useOcrBatchInbox(selectedBatchId, {
 let seedAbortController: AbortController | null = null
 
 watch(
-  () => currentReviewerId,
-  (next) => {
-    if (next !== null && next !== undefined) {
-      selectedReviewerId.value = String(next)
+  [effectiveCurrentReviewerId, effectiveReviewers],
+  ([nextId, list]) => {
+    if (nextId !== null && nextId !== undefined) {
+      selectedReviewerId.value = String(nextId)
+    } else if (
+      selectedReviewerId.value === '' ||
+      !list.some((item) => String(item.id) === selectedReviewerId.value)
+    ) {
+      selectedReviewerId.value = list[0] !== undefined ? String(list[0].id) : ''
     }
   },
 )
@@ -259,10 +308,11 @@ function mergeExtractions(incoming: readonly OcrExtractionItem[]): void {
 }
 
 const currentReviewer = computed<DemoReviewerOption | null>(() => {
-  if (demoReviewers.length === 0) {
+  const list = effectiveReviewers.value
+  if (list.length === 0) {
     return null
   }
-  return demoReviewers.find((item) => String(item.id) === selectedReviewerId.value) ?? null
+  return list.find((item) => String(item.id) === selectedReviewerId.value) ?? null
 })
 
 const fourEyesTarget = computed<OcrExtractionItem | null>(() => {
@@ -417,12 +467,30 @@ function handleSwitchReviewer(): void {
     return
   }
 
-  if (reviewerSwitchUrl) {
+  const targetUrl = effectiveReviewerSwitchUrl.value
+  if (targetUrl) {
+    const isBatchSwitchEndpoint =
+      targetUrl === '/batch/switch-reviewer' || targetUrl.endsWith('/batch/switch-reviewer')
+
+    let payload: { email: string; batch_id: string | null } | { reviewer_id: string | number }
+    if (isBatchSwitchEndpoint) {
+      if (!chosen.email) {
+        seedError.value = 'Selected reviewer is missing an email address required for switching.'
+        return
+      }
+      payload = { email: chosen.email, batch_id: selectedBatchId.value }
+    } else {
+      payload = chosen.email
+        ? { email: chosen.email, batch_id: selectedBatchId.value }
+        : { reviewer_id: chosen.id }
+    }
+
     isSwitchingReviewer.value = true
+    seedError.value = null
     statusMessage.value = `Switching active reviewer to ${chosen.name}...`
     router.post(
-      reviewerSwitchUrl,
-      { reviewer_id: chosen.id },
+      targetUrl,
+      payload,
       {
         preserveScroll: true,
         onError: (errors) => {
@@ -441,7 +509,7 @@ function handleSwitchReviewer(): void {
     return
   }
 
-  fourEyesNotice.value = `Selected reviewer "${chosen.name}" locally. Server-side session switching activates when backend provides reviewerSwitchUrl.`
+  fourEyesNotice.value = `Selected reviewer "${chosen.name}" locally. Server-side session switching activates when backend enables canSwitchReviewer or provides reviewerSwitchUrl.`
   statusMessage.value = fourEyesNotice.value
 }
 
@@ -746,7 +814,7 @@ onBeforeUnmount(() => {
 
         <!-- Four-Eyes Dual Approval Controls -->
         <section
-          v-if="fourEyesTarget"
+          v-if="fourEyesEnabled && fourEyesTarget"
           aria-labelledby="four-eyes-heading"
           class="demo-workspace-surface flex flex-col gap-4 p-5"
         >
@@ -778,7 +846,7 @@ onBeforeUnmount(() => {
 
             <!-- Optional Demo Reviewer Switcher -->
             <div
-              v-if="demoReviewers.length > 0"
+              v-if="showReviewerSwitcher"
               class="flex flex-wrap items-end gap-2 rounded-lg border border-(--demo-border) bg-(--demo-surface-inset) p-2.5"
             >
               <div class="flex flex-col gap-1">
@@ -795,11 +863,11 @@ onBeforeUnmount(() => {
                   class="demo-control-input min-h-8 min-w-44 px-2 py-1 text-xs font-medium"
                 >
                   <option
-                    v-for="reviewer in demoReviewers"
+                    v-for="reviewer in effectiveReviewers"
                     :key="String(reviewer.id)"
                     :value="String(reviewer.id)"
                   >
-                    {{ reviewer.name }}{{ reviewer.role ? ` (${reviewer.role})` : '' }}
+                    {{ reviewer.name }}{{ reviewer.role ? ` (${reviewer.role})` : reviewer.email ? ` (${reviewer.email})` : '' }}
                   </option>
                 </select>
               </div>
