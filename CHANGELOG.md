@@ -4,6 +4,35 @@ All notable changes to `phoenixpev/anagnosis` and `@phoenixpev/anagnosis` are do
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] - 2026-12-25
+
+### Added
+
+- **Automatic Coons-patch sheet flattening:** added `AutoFlattenStage` (`src/Pipeline/PreProcessors/AutoFlattenStage.php`) wired into `OcrProfile::MobilePhoto`, `OcrProfile::BookPage`, and `OcrProfile::ArchivalHighAccuracy` in `ProfileRegistry`, alongside client-side `detectDocumentSheet` and `autoFlattenDocument` in `resources/js/utils/dewarp.ts`.
+- **Pure-TypeScript client-side dewarp utilities (`resources/js/utils/dewarp.ts`, exported via `resources/js/index.ts`):** `autoDewarpBookPage`, `autoFlattenDocument`, `detectDocumentSheet`, `warpImagePerspective`, `dewarpImageFromUrl`, `estimateBookCurvatureField`, and `isIdentityQuad`.
+- **Review-time dewarp & post-dewarp mapping controls:**
+  - `OcrResultSplitView.vue`: added **Auto-flatten**, **4-corner perspective** handles, **Reset corners**, **Apply perspective**, **Revert original**, and `viewer.dewarp_*` i18n keys (`resources/js/utils/i18n.ts`).
+  - `OcrPreprocessCanvas.vue`: added **Auto-flatten** with local canvas fallback when server previews are unavailable.
+  - `OcrModelMapper.vue`: exposed `selectFirstField()` and `applyValuesFromScan()` for programmatic post-dewarp mapping and field selection.
+- **Client-side PDF previews & `browser_wasm` preview hydration:** added `renderPdfToPreviewUrls` and `revokePreviewUrls` (`resources/js/utils/pdfPreview.ts`, exported via `resources/js/index.ts`), kept `pdf.worker.min.mjs` external in `vite.config.ts`, and hydrated local `browser_wasm` preview URLs in `useOcr.ts`.
+- **Public documentation suite:** added `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, and `docs/*` guides (`adoption-tiers.md`, `api-reference.md`, `architecture.md`, `cli-and-queues.md`, `frontend-vue.md`, `model-mapping.md`, `quickstart.md`, `security-and-privacy.md`, `templates.md`, `upgrading.md`).
+- **Demo workflows & warped samples:**
+  - Added `/simple` 3-step pre-filled OCR workflow (`DemoSimpleController`, `SimpleDemo.vue`).
+  - Added automatic post-dewarp in-browser OCR with full pre-dewarp revert across `/simple`, `/quick-scan`, and `/importer`.
+  - Expanded demo samples to 13 total by adding MIT warped book samples (`11-warped-book-page.jpg`, `12-severely-warped-book.jpg`, `ATTRIBUTION.md`) and synthetic `13-extreme-warped-receipt.jpg`.
+
+### Changed
+
+- **Upgraded `BookSpineCurvatureStage` and wired into `OcrProfile::BookPage`:** replaced baseline estimation with 2-pass integral-image adaptive-ink multi-band overlapping-strip Pearson cross-correlation using sub-pixel parabolic interpolation and weighted quadratic fit, applied in a single full-resolution vertical bilinear warp pass, and wired `book_spine_curvature` into `OcrProfile::BookPage` in `ProfileRegistry`.
+- **Improved `SimpleDemo.vue` post-dewarp OCR mapping:** switched dewarped exports to lossless PNG with an OCR-only upscale and contrast pass, selected `balanced` (`PSM.AUTO`) for non-book documents, added Y-band visual row merging for split table columns, and strengthened reference, tax, total, and line-item parsing.
+- **Demo fixture & template coordinate alignment:** regenerated demo OCR fixtures and template bounding boxes (`acme-invoice.json`, `utility-bill.json`) to match rendered GD/PDF coordinates, and aligned tilted-invoice shift assertions in `DemoV11WorkflowsTest` and `DemoWorkspacesV10Test`.
+
+### Fixed
+
+- **PHP `128M` OOM on `POST /ocr/scans/{scan}/preprocess-preview`:** clamped `DpiNormalizeStage` upscale budget to PHP `memory_limit`, capped preview `max_megapixels` at `4` in `PreprocessPreviewAction`, and freed raw image byte buffers early in `DeskewStage` and `PreprocessPreviewAction`.
+- **Overlay aspect-ratio locking & draw-to-OCR UX:** locked preview overlay containers to `naturalWidth`/`naturalHeight` with `object-fit: fill` and improved draw-to-OCR interaction in `OcrResultSplitView.vue` and `OcrTemplateBuilder.vue`; cleared stale drawn region boxes when `currentPreviewUrl` changes.
+- **Dewarped region re-OCR & preview race conditions:** ensured region re-OCR on dewarped pages across `/simple`, `/quick-scan`, and `/importer` reads strictly from the dewarped image; eliminated the concurrent `<img>` vs `fetch()` single-GET race on `variant=preprocessed` signed preview URLs; fixed `Importer.vue` watcher aborting post-dewarp OCR during same-scan preview updates.
+
 ## [2.0.0]
 
 ### Added
