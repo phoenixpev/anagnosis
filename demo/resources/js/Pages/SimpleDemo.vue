@@ -188,9 +188,18 @@ function isBookSampleId(id: string | null): boolean {
 }
 
 const SUMMARY_LINE_PATTERN =
-  /^(?:sub[\s-]?total|tax|vat|gst|hst|pst|sales\s+tax|total|grand\s+total|amount\s+due|balance\s+due|net\s+total|discount|shipping|delivery|tip|gratuity|payment|paid|change|tendered|card|cash|auth\s+code|thank\s+you)\b/i
+  /^(?:sub[\s-]?t[0o]tal|tax|vat|gst|hst|pst|sales\s+tax|[ti][0o]tal|grand\s+[ti][0o]tal|amount\s+due|balance\s+due|net\s+[ti][0o]tal|discount|shipping|delivery|tip|gratuity|payment|paid|change|tendered|card|cash|auth\s+code|thank\s+you)\b/i
 
 const TABLE_HEADER_PATTERN = /\b(?:description|item)\b.*\b(?:amount|price|total)\b/i
+
+const SUBTOTAL_LINE_PATTERN =
+  /^sub[\s-]?t[0o]tal\b(?:\s*\([^)]*\))?[^0-9]*([\d.,]+[.,]\d{2})/i
+
+const TAX_LINE_PATTERN =
+  /^(?:sales\s+)?(?:tax|vat|gst|hst|pst)\b(?:\s*(?:\([^)]*\)|\d+(?:[.,]\d+)?%))?[\s.:,|_/-]*(?:[$£€¥]|USD|GBP|EUR|[Ss](?=\s*\d))?\s*([\d.,]+[.,]\d{2})/i
+
+const TOTAL_LINE_PATTERN =
+  /^(?:grand\s+|net\s+)?(?:[ti][0o]tal(?:\s+due)?|amount\s+due|balance\s+due)\b[\s.:,|_/-]*(?:[$£€¥]|USD|GBP|EUR|[Ss](?=\s*\d))?\s*([\d.,]+[.,]\d{2})/i
 
 const CURRENCY_CODE_PATTERN = /\b(USD|GBP|EUR|CAD|AUD|CHF|JPY|NZD)\b/i
 
@@ -831,13 +840,46 @@ function buildDefaultTemplateName(vendor: string, kind: DocKind): string {
   return `${cleanVendor} ${suffix}`.slice(0, 120)
 }
 
+function cleanOcrLine(raw: string): string {
+  return raw
+    .replace(/^[\s|]+/, '')
+    .replace(/[\s|\]_]+$/, '')
+    .replace(/(\d[.,]\d{2})\s*[.|\]_]+$/, '$1')
+    .trim()
+}
+
+function normalizeOcrMoneyToken(raw: string): string {
+  const deCurrencied = raw.trim().replace(/^[Ss](?=\s*\d)/, '')
+  const normalizedDecimal = deCurrencied.includes('.')
+    ? deCurrencied
+    : deCurrencied.replace(/,(\d{2})$/, '.$1')
+  return normalizeMoneyString(normalizedDecimal)
+}
+
+function extractReferenceToken(text: string): string | null {
+  const refMatch =
+    /\b(?:invoice|receipt|bill|ref(?:erence)?)\s*(?:no\.?|number|#)?\s*[:#]\s*([A-Z0-9][A-Z0-9\-/]{2,})/i.exec(
+      text,
+    )
+  const isTaxRefMatch =
+    refMatch !== null && /\btax\s+$/i.test(text.slice(0, refMatch.index))
+  const refFallbackMatch =
+    refMatch === null || isTaxRefMatch
+      ? /^(?:invoice|receipt|bill|ref(?:erence)?)\s*(?:no\.?|number|#)?\s+([A-Z0-9][A-Z0-9\-/]{2,})$/i.exec(
+          text,
+        )
+      : null
+  const candidate = (!isTaxRefMatch ? refMatch?.[1] : undefined) ?? refFallbackMatch?.[1]
+  return candidate !== undefined && /\d/.test(candidate) ? candidate.trim() : null
+}
+
 function parseLineItemText(text: string): {
   description: string
   qty: string
   unitPrice: string
   amount: string
 } | null {
-  const trimmed = text.trim()
+  const trimmed = cleanOcrLine(text)
   if (trimmed.length < 4 || SUMMARY_LINE_PATTERN.test(trimmed) || TABLE_HEADER_PATTERN.test(trimmed)) {
     return null
   }
@@ -845,15 +887,17 @@ function parseLineItemText(text: string): {
     return null
   }
 
-  // Pattern 1: "Cloud Archival Storage (12 mo) 1 $600.00 $600.00"
-  const threeCol = /^(.+?)\s+(\d+(?:\.\d+)?)\s+(?:[$£€¥]|USD|GBP|EUR)?\s*([\d,]+[.,]\d{2})\s+(?:[$£€¥]|USD|GBP|EUR)?\s*([\d,]+[.,]\d{2})$/i.exec(
-    trimmed,
-  )
+  // Pattern 1: "Cloud Archival Storage (12 mo) 1 $600.00 $600.00" (allowing OCR'd 1 -> i/l/I/| and $ -> S)
+  const threeCol =
+    /^(.+?)\s+(\d+(?:\.\d+)?|[ilI|])\s+(?:[$£€¥]|USD|GBP|EUR|[Ss](?=\s*\d))?\s*([\d.,]+[.,]\d{2})\s+(?:[$£€¥]|USD|GBP|EUR|[Ss](?=\s*\d))?\s*([\d.,]+[.,]\d{2})$/i.exec(
+      trimmed,
+    )
   if (threeCol !== null) {
     const desc = (threeCol[1] ?? '').trim()
-    const qty = (threeCol[2] ?? '1').trim()
-    const unit = normalizeMoneyString(threeCol[3])
-    const amt = normalizeMoneyString(threeCol[4])
+    const rawQty = (threeCol[2] ?? '1').trim()
+    const qty = /^[ilI|]$/.test(rawQty) ? '1' : rawQty
+    const unit = normalizeOcrMoneyToken(threeCol[3] ?? '')
+    const amt = normalizeOcrMoneyToken(threeCol[4] ?? '')
     if (desc.length >= 2 && amt.length > 0) {
       return {
         description: desc,
@@ -864,11 +908,12 @@ function parseLineItemText(text: string): {
     }
   }
 
-  // Pattern 2: "Sourdough Loaf $5.50" or "Arabica Coffee Beans 250g $12.80"
-  const twoCol = /^(.+?)\s+(?:[$£€¥]|USD|GBP|EUR)?\s*([\d,]+[.,]\d{2})$/i.exec(trimmed)
+  // Pattern 2: "Sourdough Loaf $5.50" or "Arabica Coffee Beans 250g $12.80" (allowing OCR'd $ -> S and comma decimals)
+  const twoCol =
+    /^(.+?)\s+(?:[$£€¥]|USD|GBP|EUR|[Ss](?=\s*\d))?\s*([\d.,]+[.,]\d{2})$/i.exec(trimmed)
   if (twoCol !== null) {
     const desc = (twoCol[1] ?? '').trim()
-    const amt = normalizeMoneyString(twoCol[2])
+    const amt = normalizeOcrMoneyToken(twoCol[2] ?? '')
     if (desc.length >= 2 && amt.length > 0 && /[a-z]/i.test(desc)) {
       return {
         description: desc,
@@ -882,7 +927,89 @@ function parseLineItemText(text: string): {
   return null
 }
 
-function autoMapOcrResult(result: OcrResult): MappedDocumentDraft {
+interface VisualRow {
+  text: string
+  bbox: BoundingBox
+}
+
+function groupLinesIntoVisualRows(lines: readonly OcrLine[]): VisualRow[] {
+  const candidates: Array<{ line: OcrLine; cy: number; h: number }> = []
+  for (const line of lines) {
+    if (line.text.trim().length === 0) {
+      continue
+    }
+    const { x, y, w, h } = line.bbox
+    if (
+      !Number.isFinite(x) ||
+      !Number.isFinite(y) ||
+      !Number.isFinite(w) ||
+      !Number.isFinite(h) ||
+      h <= 0 ||
+      h > 0.12
+    ) {
+      continue
+    }
+    candidates.push({ line, cy: y + h / 2, h })
+  }
+
+  candidates.sort((a, b) => a.cy - b.cy || a.line.bbox.x - b.line.bbox.x)
+
+  const bands: Array<{
+    entries: Array<{ line: OcrLine; cy: number; h: number }>
+    sumCy: number
+    sumH: number
+  }> = []
+
+  for (const entry of candidates) {
+    const lastBand = bands[bands.length - 1]
+    if (lastBand !== undefined) {
+      const count = lastBand.entries.length
+      const rowMeanCy = lastBand.sumCy / count
+      const rowAvgH = lastBand.sumH / count
+      const tolerance = Math.max(0.008, 0.55 * Math.min(entry.h, rowAvgH))
+      if (Math.abs(entry.cy - rowMeanCy) <= tolerance) {
+        lastBand.entries.push(entry)
+        lastBand.sumCy += entry.cy
+        lastBand.sumH += entry.h
+        continue
+      }
+    }
+    bands.push({
+      entries: [entry],
+      sumCy: entry.cy,
+      sumH: entry.h,
+    })
+  }
+
+  const rows: VisualRow[] = []
+  for (const band of bands) {
+    const cleanedEntries = band.entries
+      .map((entry) => ({
+        line: entry.line,
+        text: cleanOcrLine(entry.line.text),
+      }))
+      .filter((entry) => entry.text.length > 0)
+      .sort((a, b) => a.line.bbox.x - b.line.bbox.x)
+
+    if (cleanedEntries.length === 0) {
+      continue
+    }
+
+    const text = cleanedEntries.map((entry) => entry.text).join(' ')
+    const bbox = unionBboxes(cleanedEntries.map((entry) => entry.line.bbox))
+    if (bbox !== null) {
+      rows.push({ text, bbox })
+    }
+  }
+
+  return rows
+}
+
+function autoMapOcrResult(
+  result: OcrResult,
+  options?: { allowTextFallback?: boolean },
+): MappedDocumentDraft {
+  const allowTextFallback = options?.allowTextFallback !== false
   const fullText = result.text || ''
   const lowerText = fullText.toLowerCase()
   const detectedKind: DocKind =
@@ -939,142 +1066,152 @@ function autoMapOcrResult(result: OcrResult): MappedDocumentDraft {
     }
   }
 
+  const hasStructuredItems = items.length > 0 && isPlainRecord(result.structured_payload)
+
   // 2. Heuristic parse over OCR lines (fills missing fields and attaches exact bboxes).
   const candidateVendorLines: Array<{ line: OcrLine; page: number }> = []
   let inItemsSection = false
+  let hasPageTotal = false
 
-  for (const pageResult of result.pages) {
-    const pNum = pageResult.page_number
-    for (const line of pageResult.lines) {
-      const text = line.text.trim()
-      if (text.length === 0) continue
+  const processLine = (rawLine: string, line: OcrLine | null, pNum: number): void => {
+    const text = cleanOcrLine(rawLine)
+    if (text.length === 0) return
 
-      if (candidateVendorLines.length < 3 && pNum === 1) {
-        candidateVendorLines.push({ line, page: pNum })
+    if (line !== null && candidateVendorLines.length < 3 && pNum === 1) {
+      candidateVendorLines.push({ line, page: pNum })
+    }
+
+    if (TABLE_HEADER_PATTERN.test(text)) {
+      inItemsSection = true
+      return
+    }
+
+    if (
+      line !== null &&
+      vendor.length > 0 &&
+      bboxes['vendorName'] === undefined &&
+      text.toLowerCase().includes(vendor.toLowerCase())
+    ) {
+      bboxes['vendorName'] = { page: pNum, bbox: clampNormalizedBbox(line.bbox), label: 'Vendor' }
+    }
+
+    const refToken = extractReferenceToken(text)
+    if (refToken !== null) {
+      if (reference.length === 0) {
+        reference = refToken
       }
-
-      if (TABLE_HEADER_PATTERN.test(text)) {
-        inItemsSection = true
-        continue
+      if (line !== null && bboxes['invoiceNumber'] === undefined) {
+        bboxes['invoiceNumber'] = {
+          page: pNum,
+          bbox: findValueBbox(line, refToken),
+          label: 'Reference #',
+        }
       }
+      return
+    }
 
-      if (vendor.length > 0 && bboxes['vendorName'] === undefined && text.toLowerCase().includes(vendor.toLowerCase())) {
-        bboxes['vendorName'] = { page: pNum, bbox: clampNormalizedBbox(line.bbox), label: 'Vendor' }
-      }
-
-      const refMatch = /^(?:invoice|receipt|bill|ref(?:erence)?)\s*(?:no\.?|number|#)?\s*[:#]?\s*([A-Z0-9][A-Z0-9\-/]{2,})$/i.exec(
+    const issuedMatch =
+      /^(?:issued(?:\s+date)?|invoice\s+date|date)\s*:\s*(\d{4}-\d{2}-\d{2}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4})/i.exec(
         text,
       )
-      if (refMatch?.[1] !== undefined) {
-        if (reference.length === 0) {
-          reference = refMatch[1].trim()
-        }
-        if (bboxes['invoiceNumber'] === undefined) {
-          bboxes['invoiceNumber'] = {
-            page: pNum,
-            bbox: findValueBbox(line, refMatch[1]),
-            label: 'Reference #',
-          }
-        }
-        continue
+    if (issuedMatch?.[1] !== undefined) {
+      if (issued.length === 0) {
+        issued = normalizeDateToken(issuedMatch[1])
       }
+      if (line !== null && bboxes['issuedAt'] === undefined) {
+        bboxes['issuedAt'] = {
+          page: pNum,
+          bbox: findValueBbox(line, issuedMatch[1]),
+          label: 'Issued date',
+        }
+      }
+      return
+    }
 
-      const issuedMatch = /^(?:issued(?:\s+date)?|invoice\s+date|date)\s*:\s*(\d{4}-\d{2}-\d{2}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4})/i.exec(
+    const dueMatch =
+      /^(?:due(?:\s+date)?|payment\s+due)\s*:\s*(\d{4}-\d{2}-\d{2}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4})/i.exec(
         text,
       )
-      if (issuedMatch?.[1] !== undefined) {
-        if (issued.length === 0) {
-          issued = normalizeDateToken(issuedMatch[1])
-        }
-        if (bboxes['issuedAt'] === undefined) {
-          bboxes['issuedAt'] = {
-            page: pNum,
-            bbox: findValueBbox(line, issuedMatch[1]),
-            label: 'Issued date',
-          }
-        }
-        continue
+    if (dueMatch?.[1] !== undefined) {
+      if (due.length === 0) {
+        due = normalizeDateToken(dueMatch[1])
       }
-
-      const dueMatch = /^(?:due(?:\s+date)?|payment\s+due)\s*:\s*(\d{4}-\d{2}-\d{2}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4})/i.exec(
-        text,
-      )
-      if (dueMatch?.[1] !== undefined) {
-        if (due.length === 0) {
-          due = normalizeDateToken(dueMatch[1])
+      if (line !== null && bboxes['dueAt'] === undefined) {
+        bboxes['dueAt'] = {
+          page: pNum,
+          bbox: findValueBbox(line, dueMatch[1]),
+          label: 'Due date',
         }
-        if (bboxes['dueAt'] === undefined) {
-          bboxes['dueAt'] = {
-            page: pNum,
-            bbox: findValueBbox(line, dueMatch[1]),
-            label: 'Due date',
-          }
-        }
-        continue
       }
+      return
+    }
 
-      const subtotalMatch = /^sub[\s-]?total\b[^0-9]*([\d,]+[.,]\d{2})/i.exec(text)
-      if (subtotalMatch?.[1] !== undefined) {
-        inItemsSection = false
-        if (subtotal.length === 0) {
-          subtotal = normalizeMoneyString(subtotalMatch[1])
-        }
-        if (bboxes['subtotal'] === undefined) {
-          bboxes['subtotal'] = {
-            page: pNum,
-            bbox: findLastCurrencyWordBbox(line),
-            label: 'Subtotal',
-          }
-        }
-        continue
+    const subtotalMatch = SUBTOTAL_LINE_PATTERN.exec(text)
+    if (subtotalMatch?.[1] !== undefined) {
+      inItemsSection = false
+      if (subtotal.length === 0) {
+        subtotal = normalizeOcrMoneyToken(subtotalMatch[1])
       }
-
-      const taxMatch = /^(?:sales\s+)?(?:tax|vat|gst|hst|pst)\b(?:\s*\([^)]*\))?\s*:?\s*(?:[$£€¥]|USD|GBP|EUR)?\s*([\d,]+[.,]\d{2})/i.exec(
-        text,
-      )
-      if (taxMatch?.[1] !== undefined && !/\b(?:invoice|ref|id)\b/i.test(text)) {
-        inItemsSection = false
-        if (tax.length === 0) {
-          tax = normalizeMoneyString(taxMatch[1])
+      if (line !== null && bboxes['subtotal'] === undefined) {
+        bboxes['subtotal'] = {
+          page: pNum,
+          bbox: findLastCurrencyWordBbox(line),
+          label: 'Subtotal',
         }
-        if (bboxes['taxAmount'] === undefined) {
-          bboxes['taxAmount'] = {
-            page: pNum,
-            bbox: findLastCurrencyWordBbox(line),
-            label: 'Tax',
-          }
-        }
-        continue
       }
+      return
+    }
 
-      const totalMatch = /^(?:grand\s+|net\s+)?(?:total(?:\s+due)?|amount\s+due|balance\s+due)\b\s*:?\s*(?:[$£€¥]|USD|GBP|EUR)?\s*([\d,]+[.,]\d{2})/i.exec(
-        text,
-      )
-      if (totalMatch?.[1] !== undefined) {
-        inItemsSection = false
-        total = normalizeMoneyString(totalMatch[1])
+    const taxMatch = TAX_LINE_PATTERN.exec(text)
+    if (taxMatch?.[1] !== undefined && !/\b(?:invoice|ref|id)\b/i.test(text)) {
+      inItemsSection = false
+      if (tax.length === 0) {
+        tax = normalizeOcrMoneyToken(taxMatch[1])
+      }
+      if (line !== null && bboxes['taxAmount'] === undefined) {
+        bboxes['taxAmount'] = {
+          page: pNum,
+          bbox: findLastCurrencyWordBbox(line),
+          label: 'Tax',
+        }
+      }
+      return
+    }
+
+    const totalMatch = TOTAL_LINE_PATTERN.exec(text)
+    if (totalMatch?.[1] !== undefined) {
+      inItemsSection = false
+      if (line !== null || !hasPageTotal) {
+        total = normalizeOcrMoneyToken(totalMatch[1])
+        if (line !== null) {
+          hasPageTotal = true
+        }
+      }
+      if (line !== null) {
         bboxes['totalAmount'] = {
           page: pNum,
           bbox: findLastCurrencyWordBbox(line),
           label: 'Total',
         }
-        continue
       }
+      return
+    }
 
-      const parsedItem = parseLineItemText(text)
-      if (parsedItem !== null && (inItemsSection || parsedItem.amount.length > 0)) {
-        if (items.length === 0 || !isPlainRecord(result.structured_payload)) {
-          const itemId = createLineId()
-          const itemBbox = clampNormalizedBbox(line.bbox)
-          items.push({
-            id: itemId,
-            description: parsedItem.description,
-            qty: parsedItem.qty,
-            unitPrice: parsedItem.unitPrice,
-            amount: parsedItem.amount,
-            bbox: itemBbox,
-            page: pNum,
-          })
+    const parsedItem = parseLineItemText(text)
+    if (parsedItem !== null && (inItemsSection || parsedItem.amount.length > 0)) {
+      if (!hasStructuredItems) {
+        const itemId = createLineId()
+        const itemBbox = line !== null ? clampNormalizedBbox(line.bbox) : null
+        items.push({
+          id: itemId,
+          description: parsedItem.description,
+          qty: parsedItem.qty,
+          unitPrice: parsedItem.unitPrice,
+          amount: parsedItem.amount,
+          bbox: itemBbox,
+          page: pNum,
+        })
+        if (itemBbox !== null) {
           bboxes[`item:${itemId}`] = {
             page: pNum,
             bbox: itemBbox,
@@ -1082,6 +1219,86 @@ function autoMapOcrResult(result: OcrResult): MappedDocumentDraft {
           }
         }
       }
+    }
+  }
+
+  for (const pageResult of result.pages) {
+    const pNum = pageResult.page_number
+    for (const line of pageResult.lines) {
+      processLine(line.text, line, pNum)
+    }
+  }
+
+  // Fallback 1: rebuild visual horizontal rows per page when columns were split across lines.
+  if (items.length === 0 && allowTextFallback) {
+    for (const pageResult of result.pages) {
+      const pNum = pageResult.page_number
+      const visualRows = groupLinesIntoVisualRows(pageResult.lines)
+      for (const row of visualRows) {
+        const rowText = cleanOcrLine(row.text)
+        if (rowText.length === 0) continue
+
+        const subtotalMatch = SUBTOTAL_LINE_PATTERN.exec(rowText)
+        if (subtotalMatch?.[1] !== undefined) {
+          if (subtotal.length === 0) {
+            subtotal = normalizeOcrMoneyToken(subtotalMatch[1])
+          }
+          if (bboxes['subtotal'] === undefined) {
+            bboxes['subtotal'] = { page: pNum, bbox: row.bbox, label: 'Subtotal' }
+          }
+          continue
+        }
+
+        const taxMatch = TAX_LINE_PATTERN.exec(rowText)
+        if (taxMatch?.[1] !== undefined && !/\b(?:invoice|ref|id)\b/i.test(rowText)) {
+          if (tax.length === 0) {
+            tax = normalizeOcrMoneyToken(taxMatch[1])
+          }
+          if (bboxes['taxAmount'] === undefined) {
+            bboxes['taxAmount'] = { page: pNum, bbox: row.bbox, label: 'Tax' }
+          }
+          continue
+        }
+
+        const totalMatch = TOTAL_LINE_PATTERN.exec(rowText)
+        if (totalMatch?.[1] !== undefined) {
+          if (total.length === 0) {
+            total = normalizeOcrMoneyToken(totalMatch[1])
+            hasPageTotal = true
+          }
+          if (bboxes['totalAmount'] === undefined) {
+            bboxes['totalAmount'] = { page: pNum, bbox: row.bbox, label: 'Total' }
+          }
+          continue
+        }
+
+        const parsedItem = parseLineItemText(rowText)
+        if (parsedItem !== null && parsedItem.amount.length > 0 && !hasStructuredItems) {
+          const itemId = createLineId()
+          items.push({
+            id: itemId,
+            description: parsedItem.description,
+            qty: parsedItem.qty,
+            unitPrice: parsedItem.unitPrice,
+            amount: parsedItem.amount,
+            bbox: row.bbox,
+            page: pNum,
+          })
+          bboxes[`item:${itemId}`] = {
+            page: pNum,
+            bbox: row.bbox,
+            label: `Item ${items.length}`,
+          }
+        }
+      }
+    }
+  }
+
+  // Fallback 2: when page.lines grouping yields no items (non-book documents only).
+  if (items.length === 0 && allowTextFallback && fullText.trim().length > 0) {
+    inItemsSection = false
+    for (const rawLine of fullText.split(/\r?\n/)) {
+      processLine(rawLine, null, 1)
     }
   }
 
@@ -1382,7 +1599,7 @@ function saveOriginalMappedSnapshotIfNeeded(): void {
 function applyMappedFieldsFromResult(result: OcrResult): void {
   originalRawText.value = result.text
   rawText.value = result.text
-  const mapped = autoMapOcrResult(result)
+  const mapped = autoMapOcrResult(result, { allowTextFallback: !isBookSampleActive.value })
   docKind.value = mapped.docKind
   vendorName.value = mapped.vendorName
   invoiceNumber.value = mapped.invoiceNumber
@@ -1551,7 +1768,7 @@ function applyMappedScan(
   isRawTextOpen.value = isBookSampleId(sampleId)
 
   if (result !== null) {
-    const mapped = autoMapOcrResult(result)
+    const mapped = autoMapOcrResult(result, { allowTextFallback: !isBookSampleId(sampleId) })
     docKind.value = mapped.docKind
     vendorName.value = mapped.vendorName
     invoiceNumber.value = mapped.invoiceNumber
@@ -2266,8 +2483,8 @@ async function applyClientDewarp(
   const result = await dewarpImageFromUrl(
     sourceUrl,
     mode === 'auto_flatten'
-      ? { mode: 'auto_flatten', maxSide: 1600, mimeType: 'image/jpeg', quality: 0.9 }
-      : { mode: 'perspective', quad, maxSide: 1600, mimeType: 'image/jpeg', quality: 0.9 },
+      ? { mode: 'auto_flatten', maxSide: 1600, mimeType: 'image/png' }
+      : { mode: 'perspective', quad, maxSide: 1600, mimeType: 'image/png' },
   )
 
   if (seq !== dewarpSeq || signal.aborted) {
@@ -2670,6 +2887,189 @@ function selectFirstMappedField(): ActiveFieldTarget | null {
   return target
 }
 
+function prepareDewarpedBlobForOcr(blob: Blob, signal: AbortSignal): Promise<Blob> {
+  if (
+    !blob.type.startsWith('image/') ||
+    typeof document === 'undefined' ||
+    typeof Image === 'undefined' ||
+    typeof URL === 'undefined' ||
+    typeof URL.createObjectURL !== 'function'
+  ) {
+    return Promise.resolve(blob)
+  }
+
+  return new Promise<Blob>((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new DOMException('OCR image preparation aborted.', 'AbortError'))
+      return
+    }
+
+    const objectUrl = URL.createObjectURL(blob)
+    const img = new Image()
+    let settled = false
+
+    const cleanup = (): void => {
+      signal.removeEventListener('abort', onAbort)
+      img.onload = null
+      img.onerror = null
+      URL.revokeObjectURL(objectUrl)
+    }
+
+    const onAbort = (): void => {
+      if (settled) return
+      settled = true
+      cleanup()
+      img.src = ''
+      reject(new DOMException('OCR image preparation aborted.', 'AbortError'))
+    }
+
+    img.onload = () => {
+      if (settled) return
+      if (signal.aborted) {
+        onAbort()
+        return
+      }
+      settled = true
+      cleanup()
+
+      const naturalWidth = img.naturalWidth
+      const naturalHeight = img.naturalHeight
+      const targetMinWidth = 1200
+      const maxScale = 1.8
+      const maxOutputSide = 2400
+
+      if (naturalWidth <= 0 || naturalHeight <= 0 || naturalWidth >= targetMinWidth) {
+        resolve(blob)
+        return
+      }
+
+      const maxNaturalSide = Math.max(naturalWidth, naturalHeight)
+      const desiredScale = Math.min(maxScale, targetMinWidth / naturalWidth)
+      const scale =
+        maxNaturalSide * desiredScale > maxOutputSide
+          ? Math.max(1, maxOutputSide / maxNaturalSide)
+          : desiredScale
+      const targetWidth = Math.max(1, Math.round(naturalWidth * scale))
+      const targetHeight = Math.max(1, Math.round(naturalHeight * scale))
+
+      const canvas = document.createElement('canvas')
+      const releaseCanvas = (): void => {
+        canvas.width = 0
+        canvas.height = 0
+      }
+
+      try {
+        canvas.width = targetWidth
+        canvas.height = targetHeight
+        const ctx = canvas.getContext('2d')
+        if (ctx === null) {
+          releaseCanvas()
+          resolve(blob)
+          return
+        }
+
+        ctx.fillStyle = '#ffffff'
+        ctx.fillRect(0, 0, targetWidth, targetHeight)
+        ctx.imageSmoothingEnabled = true
+        ctx.imageSmoothingQuality = 'high'
+        ctx.drawImage(img, 0, 0, targetWidth, targetHeight)
+
+        const imageData = ctx.getImageData(0, 0, targetWidth, targetHeight)
+        const data = imageData.data
+        const hist = new Uint32Array(256)
+        let sampled = 0
+        const marginX = Math.floor(targetWidth * 0.05)
+        const marginY = Math.floor(targetHeight * 0.05)
+
+        for (let y = marginY; y < targetHeight - marginY; y += 2) {
+          for (let x = marginX; x < targetWidth - marginX; x += 2) {
+            const idx = (y * targetWidth + x) * 4
+            const lum = Math.min(
+              255,
+              Math.max(
+                0,
+                Math.round(
+                  0.299 * (data[idx] ?? 255) +
+                    0.587 * (data[idx + 1] ?? 255) +
+                    0.114 * (data[idx + 2] ?? 255),
+                ),
+              ),
+            )
+            hist[lum] = (hist[lum] ?? 0) + 1
+            sampled += 1
+          }
+        }
+
+        let pLow = 0
+        let pHigh = 255
+        if (sampled > 0) {
+          const lowTarget = Math.max(1, Math.floor(sampled * 0.005))
+          const highTarget = Math.max(1, Math.floor(sampled * 0.9))
+          let cumulative = 0
+          let foundLow = false
+          for (let bin = 0; bin < 256; bin += 1) {
+            cumulative += hist[bin] ?? 0
+            if (!foundLow && cumulative >= lowTarget) {
+              pLow = bin
+              foundLow = true
+            }
+            if (cumulative >= highTarget) {
+              pHigh = bin
+              break
+            }
+          }
+        }
+
+        if (pHigh - pLow < 40) {
+          releaseCanvas()
+          resolve(blob)
+          return
+        }
+
+        const blackPoint = pLow <= 110 ? pLow : 0
+        const whitePoint = pHigh >= 140 ? pHigh : 255
+        const span = Math.max(1, whitePoint - blackPoint)
+
+        for (let i = 0; i < data.length; i += 4) {
+          const lum =
+            0.299 * (data[i] ?? 255) +
+            0.587 * (data[i + 1] ?? 255) +
+            0.114 * (data[i + 2] ?? 255)
+          const stretched = ((lum - blackPoint) * 255) / span
+          const adjusted = Math.min(255, Math.max(0, Math.round((stretched - 128) * 1.15 + 128)))
+          data[i] = adjusted
+          data[i + 1] = adjusted
+          data[i + 2] = adjusted
+          data[i + 3] = 255
+        }
+        ctx.putImageData(imageData, 0, 0)
+
+        canvas.toBlob((outBlob) => {
+          releaseCanvas()
+          if (signal.aborted) {
+            reject(new DOMException('OCR image preparation aborted.', 'AbortError'))
+            return
+          }
+          resolve(outBlob ?? blob)
+        }, 'image/png')
+      } catch {
+        releaseCanvas()
+        resolve(blob)
+      }
+    }
+
+    img.onerror = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolve(blob)
+    }
+
+    signal.addEventListener('abort', onAbort, { once: true })
+    img.src = objectUrl
+  })
+}
+
 async function executeDewarpRescanWithBlob(
   blob: Blob,
   pageNumber: number,
@@ -2678,13 +3078,25 @@ async function executeDewarpRescanWithBlob(
   controller: AbortController,
   options?: { methodSummary?: string; isAuto?: boolean },
 ): Promise<void> {
+  const ocrBlob = await prepareDewarpedBlobForOcr(blob, controller.signal)
+  if (
+    seq !== rescanSeq ||
+    controller.signal.aborted ||
+    activeScan.value?.scan_id !== requestScanId
+  ) {
+    return
+  }
+
+  const mimeType = ocrBlob.type || blob.type || 'image/jpeg'
+  const ext = mimeType === 'image/png' ? 'png' : 'jpg'
   const baseName = (activeFilename.value || 'page').replace(/\.[^.]+$/, '') || 'page'
-  const file = new File([blob], `${baseName}-dewarped.jpg`, {
-    type: blob.type || 'image/jpeg',
+  const file = new File([ocrBlob], `${baseName}-dewarped.${ext}`, {
+    type: mimeType,
   })
 
+  const profile: OcrProfile = isBookSampleActive.value ? 'book_page' : 'balanced'
   const result = await browserOcr.scanWithBrowserWasm(file, {
-    profile: 'book_page',
+    profile,
     syncToServer: false,
     zeroServerImage: true,
   })
