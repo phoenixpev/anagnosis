@@ -938,77 +938,6 @@ async function runAutoOcrAfterDewarp(
   }
 }
 
-async function fetchDewarpedBlobAndRunAutoOcr(
-  previewUrl: string,
-  pageNumber: number,
-  requestScanId: string,
-  profile: OcrProfile,
-  methodSummary: string,
-): Promise<void> {
-  const initialScan = activeScan.value
-  if (initialScan === null || initialScan.scan_id !== requestScanId) {
-    return
-  }
-
-  saveOriginalResultBeforeDewarpIfNeeded()
-
-  dewarpOcrSeq += 1
-  const seq = dewarpOcrSeq
-  dewarpOcrAbortController?.abort()
-  const controller = new AbortController()
-  dewarpOcrAbortController = controller
-
-  isAutoOcringAfterDewarp.value = true
-  localError.value = null
-  statusMessage.value = `${methodSummary} Running OCR on dewarped page ${pageNumber}…`
-
-  try {
-    const response = await fetch(previewUrl, {
-      method: 'GET',
-      credentials: 'same-origin',
-      signal: controller.signal,
-    })
-    if (!response.ok) {
-      throw new Error(`Could not fetch dewarped preview image (HTTP ${response.status}).`)
-    }
-    const blob = await response.blob()
-    if (
-      seq !== dewarpOcrSeq ||
-      controller.signal.aborted ||
-      activeScan.value?.scan_id !== requestScanId
-    ) {
-      return
-    }
-    await executeAutoOcrWithBlob(
-      blob,
-      pageNumber,
-      requestScanId,
-      profile,
-      methodSummary,
-      seq,
-      controller,
-    )
-  } catch (cause) {
-    if (
-      isAbortError(cause) ||
-      seq !== dewarpOcrSeq ||
-      controller.signal.aborted ||
-      activeScan.value?.scan_id !== requestScanId
-    ) {
-      return
-    }
-    const msg =
-      cause instanceof Error ? cause.message : 'Unexpected client-side OCR error.'
-    localError.value = `Image dewarped, but automatic OCR failed: ${msg}`
-    statusMessage.value = `${methodSummary} Automatic OCR did not complete.`
-  } finally {
-    if (seq === dewarpOcrSeq) {
-      dewarpOcrAbortController = null
-      isAutoOcringAfterDewarp.value = false
-    }
-  }
-}
-
 interface ClientDewarpOutcome {
   blob: Blob
   shouldAutoOcr: boolean
@@ -1089,6 +1018,7 @@ async function applyClientDewarpForPage(
       },
     }
   }
+  resetReocrState()
 
   statusMessage.value = shouldAutoOcr
     ? `${methodSummary} Running OCR on dewarped page ${pageKey}…`
@@ -1154,8 +1084,7 @@ async function handleSplitViewDewarpApply(payload: {
     scan.result?.trace.driver !== 'browser_wasm' &&
     !sourceUrl.startsWith('blob:')
 
-  let pendingClientAutoOcr: { blob: Blob; methodSummary: string } | null = null
-  let pendingServerAutoOcr: { url: string; methodSummary: string } | null = null
+  let pendingAutoOcr: { blob: Blob; methodSummary: string } | null = null
 
   try {
     if (canUseServer) {
@@ -1185,25 +1114,7 @@ async function handleSplitViewDewarpApply(payload: {
       }
 
       if (typeof data.after_preview_url === 'string' && data.after_preview_url.length > 0) {
-        saveOriginalResultBeforeDewarpIfNeeded()
-        const prevDewarpedUrl = dewarpedPreviewUrlsByPage.value[pageKey]
-        if (prevDewarpedUrl !== undefined && prevDewarpedUrl !== data.after_preview_url) {
-          revokeManagedDewarpBlobUrl(prevDewarpedUrl)
-        }
-        dewarpedPreviewUrlsByPage.value = {
-          ...dewarpedPreviewUrlsByPage.value,
-          [pageKey]: data.after_preview_url,
-        }
-        const currentScan = activeScan.value
-        if (currentScan !== null) {
-          activeScan.value = {
-            ...currentScan,
-            preview_urls: {
-              ...currentScan.preview_urls,
-              [pageKey]: data.after_preview_url,
-            },
-          }
-        }
+        const afterPreviewUrl = data.after_preview_url
         const appliedStages = Array.isArray(data.applied_stages) ? data.applied_stages : []
         const hasAutoFlatten = appliedStages.includes('auto_flatten')
         const hasBookCurve = appliedStages.includes('book_spine_curvature')
@@ -1222,8 +1133,93 @@ async function handleSplitViewDewarpApply(payload: {
             ? 'Auto-flattened sheet boundaries and applied book-curve dewarp.'
             : 'Applied book-curve dewarp.'
         }
-        statusMessage.value = `${methodSummary} Running OCR on dewarped page ${pageNumber}…`
-        pendingServerAutoOcr = { url: data.after_preview_url, methodSummary }
+
+        // Fetch dewarped bytes once before assigning reactive preview URLs so <img>
+        // and fetch() never issue concurrent GETs for the same signed URL.
+        let fetchedBlob: Blob | null = null
+        let fetchErrorMessage: string | null = null
+        try {
+          const response = await fetch(afterPreviewUrl, {
+            method: 'GET',
+            credentials: 'same-origin',
+            signal: controller.signal,
+          })
+          if (!response.ok) {
+            throw new Error(`Could not fetch dewarped preview image (HTTP ${response.status}).`)
+          }
+          fetchedBlob = await response.blob()
+        } catch (fetchCause) {
+          if (
+            isAbortError(fetchCause) ||
+            seq !== dewarpRequestSeq ||
+            controller.signal.aborted ||
+            activeScan.value?.scan_id !== requestScanId
+          ) {
+            return
+          }
+          fetchErrorMessage =
+            fetchCause instanceof Error
+              ? fetchCause.message
+              : 'Could not download dewarped preview image.'
+        }
+
+        if (
+          seq !== dewarpRequestSeq ||
+          controller.signal.aborted ||
+          activeScan.value?.scan_id !== requestScanId
+        ) {
+          return
+        }
+
+        saveOriginalResultBeforeDewarpIfNeeded()
+        const prevDewarpedUrl = dewarpedPreviewUrlsByPage.value[pageKey]
+
+        if (fetchedBlob !== null) {
+          const blobUrl = URL.createObjectURL(fetchedBlob)
+          managedDewarpBlobUrls.add(blobUrl)
+          if (prevDewarpedUrl !== undefined && prevDewarpedUrl !== blobUrl) {
+            revokeManagedDewarpBlobUrl(prevDewarpedUrl)
+          }
+          dewarpedPreviewUrlsByPage.value = {
+            ...dewarpedPreviewUrlsByPage.value,
+            [pageKey]: blobUrl,
+          }
+          const currentScan = activeScan.value
+          if (currentScan !== null) {
+            activeScan.value = {
+              ...currentScan,
+              preview_urls: {
+                ...currentScan.preview_urls,
+                [pageKey]: blobUrl,
+              },
+            }
+          }
+          resetReocrState()
+          statusMessage.value = `${methodSummary} Running OCR on dewarped page ${pageNumber}…`
+          pendingAutoOcr = { blob: fetchedBlob, methodSummary }
+        } else {
+          if (prevDewarpedUrl !== undefined && prevDewarpedUrl !== afterPreviewUrl) {
+            revokeManagedDewarpBlobUrl(prevDewarpedUrl)
+          }
+          dewarpedPreviewUrlsByPage.value = {
+            ...dewarpedPreviewUrlsByPage.value,
+            [pageKey]: afterPreviewUrl,
+          }
+          const currentScan = activeScan.value
+          if (currentScan !== null) {
+            activeScan.value = {
+              ...currentScan,
+              preview_urls: {
+                ...currentScan.preview_urls,
+                [pageKey]: afterPreviewUrl,
+              },
+            }
+          }
+          resetReocrState()
+          const detail = fetchErrorMessage ?? 'Unknown network error.'
+          localError.value = `Image dewarped, but could not fetch bytes for automatic OCR: ${detail}`
+          statusMessage.value = `${methodSummary} Automatic OCR did not complete.`
+        }
       } else {
         const outcome = await applyClientDewarpForPage(
           sourceUrl,
@@ -1235,7 +1231,7 @@ async function handleSplitViewDewarpApply(payload: {
           controller.signal,
         )
         if (outcome !== null && outcome.shouldAutoOcr) {
-          pendingClientAutoOcr = {
+          pendingAutoOcr = {
             blob: outcome.blob,
             methodSummary: outcome.methodSummary,
           }
@@ -1252,7 +1248,7 @@ async function handleSplitViewDewarpApply(payload: {
         controller.signal,
       )
       if (outcome !== null && outcome.shouldAutoOcr) {
-        pendingClientAutoOcr = {
+        pendingAutoOcr = {
           blob: outcome.blob,
           methodSummary: outcome.methodSummary,
         }
@@ -1284,7 +1280,7 @@ async function handleSplitViewDewarpApply(payload: {
           controller.signal,
         )
         if (outcome !== null && outcome.shouldAutoOcr) {
-          pendingClientAutoOcr = {
+          pendingAutoOcr = {
             blob: outcome.blob,
             methodSummary: outcome.methodSummary,
           }
@@ -1324,21 +1320,13 @@ async function handleSplitViewDewarpApply(payload: {
     return
   }
 
-  if (pendingClientAutoOcr !== null) {
+  if (pendingAutoOcr !== null) {
     void runAutoOcrAfterDewarp(
-      pendingClientAutoOcr.blob,
+      pendingAutoOcr.blob,
       pageNumber,
       requestScanId,
       payload.profile,
-      pendingClientAutoOcr.methodSummary,
-    )
-  } else if (pendingServerAutoOcr !== null) {
-    void fetchDewarpedBlobAndRunAutoOcr(
-      pendingServerAutoOcr.url,
-      pageNumber,
-      requestScanId,
-      payload.profile,
-      pendingServerAutoOcr.methodSummary,
+      pendingAutoOcr.methodSummary,
     )
   }
 }
@@ -1346,6 +1334,7 @@ async function handleSplitViewDewarpApply(payload: {
 function handleSplitViewDewarpRevert(payload: { page: number }): void {
   const pageKey = String(payload.page)
   cancelPendingDewarp()
+  resetReocrState()
 
   const originalUrl = originalPreviewUrlsByPage.value[pageKey]
   const dewarpedUrl = dewarpedPreviewUrlsByPage.value[pageKey]
@@ -1408,7 +1397,12 @@ function handleSplitViewDewarpRevert(payload: { page: number }): void {
 }
 
 function resolveRegionPreviewUrl(scan: ScanResponse, pageNumber: number): string | null {
-  const serverUrl = scan.preview_urls[String(pageNumber)]
+  const pageKey = String(pageNumber)
+  const dewarpedUrl = dewarpedPreviewUrlsByPage.value[pageKey]
+  if (typeof dewarpedUrl === 'string' && dewarpedUrl.length > 0) {
+    return dewarpedUrl
+  }
+  const serverUrl = scan.preview_urls[pageKey]
   if (typeof serverUrl === 'string' && serverUrl.length > 0) {
     return serverUrl
   }
@@ -1625,13 +1619,18 @@ async function handleReocrRegion(payload: { page: number; bbox: BoundingBox }): 
   localError.value = null
 
   const driver = demoState.value.ocrDriver
+  const dewarpedPageUrl = dewarpedPreviewUrlsByPage.value[String(payload.page)] ?? null
+  const isPageDewarped = dewarpedPageUrl !== null && dewarpedPageUrl.length > 0
   const serverPreviewUrl = scan.preview_urls[String(payload.page)]
   const hasServerPreview = typeof serverPreviewUrl === 'string' && serverPreviewUrl.length > 0
-  const previewUrl = resolveRegionPreviewUrl(scan, payload.page)
+  const previewUrl = isPageDewarped
+    ? dewarpedPageUrl
+    : resolveRegionPreviewUrl(scan, payload.page)
   const isCustomFixtureUpload = driver === 'fixture' && activeSampleId.value === null
   const isBrowserWasmScan =
     driver === 'browser_wasm' || scan.result?.trace.driver === 'browser_wasm'
-  const shouldUseBrowserWasm = isBrowserWasmScan || isCustomFixtureUpload || !hasServerPreview
+  const shouldUseBrowserWasm =
+    isPageDewarped || isBrowserWasmScan || isCustomFixtureUpload || !hasServerPreview
 
   try {
     if (shouldUseBrowserWasm) {
@@ -1640,8 +1639,9 @@ async function handleReocrRegion(payload: { page: number; bbox: BoundingBox }): 
           `No image preview available for client-side region OCR on page ${payload.page}.`,
         )
       }
-      const note =
-        isCustomFixtureUpload && !isBrowserWasmScan
+      const note = isPageDewarped
+        ? 'Dewarped page — read from dewarped image'
+        : isCustomFixtureUpload && !isBrowserWasmScan
           ? 'Custom upload in fixture mode — ran client-side browser_wasm OCR'
           : null
       statusMessage.value =

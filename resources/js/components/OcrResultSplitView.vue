@@ -286,6 +286,8 @@ const currentPreviewUrl = computed<string | null>(() => {
 
 watch(currentPreviewUrl, (next) => {
   naturalImageDims.value = null;
+  lastReocrRect.value = null;
+  cancelReocrSelection();
   if (next === null && dewarpMode.value) {
     resetDewarpState();
   }
