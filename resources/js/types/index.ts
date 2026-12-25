@@ -3,7 +3,7 @@
  * All keys and string union literals use strictly snake_case to match PHP DTOs & HTTP payloads.
  */
 
-export const ANAGNOSIS_VERSION = '0.1.0' as const;
+export const ANAGNOSIS_VERSION = '2.1.0' as const;
 
 export type DataLocality = 'browser' | 'local_server' | 'self_hosted' | 'external';
 

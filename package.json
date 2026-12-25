@@ -1,6 +1,6 @@
 {
     "name": "@phoenixpev/anagnosis",
-    "version": "0.1.0",
+    "version": "2.1.0",
     "description": "Headless Vue 3 composables, Tailwind v4 components, and browser WASM OCR workers for phoenixpev/anagnosis.",
     "license": "MIT",
     "type": "module",
