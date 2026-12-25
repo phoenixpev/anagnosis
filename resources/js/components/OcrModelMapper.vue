@@ -808,6 +808,39 @@ function bindWord(word: OcrWord, mode: BindMode = 'replace', page = 1): void {
   void mapper.validateField(active);
 }
 
+function selectFirstField(preferredKeys?: readonly string[]): string | null {
+  const availableKeys = new Set(fields.value.map((field) => field.key));
+  const key =
+    preferredKeys?.find((candidate) => availableKeys.has(candidate)) ??
+    fields.value[0]?.key ??
+    null;
+
+  if (key === null) {
+    return null;
+  }
+
+  focusFieldPath(key);
+  return key;
+}
+
+function applyValuesFromScan(
+  values: Record<string, unknown>,
+  options?: {
+    selectFirst?: boolean;
+    preferredKeys?: readonly string[];
+    provenance?: Record<string, ProvenanceEntry>;
+  },
+): void {
+  mapper.setValues({ ...values }, { persistDraft: false });
+  if (schema.value !== null && !mapper.isLoadingSchema.value && schemaError.value === null) {
+    void mapper.validateAll();
+  }
+  if (options?.selectFirst === true) {
+    selectFirstField(options.preferredKeys);
+  }
+  sheetAnnouncement.value = 'Mapped fields updated from dewarped scan.';
+}
+
 async function handleRestoreDraft(): Promise<void> {
   const restored = await mapper.restoreDraft();
   if (restored) {
@@ -823,6 +856,8 @@ async function handleDiscardDraft(): Promise<void> {
 
 defineExpose({
   bindWord,
+  selectFirstField,
+  applyValuesFromScan,
   validateAll: () => mapper.validateAll(),
   undoCommit: () => handleUndo(),
   restoreDraft: () => handleRestoreDraft(),
